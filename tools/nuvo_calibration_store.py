@@ -59,6 +59,46 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _group_gid(name: str) -> int | None:
+    if os.name != "posix":
+        return None
+    import grp
+    try:
+        return grp.getgrnam(name).gr_gid
+    except KeyError:
+        return None
+
+
+def ensure_shared_dir(
+    path: Path,
+    *,
+    stop_at: Path | None = None,
+    mode: int = 0o750,
+    group: str = "nuvo-video",
+    owner: int = -1,
+) -> Path:
+    """Create shared calibration directories resistant to restrictive umask."""
+    targets = []
+    current = path
+    root_boundary = stop_at.resolve() if stop_at is not None else None
+    while True:
+        targets.append(current)
+        if root_boundary is not None and current.resolve() == root_boundary:
+            break
+        if root_boundary is None or current == current.parent:
+            break
+        current = current.parent
+    gid = _group_gid(group) if (os.name == "posix" and os.geteuid() == 0) else None
+    for directory in reversed(targets):
+        if directory.is_symlink():
+            raise ValueError(f"Shared calibration directory cannot be a symlink: {directory}")
+        directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(directory, mode)
+        if os.name == "posix" and os.geteuid() == 0:
+            os.chown(directory, owner, gid if gid is not None else -1)
+    return path
+
+
 def fsync_directory(path: Path) -> None:
     if os.name != "posix":
         return
@@ -250,7 +290,7 @@ class CalibrationStore:
         # must allow that live transaction to load the staged selection instead
         # of deadlocking or treating it as an interrupted operation. A dead
         # activator releases flock automatically, so boot recovery can own it.
-        self.root.mkdir(parents=True, exist_ok=True)
+        ensure_shared_dir(self.root, mode=0o750, group="nuvo-video", owner=-1)
         with try_lock(self.root / ".calibration.lock", create=True) as acquired:
             if not acquired:
                 return False
@@ -261,7 +301,8 @@ class CalibrationStore:
         if namespace not in {"user", "factory"}:
             raise ValueError("calibration namespace must be user or factory")
         active = self.calibrations / namespace / "active"
-        active.parent.mkdir(parents=True, exist_ok=True)
+        ensure_shared_dir(self.root, mode=0o750, group="nuvo-video", owner=-1)
+        ensure_shared_dir(active.parent, stop_at=self.calibrations, mode=0o750, group="nuvo-video", owner=0)
         if bundle_id is None:
             active.unlink(missing_ok=True)
             fsync_directory(active.parent)
@@ -365,12 +406,8 @@ class CalibrationStore:
                                 trusted_keys=self.factory_trust)
                 if verify_existing(bundle_id):
                     return bundle_id
-            self.transactions.mkdir(parents=True, exist_ok=True)
-            if self.policy is not None and os.geteuid() == 0:
-                if self.transactions.is_symlink():
-                    raise ValueError('Calibration transaction directory cannot be a symlink')
-                os.chown(self.transactions, 0, -1)
-                os.chmod(self.transactions, 0o750)
+            ensure_shared_dir(self.root, mode=0o750, group="nuvo-video", owner=-1)
+            ensure_shared_dir(self.transactions, stop_at=self.transactions, mode=0o750, group="nuvo-control", owner=0)
             transaction = {
                 "schema_version": 1, "operation": "calibration_activate",
                 "namespace": namespace, "bundle_id": bundle_id,
@@ -382,8 +419,8 @@ class CalibrationStore:
                 transaction['policy_after'] = self.policy.accepted(transaction['policy_before'])
             journal = self.transactions / f"calibration-{time.time_ns()}.json"
             atomic_json(journal, transaction)
+            ensure_shared_dir(destination.parent, stop_at=self.calibrations, mode=0o750, group="nuvo-video", owner=0)
             if not destination.exists():
-                destination.parent.mkdir(parents=True, exist_ok=True)
                 staging = Path(tempfile.mkdtemp(prefix=f".{bundle_id}.", dir=destination.parent))
                 try:
                     os.chmod(staging, 0o750)

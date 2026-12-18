@@ -111,6 +111,54 @@ class TriggerPrepareTest(unittest.TestCase):
             cleanup.assert_called_once()
             dump.assert_not_called()
 
+    def test_gpiochip4_and_gpiochip0_accepted_while_other_gpiochips_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            chip = root / 'pwmchip0'
+            channel = chip / 'pwm0'
+            channel.mkdir(parents=True)
+            for attr in ('period', 'duty_cycle', 'polarity', 'enable'):
+                (channel / attr).write_text('0')
+            (channel / 'polarity').write_text('normal')
+            run_dir = root / 'run/nuvo-depth-trigger'
+            run_dir.mkdir(parents=True)
+            owned = run_dir / 'channel'
+            compat = root / 'compatible'
+            compat.write_bytes(b'brcm,bcm2712\0')
+            fake_path = type(compat)
+
+            def path_for(arg):
+                if str(arg) == '/proc/device-tree/compatible':
+                    return compat
+                if str(arg) == '/run/nuvo-depth-trigger':
+                    return run_dir
+                return fake_path(arg)
+
+            for good_chip in ('/dev/gpiochip0', '/dev/gpiochip4'):
+                config = (
+                    '{"configuration":{"capture":{"hardware_trigger":{"enabled":true,'
+                    f'"line":18,"gpiochip":"{good_chip}"'
+                    '}}}}'
+                ).encode()
+                with patch('sys.argv', ['nuvo-trigger-prepare', 'daemon.yaml']), \
+                        patch.object(module.subprocess, 'check_output', return_value=config), \
+                        patch.object(module, 'disable_owned_channel'), \
+                        patch.object(module, 'find_channel', return_value=chip), \
+                        patch.object(module, 'OWNED_LINK', owned), \
+                        patch.object(module, 'Path', side_effect=path_for), \
+                        patch.object(module.grp, 'getgrnam', return_value=type('G', (), {'gr_gid': 0})()), \
+                        patch.object(module.os, 'chown'), \
+                        patch.object(module.os, 'chmod'):
+                    module.main()
+                    self.assertTrue(owned.is_symlink())
+            bad_config = b'{"configuration":{"capture":{"hardware_trigger":{"enabled":true,"line":18,"gpiochip":"/dev/gpiochip1"}}}}'
+            with patch('sys.argv', ['nuvo-trigger-prepare', 'daemon.yaml']), \
+                    patch.object(module.subprocess, 'check_output', return_value=bad_config), \
+                    patch.object(module, 'disable_owned_channel'), \
+                    patch.object(module, 'Path', side_effect=path_for):
+                with self.assertRaisesRegex(RuntimeError, 'gpiochip0 or gpiochip4'):
+                    module.main()
+
 
 if __name__ == '__main__':
     unittest.main()

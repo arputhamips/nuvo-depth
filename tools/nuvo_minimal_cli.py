@@ -21,7 +21,7 @@ import nuvoctl as admin
 
 SERVICE = 'nuvo-depthd-native.service'
 HEADER = struct.Struct('>4sHHHHIQQ')
-CONFLICTS = ('nuvo-depth', 'nuvo-depth-core', 'nuvo-depth-platform-pi5', 'nuvo-depth-tools', 'nuvo-depthd', 'nuvo-depth-calibration', 'nuvo-depth-factory')
+CONFLICTS = ('nuvo-depth', 'nuvo-depth-core', 'nuvo-depth-platform-pi5', 'nuvo-depth-tools', 'nuvo-depthd', 'nuvo-depth-factory')
 
 
 def configuration(root: Path) -> dict:
@@ -219,12 +219,13 @@ def main(argv=None):
     print(json.dumps(result, sort_keys=True, indent=2, allow_nan=False))
 
 
-def install_preflight(root: Path, run=subprocess.run, *, kernel=None) -> dict:
+def install_preflight(root: Path, run=subprocess.run, *, kernel=None, allow_untested_platform=False) -> dict:
     if not admin.device_model(root).startswith('Raspberry Pi 5'):
         raise ValueError('minimal capture requires a Raspberry Pi 5')
     values = dict(line.split('=', 1) for line in (root/'etc/os-release').read_text().splitlines() if '=' in line)
-    if values.get('VERSION_CODENAME', '').strip('"') != 'trixie':
-        raise ValueError('use Raspberry Pi OS Lite 64-bit Trixie')
+    codename = values.get('VERSION_CODENAME', '').strip('"') or 'unknown'
+    if codename != 'trixie' and not allow_untested_platform:
+        raise ValueError('use Raspberry Pi OS Lite 64-bit Trixie (or pass --allow-untested-platform)')
     arch = run(['dpkg', '--print-architecture'], check=True, capture_output=True, text=True).stdout.strip()
     if arch != 'arm64': raise ValueError('arm64 userspace is required')
     conflicts = []
@@ -234,7 +235,8 @@ def install_preflight(root: Path, run=subprocess.run, *, kernel=None) -> dict:
     if conflicts: raise ValueError('minimal and full installations are exclusive; existing packages: '+', '.join(conflicts))
     if run(['dpkg', '--audit'], check=True, capture_output=True, text=True).stdout.strip():
         raise ValueError('repair the interrupted dpkg transaction before installing')
-    return {'architecture': arch, 'kernel': kernel or platform.release(), 'codename': 'trixie'}
+    return {'architecture': arch, 'kernel': kernel or platform.release(), 'codename': codename,
+            'untested_platform': bool(allow_untested_platform)}
 
 
 def install_main(argv=None):
@@ -250,6 +252,7 @@ def install_main(argv=None):
     parser.add_argument('--allow-provisional-preview', action='store_true', help='Explicitly enable preview with unverified distance accuracy')
     parser.add_argument('--calibration-bundle', type=Path, help='Import an existing compatible per-unit calibration')
     parser.add_argument('--defer-capture', action='store_true', help='Leave capture disabled; overrides the fresh minimal preview default')
+    parser.add_argument('--allow-untested-platform', action='store_true', help='Allow installation on an untested OS codename or kernel')
     parser.add_argument('--reboot', action='store_true')
     args = parser.parse_args(argv)
     if sum(bool(value) for value in (args.allow_provisional_preview, args.calibration_bundle, args.defer_capture)) > 1:
@@ -273,8 +276,9 @@ def install_main(argv=None):
             manifest, packages = release.acquire_release(directory, key, args.repository, args.release, args.bundle, profile='minimal')
             if manifest.get('profile') != 'minimal': raise ValueError('select a minimal bundle')
             cohort = manifest['platform']
-        state = install_preflight(Path('/'))
-        if state['kernel'] not in cohort['kernels']: raise ValueError('kernel is outside the artifact qualified cohort')
+        state = install_preflight(Path('/'), allow_untested_platform=args.allow_untested_platform)
+        if state['kernel'] not in cohort['kernels'] and not args.allow_untested_platform:
+            raise ValueError('kernel is outside the artifact qualified cohort (pass --allow-untested-platform to override)')
         # Validate the managed boot changes before touching installed packages.
         preparation = admin.platform_prepare(Path('/'), False)
         old = subprocess.run(['dpkg-query', '-W', '-f=${Version}', 'nuvo-depth-minimal'], capture_output=True, text=True)
@@ -296,7 +300,7 @@ def install_main(argv=None):
 
 
 def apply_install(command, preparation, args):
-    install_preflight(Path('/'))
+    install_preflight(Path('/'), allow_untested_platform=getattr(args, 'allow_untested_platform', False))
     environment = dict(os.environ, DEBIAN_FRONTEND='noninteractive')
     subprocess.run([*command[:1], '--yes', '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', *command[1:]], env=environment, check=True)
     preparation = admin.platform_prepare(Path('/'), True)

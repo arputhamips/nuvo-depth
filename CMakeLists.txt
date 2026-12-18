@@ -23,6 +23,14 @@ option(DEPTHD_PRODUCTION_BUILD
   "Require every backend needed by the Pi 5 shipping appliance" OFF)
 option(DEPTHD_WITH_SYSTEMD "Build systemd readiness/watchdog integration" OFF)
 option(DEPTHD_MINIMAL_PACKAGE "Install only the headless raw-depth runtime and CLI" OFF)
+option(DEPTHD_WITH_CPP_CLIENT
+  "Build and install the C++20 SDK static library and CMake package" OFF)
+
+if(DEPTHD_MINIMAL_PACKAGE AND DEPTHD_WITH_CPP_CLIENT)
+  message(FATAL_ERROR
+    "DEPTHD_MINIMAL_PACKAGE and DEPTHD_WITH_CPP_CLIENT cannot both be enabled; "
+    "build libnuvo-depth-client-dev via the non-minimal profile")
+endif()
 
 if(DEPTHD_MINIMAL_PACKAGE)
   if(NOT DEPTHD_WITH_CONFIG OR NOT DEPTHD_WITH_OPENCV OR
@@ -550,6 +558,8 @@ if(DEPTHD_MINIMAL_PACKAGE)
   install(FILES config/calibration/nuvo_depth_100mm/front_left.yaml config/calibration/nuvo_depth_100mm/front_right.yaml
     DESTINATION "${CMAKE_INSTALL_DATADIR}/nuvo-depth/calibration")
   install(FILES docs/minimal-install.md DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/nuvo-depth-minimal")
+  install(FILES deployment/systemd/nuvo-depth-robot-affinity.conf
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/nuvo-depth-minimal/examples")
 else()
 if(TARGET depthd)
   # Keep the historical libexec location for rollback tooling while installing
@@ -578,6 +588,10 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/nuvo-depth.pc"
   COMPONENT public-sdk
 )
 install(FILES sdk/c/decode_frame.c DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/libnuvo-depth-dev/examples" COMPONENT public-sdk)
+if(DEPTHD_WITH_CPP_CLIENT)
+  set(NUVO_CLIENT_INSTALL ON)
+  add_subdirectory(sdk/cpp)
+endif()
 install(FILES
   sdk/python/nuvo_depth/__init__.py
   sdk/python/nuvo_depth/_version.py
@@ -636,11 +650,14 @@ install(FILES config/calibration/pi5-profile-matrix.example.json
 install(FILES config/nuvo_pi5_depth_100mm.yaml config/appliance.yaml
   config/encoding.json config/stereo.json config/exposure.json
   config/gateway-qualification.example.json
+  deployment/systemd/nuvo-depth-robot-affinity.conf
   DESTINATION "${CMAKE_INSTALL_DATADIR}/nuvo-depth/examples"
 )
-install(FILES config/pi/depthd-imx296-trigger.conf
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/nuvo-depth/platform/pi5"
-)
+if(DEPTHD_WITH_PI5_CAPTURE)
+  install(FILES config/pi/depthd-imx296-trigger.conf
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/nuvo-depth/platform/pi5"
+  )
+endif()
 install(FILES qualification/pi5-beta.yaml
   DESTINATION "${CMAKE_INSTALL_DATADIR}/nuvo-depth/qualification"
   COMPONENT device-data
@@ -662,7 +679,6 @@ install(FILES
   deployment/systemd/nuvo-depthd-native.service
   deployment/systemd/nuvo-gateway.service
   deployment/systemd/nuvo-calibration@.service
-  deployment/systemd/nuvo-usb-gadget.service
   deployment/systemd/nuvo-system-agent.socket
   deployment/systemd/nuvo-setup.service
   deployment/systemd/nuvo-system-agent@.service
@@ -670,6 +686,11 @@ install(FILES
   deployment/systemd/nuvo-transport-rollback.timer
   DESTINATION "lib/systemd/system"
 )
+if(DEPTHD_WITH_PI5_CAPTURE)
+  install(FILES deployment/systemd/nuvo-usb-gadget.service
+    DESTINATION "lib/systemd/system"
+  )
+endif()
 install(PROGRAMS tools/pi/nuvo_trigger_prepare.py
   DESTINATION "lib/nuvo-depth" RENAME nuvo-trigger-prepare
 )

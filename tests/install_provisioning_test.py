@@ -296,8 +296,19 @@ class ProvisioningTest(unittest.TestCase):
             with self.assertRaises(ValueError): installer.preflight(self.root,manifest,architecture=arch,kernel=kernel,run=runner)
         (self.root/"etc/os-release").write_text("ID=debian\nVERSION_CODENAME=bookworm\n")
         with self.assertRaises(ValueError): installer.preflight(self.root,manifest,architecture="arm64",kernel="qualified",run=runner)
+        override = installer.preflight(self.root, manifest, architecture="arm64", kernel="untested", run=runner, allow_untested_platform=True)
+        self.assertEqual(override["codename"], "bookworm")
+        self.assertTrue(override["untested_platform"])
+        with self.assertRaises(ValueError):
+            installer.preflight(self.root, manifest, architecture="armhf", kernel="untested", run=runner, allow_untested_platform=True)
         (self.root/"proc/device-tree/model").write_text("Raspberry Pi 4")
         with self.assertRaises(ValueError): installer.preflight(self.root,manifest,architecture="arm64",kernel="qualified",run=runner)
+        with self.assertRaises(ValueError):
+            installer.preflight(self.root, manifest, architecture="arm64", kernel="untested", run=runner, allow_untested_platform=True)
+        args = options(True)
+        args.allow_untested_platform = True
+        plan = installer.collect_plan(self.root, args, input_fn=mock.Mock(side_effect=AssertionError("factory prompted")), password_fn=mock.Mock(side_effect=AssertionError("factory prompted")))
+        self.assertTrue(plan["allow_untested_platform"])
 
     def test_http_setup_rejects_foreign_origin_bad_nonce_and_non_ap_mutations(self):
         # Loopback stands in for an AP address only in this HTTP fixture.

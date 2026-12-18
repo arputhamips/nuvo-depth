@@ -209,6 +209,31 @@ int main() {
             "allocation replacement did not remap safely");
     check_full_range_rgb(replacement, right);
     require(starts == ends, "RGB references left DMA synchronization outstanding");
+    {
+      // Overlapping fallback acquisitions must synchronize once (0->1 / 1->0).
+      auto req_a = depthd::make_cpu_dmabuf_processing_request(pair(replacement, right, 5U, 1U));
+      auto req_b = depthd::make_cpu_dmabuf_processing_request(pair(replacement, right, 5U, 2U));
+      const auto before_overlap_starts = starts.load();
+      const auto before_overlap_ends = ends.load();
+      auto map_a = req_a.dmabuf->acquire_cpu_fallback();
+      require(starts.load() == before_overlap_starts + 2U && ends.load() == before_overlap_ends,
+              "first acquisition did not start DMA sync");
+      auto map_b = req_b.dmabuf->acquire_cpu_fallback();
+      require(starts.load() == before_overlap_starts + 2U && ends.load() == before_overlap_ends,
+              "overlapping reader issued duplicate DMA_BUF_SYNC_START");
+      map_a = {};
+      req_a = {};
+      require(ends.load() == before_overlap_ends,
+              "early reader release emitted premature DMA_BUF_SYNC_END");
+      map_b = {};
+      req_b = {};
+      require(ends.load() == before_overlap_ends + 2U,
+              "final reader release did not emit DMA_BUF_SYNC_END");
+    }
+    depthd::clear_cpu_dmabuf_mapping_cache();
+    const auto cleared = depthd::cpu_dmabuf_mapping_stats();
+    require(cleared.cached_mappings == 0U && cleared.cached_bytes == 0U,
+            "clear_cpu_dmabuf_mapping_cache left retained entries");
     std::cout << "capture_mapping_cache_test: pass\n";
   } catch (const std::exception& error) {
     std::cerr << "capture_mapping_cache_test: " << error.what() << '\n'; return 1;

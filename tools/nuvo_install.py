@@ -67,6 +67,7 @@ def collect_plan(root, args, input_fn=input, password_fn=None):
             "wifi_interface": args.wifi_interface or old.get("wifi_interface", "wlan0"),
             "ap_address": args.ap_address or old.get("ap_address", "192.168.4.1/24"),
             "calibration_bundle": args.calibration_bundle, "calibration_namespace": "factory" if args.factory else "user",
+            "allow_untested_platform": bool(getattr(args, "allow_untested_platform", False)),
             "reboot": args.reboot, "activate_now": False}
     country = getattr(args, "wifi_country", None) or old.get("wifi_country", "")
     if not country and (root / "etc/default/crda").is_file():
@@ -126,7 +127,7 @@ def summary(plan):
         "calibration": "bundle supplied" if plan.get("calibration_bundle") else "preserve existing / pending"}
 
 
-def preflight(root, manifest=None, *, architecture=None, kernel=None, run=setup.command):
+def preflight(root, manifest=None, *, architecture=None, kernel=None, run=setup.command, allow_untested_platform=False):
     model = setup.admin.device_model(root)
     if not model.startswith("Raspberry Pi 5"):
         raise ValueError("run on a supported Raspberry Pi 5; detected: " + model)
@@ -135,21 +136,23 @@ def preflight(root, manifest=None, *, architecture=None, kernel=None, run=setup.
         if "=" in line:
             key, value = line.split("=", 1)
             os_values[key] = value.strip('"')
-    if os_values.get("ID") not in {"debian", "raspbian"} or os_values.get("VERSION_CODENAME") != "trixie":
-        raise ValueError("use the published qualified Raspberry Pi OS 64-bit Trixie image")
+    codename = os_values.get("VERSION_CODENAME") or "unknown"
+    if (os_values.get("ID") not in {"debian", "raspbian"} or codename != "trixie") and not allow_untested_platform:
+        raise ValueError("use the published qualified Raspberry Pi OS 64-bit Trixie image (or pass --allow-untested-platform)")
     architecture = architecture or run(["dpkg", "--print-architecture"]).stdout.strip()
     if architecture != "arm64":
         raise ValueError("64-bit arm64 userspace is required")
     kernel = kernel or platform.release()
-    if manifest and kernel not in manifest["platform"]["kernels"]:
-        raise ValueError("kernel is outside this release's qualified cohort; use its documented base OS image")
+    if manifest and kernel not in manifest["platform"]["kernels"] and not allow_untested_platform:
+        raise ValueError("kernel is outside this release's qualified cohort; use its documented base OS image (or pass --allow-untested-platform)")
     if not setup.admin.boot_config(root).with_name("cmdline.txt").is_file():
         raise ValueError("Raspberry Pi boot command line is missing; use the qualified base OS image")
     if run(["dpkg", "--audit"]).stdout.strip():
         raise ValueError("repair the existing interrupted dpkg transaction before installing Nuvo")
     if run(["systemctl", "is-active", "NetworkManager.service"], check=False).returncode:
         raise ValueError("the supported image must have NetworkManager active")
-    return {"model": model, "architecture": architecture, "kernel": kernel, "codename": "trixie"}
+    return {"model": model, "architecture": architecture, "kernel": kernel, "codename": codename,
+            "untested_platform": bool(allow_untested_platform)}
 
 
 def check_ap(plan, run=setup.command):
@@ -211,7 +214,7 @@ def install_worker(root, job, run=setup.command):
     with install_lock(root, wait=True):
         try:
             manifest, packages = release.acquire_release(Path(job["bundle"]), Path(job["public_key"]), job["repository"], job["tag"], bundle=job["bundle"])
-            preflight(root, manifest, run=run)
+            preflight(root, manifest, run=run, allow_untested_platform=bool(plan.get("allow_untested_platform", False)))
             check_ap(plan, run)
             with setup.setup_lock(root):
                 state = setup.read(root, setup.STATE, {})
@@ -282,6 +285,7 @@ def parse():
     parser.add_argument("--wifi-country", help="actual two-letter operating country; required factory input if OS country is unset")
     parser.add_argument("--ap-address", help="AP address (preserve existing; default 192.168.4.1/24)")
     parser.add_argument("--reboot", action="store_true")
+    parser.add_argument("--allow-untested-platform", action="store_true", help="allow installation on an untested OS codename or kernel")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
@@ -302,7 +306,7 @@ def main():
             install_worker(root, setup.read(root, JOB)); return
         if not args.factory and not sys.stdin.isatty():
             raise ValueError("normal setup needs an interactive terminal; --factory is only for manufacturing")
-        print(json.dumps(preflight(root), indent=2))
+        print(json.dumps(preflight(root, allow_untested_platform=args.allow_untested_platform), indent=2))
         plan = collect_plan(root, args)
         check_ap(plan)
         print(json.dumps(summary(plan), indent=2))
@@ -318,7 +322,7 @@ def main():
             else:
                 raise ValueError("TODO(RELEASE_TRUST): configure the pinned public key or pass --public-key")
             manifest, packages = release.acquire_release(temporary / "release", key, args.repository or None, args.release, args.bundle)
-            print(json.dumps(preflight(root, manifest), indent=2))
+            print(json.dumps(preflight(root, manifest, allow_untested_platform=args.allow_untested_platform), indent=2))
             if args.dry_run:
                 print("Dry run: signed release verified; no package/platform/service changes applied."); return
             if shutil.disk_usage("/").free < sum(p.stat().st_size for p in packages) * 5 + 512 * 1024**2:

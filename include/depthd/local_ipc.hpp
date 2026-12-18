@@ -84,6 +84,8 @@ class SeqpacketConnection final {
   [[nodiscard]] int native_handle() const noexcept;
   void send_packet(std::span<const std::byte> payload,
                    std::span<const int> handles = {}) const;
+  [[nodiscard]] bool try_send_packet_nonblocking(
+      std::span<const std::byte> payload) const noexcept;
   [[nodiscard]] ReceivedPacket receive_packet(
       std::size_t maximum_payload_bytes,
       std::size_t maximum_handles = 16U,

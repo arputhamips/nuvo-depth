@@ -86,6 +86,7 @@ struct PipelineArguments {
   std::uint32_t frames{};
   std::uint32_t pair_timeout_ms{3'000U};
   bool allow_provisional_depth{};
+  bool uncalibrated_raw_only{};
   bool live{};
 };
 
@@ -179,6 +180,10 @@ PipelineArguments parse_pipeline_arguments(const int argc, char** argv,
       result.allow_provisional_depth = true;
       continue;
     }
+    if (option == "--uncalibrated-raw-only") {
+      result.uncalibrated_raw_only = true;
+      continue;
+    }
     if (index + 1 >= argc) {
       throw std::invalid_argument(std::string(option) + " requires a value");
     }
@@ -217,6 +222,21 @@ PipelineArguments parse_pipeline_arguments(const int argc, char** argv,
     } else {
       throw std::invalid_argument("unknown pipeline option: " +
                                   std::string(option));
+    }
+  }
+  if (result.uncalibrated_raw_only) {
+    if (!live) {
+      throw std::invalid_argument(
+          "--uncalibrated-raw-only is supported only with --run");
+    }
+    if (result.allow_provisional_depth) {
+      throw std::invalid_argument(
+          "--uncalibrated-raw-only cannot be combined with "
+          "--allow-provisional-depth");
+    }
+    if (result.diagnostic_raw_snapshots) {
+      throw std::invalid_argument(
+          "--uncalibrated-raw-only cannot be combined with --snapshot-dir");
     }
   }
   if (!live && (result.left_image.empty() || result.right_image.empty() ||
@@ -324,6 +344,7 @@ struct NativeActivityTelemetry {
 
 struct NativeCaptureContext final : depthd::CapturePublicationContext {
   depthd::FrameSetIdentity identity;
+  depthd::ipc_v2::ProductMask raw_admitted_products{};
   NativeActivityTelemetry activity;
   CaptureTelemetry capture;
   ExposureTelemetry exposure;
@@ -414,6 +435,7 @@ depthd::RuntimeFactoryOptions runtime_options(
   depthd::RuntimeFactoryOptions result;
   result.allow_provisional_depth_for_engineering =
       arguments.allow_provisional_depth;
+  result.uncalibrated_raw_only = arguments.uncalibrated_raw_only;
   if (arguments.live) {
     result.stereo_control_file = arguments.stereo_control_path.string();
   }
@@ -1146,11 +1168,15 @@ void fulfill_calibration_capture(
 }
 
 void trace_depth_frame(const std::filesystem::path& directory,
-                       const depthd::FrameSetStorage& frame) {
+                       const depthd::FrameSetStorage& frame,
+                       const bool uncalibrated_raw_only) {
   if (directory.empty()) return;
   const auto sequence = frame.metadata.frame.capture_sequence;
+  const auto trace_products =
+      uncalibrated_raw_only ? frame.available_products
+                            : depthd::ipc_v2::kAllProducts;
   const auto message = depthd::wire::make_frame_set_message(
-      frame, depthd::ipc_v2::kAllProducts, sequence);
+      frame, trace_products, sequence);
   const auto bytes = depthd::wire::serialize(message);
   write_bytes(directory / ("post_depth_" + std::to_string(sequence) +
                             ".nuv"), bytes.data(), bytes.size());
@@ -1165,7 +1191,7 @@ int run_native_daemon(const PipelineArguments& arguments) {
     std::filesystem::create_directories(arguments.trace_directory);
   }
   const auto loaded = depthd::config::load(arguments.config_path);
-  const auto calibration = prepare_calibration(arguments, loaded.effective);
+  auto calibration = prepare_calibration(arguments, loaded.effective);
   std::ifstream identity_input(arguments.device_identity_path);
   std::string device_uuid;
   if (!identity_input || !std::getline(identity_input, device_uuid) ||
@@ -1212,6 +1238,7 @@ int run_native_daemon(const PipelineArguments& arguments) {
   lane_options.frame_pool_payload_budget_bytes = image_budget;
   auto image_pipeline = depthd::make_native_pipeline(
       loaded.effective, calibration, identity, lane_options);
+  calibration.maps = {};
   depthd::BoundedNativeScheduler scheduler(
       {1U, 1U}, std::move(pipeline), std::move(image_pipeline));
 #if defined(DEPTHD_WITH_LOCAL_FRAME_SERVER)
@@ -1246,6 +1273,19 @@ int run_native_daemon(const PipelineArguments& arguments) {
 #endif
       );
   image_encoder.set_demand(0.0);
+  scheduler.set_preview_transfer_callback(
+      [&image_encoder](
+          const std::shared_ptr<const depthd::CapturePublicationContext>& from,
+          const std::shared_ptr<const depthd::CapturePublicationContext>& to) {
+        const auto from_context =
+            std::dynamic_pointer_cast<const NativeCaptureContext>(from);
+        const auto to_context =
+            std::dynamic_pointer_cast<const NativeCaptureContext>(to);
+        if (from_context && to_context) {
+          image_encoder.transfer_native_capture(from_context->identity,
+                                                to_context->identity);
+        }
+      });
 #endif
   auto capture = depthd::make_pi5_libcamera_capture_source();
   if (!capture) {
@@ -1276,6 +1316,7 @@ int run_native_daemon(const PipelineArguments& arguments) {
       (!calibration.right_camera_id.empty() &&
        calibration.right_camera_id != session.right.binding.camera.stable_id)) {
     capture->stop();
+    depthd::clear_cpu_dmabuf_mapping_cache();
     throw std::runtime_error(
         "active calibration does not match the bound logical cameras");
   }
@@ -1325,16 +1366,23 @@ int run_native_daemon(const PipelineArguments& arguments) {
         depthd::ipc_v2::ProductMask products{};
         double raw_cadence{};
         double preview_cadence{};
+        const auto allowed_products =
+            arguments.uncalibrated_raw_only
+                ? depthd::ipc_v2::kUncalibratedRawProducts
+                : depthd::ipc_v2::kSupportedProducts;
 #if defined(DEPTHD_WITH_LOCAL_FRAME_SERVER)
         const auto demand = local_frames.demand();
-        products = demand.products;
+        products = demand.products & allowed_products;
         raw_cadence = demand.cadence_hz;
-        preview_cadence = demand.preview_cadence_hz;
+        preview_cadence =
+            arguments.uncalibrated_raw_only ? 0.0 : demand.preview_cadence_hz;
 #endif
         // Explicit diagnostic outputs count as consumers. Normal production
         // has no such demand and performs no product work while unsubscribed.
         if (arguments.diagnostic_raw_snapshots || !arguments.trace_directory.empty()) {
-          products |= depthd::ipc_v2::kAllProducts;
+          products |= arguments.uncalibrated_raw_only
+                          ? depthd::ipc_v2::kUncalibratedRawProducts
+                          : depthd::ipc_v2::kAllProducts;
           raw_cadence = std::max(raw_cadence, loaded.effective.capture.target_hz);
         }
         const auto raw_product_demand = products;
@@ -1345,56 +1393,46 @@ int run_native_daemon(const PipelineArguments& arguments) {
         bool image_due{}, matcher_due{};
         if (!arguments.diagnostic_raw_snapshots && arguments.trace_directory.empty()) {
           products = 0U;
-          image_due = raw_capture_cadence.admit(context->identity, demand.image_products, demand.image_cadence_hz);
-          matcher_due = matcher_capture_cadence.admit(context->identity, demand.matcher_products, demand.matcher_cadence_hz);
+          const auto image_products = demand.image_products & allowed_products;
+          const auto matcher_products =
+              arguments.uncalibrated_raw_only ? 0U : demand.matcher_products;
+          image_due = raw_capture_cadence.admit(context->identity, image_products, demand.image_cadence_hz);
+          matcher_due = matcher_capture_cadence.admit(context->identity, matcher_products, demand.matcher_cadence_hz);
           if (image_due) {
-            independent_images = demand.image_products;
+            independent_images = image_products;
             products |= independent_images;
           }
           if (matcher_due) {
-            products |= demand.matcher_products;
-            associated_images = demand.matcher_products & depthd::ipc_v2::kImageProducts;
+            products |= matcher_products;
+            associated_images = matcher_products & depthd::ipc_v2::kImageProducts;
           }
           raw_due = products != 0U;
+          context->raw_admitted_products = products;
         } else
 #endif
-        raw_due = raw_capture_cadence.admit(context->identity, products, raw_cadence);
+        {
+          raw_due = raw_capture_cadence.admit(context->identity, products, raw_cadence);
+#if defined(DEPTHD_WITH_LOCAL_FRAME_SERVER)
+          context->raw_admitted_products =
+              raw_due ? (demand.products & allowed_products) : 0U;
+#endif
+        }
         if (!raw_due) {
           if (raw_product_demand != 0U && raw_cadence > 0.0) ++capture_activity.raw_cadence_skipped;
           products = 0U;
         }
-        auto processing = depthd::make_cpu_dmabuf_processing_request(std::move(pair));
-        processing.products = products;
-        const auto requested_at_capture = exposure_controller.command();
-        exposure_controller.update_applied_controls({context->capture.left_exposure_us,
-            context->capture.right_exposure_us, context->capture.left_analogue_gain,
-            context->capture.right_analogue_gain});
-        if (exposure_controller.should_meter_next_frame()) {
-          if (!processing.dmabuf || !processing.dmabuf->acquire_cpu_fallback) {
-            throw std::runtime_error("auto exposure requires mappable ISP luma planes");
-          }
-          const auto mapped = processing.dmabuf->acquire_cpu_fallback();
-          // Reuse this interval's metering maps for an admitted mono preview
-          // or CPU native product instead of mapping the same leased luma again.
-          processing.left_mapping_owner = mapped.left_owner;
-          processing.right_mapping_owner = mapped.right_owner;
-          processing.left = mapped.left;
-          processing.right = mapped.right;
-          processing.dmabuf->left_cpu_fallback = mapped.left;
-          processing.dmabuf->right_cpu_fallback = mapped.right;
-          if (const auto command = exposure_controller.observe(mapped.left, mapped.right)) {
-            capture->set_controls(capture_controls(*command));
-          }
-        } else {
-          exposure_controller.skip_observation_frame();
-        }
+        bool preview_due = false;
 #if defined(DEPTHD_WITH_IMAGE_ENCODER)
         const auto encoding = image_encoder.configuration();
-        if (!depthd::encoding::encoded_enabled(encoding)) preview_cadence = 0.0;
+        if (!depthd::encoding::encoded_enabled(encoding) ||
+            arguments.uncalibrated_raw_only) {
+          preview_cadence = 0.0;
+        }
         image_encoder.set_demand(preview_cadence);
-        bool preview_due = preview_cadence > 0.0;
+        preview_due = preview_cadence > 0.0 && !arguments.uncalibrated_raw_only;
 #if defined(DEPTHD_WITH_LOCAL_FRAME_SERVER)
-        if (!arguments.diagnostic_raw_snapshots && arguments.trace_directory.empty()) {
+        if (preview_due && !arguments.diagnostic_raw_snapshots &&
+            arguments.trace_directory.empty()) {
           preview_due = depthd::preview_capture_aligned(
               std::min(preview_cadence, static_cast<double>(encoding.cadence_hz)),
               demand.matcher_cadence_hz, matcher_due, demand.image_cadence_hz, image_due,
@@ -1402,6 +1440,35 @@ int run_native_daemon(const PipelineArguments& arguments) {
               matcher_capture_cadence.next_due_time_ns(), raw_capture_cadence.next_due_time_ns());
         }
 #endif
+#endif
+        auto processing = depthd::make_cpu_dmabuf_processing_request(std::move(pair));
+        processing.products = products;
+        const auto requested_at_capture = exposure_controller.command();
+        exposure_controller.update_applied_controls({context->capture.left_exposure_us,
+            context->capture.right_exposure_us, context->capture.left_analogue_gain,
+            context->capture.right_analogue_gain});
+        if (products != 0U || preview_due) {
+          if (exposure_controller.should_meter_next_frame()) {
+            if (!processing.dmabuf || !processing.dmabuf->acquire_cpu_fallback) {
+              throw std::runtime_error("auto exposure requires mappable ISP luma planes");
+            }
+            const auto mapped = processing.dmabuf->acquire_cpu_fallback();
+            // Reuse this interval's metering maps for an admitted mono preview
+            // or CPU native product instead of mapping the same leased luma again.
+            processing.left_mapping_owner = mapped.left_owner;
+            processing.right_mapping_owner = mapped.right_owner;
+            processing.left = mapped.left;
+            processing.right = mapped.right;
+            processing.dmabuf->left_cpu_fallback = mapped.left;
+            processing.dmabuf->right_cpu_fallback = mapped.right;
+            if (const auto command = exposure_controller.observe(mapped.left, mapped.right)) {
+              capture->set_controls(capture_controls(*command));
+            }
+          } else {
+            exposure_controller.skip_observation_frame();
+          }
+        }
+#if defined(DEPTHD_WITH_IMAGE_ENCODER)
         if (preview_due) {
           if (depthd::encoding::requires_depth(encoding.source)) {
             context->encoding_plan = image_encoder.prepare_capture(context->identity);
@@ -1504,8 +1571,8 @@ int run_native_daemon(const PipelineArguments& arguments) {
       auto frame = runner.next(std::chrono::milliseconds(100));
 #if defined(DEPTHD_WITH_SYSTEMD)
       // Readiness still requires a coherent processed frame. Once ready,
-      // bounded storage drops/source gaps must not starve the watchdog.
-      if (ready_notified) {
+      // watchdog pings require capture progress and bounded scheduler queues.
+      if (ready_notified && runner.watchdog_healthy()) {
         (void)sd_notify(0, "WATCHDOG=1");
       }
 #endif
@@ -1522,9 +1589,12 @@ int run_native_daemon(const PipelineArguments& arguments) {
         if ((frame->available_products & depthd::ipc_v2::kMatcherProducts) != 0U) {
           ++matched_published; matched_statistics = frame->stats; matched_statistics_sequence = sequence;
         }
-        trace_depth_frame(arguments.trace_directory, *frame);
+        trace_depth_frame(arguments.trace_directory, *frame,
+                          arguments.uncalibrated_raw_only);
 #if defined(DEPTHD_WITH_LOCAL_FRAME_SERVER)
-        local_frames.publish(frame);
+        if ((frame->available_products & context->raw_admitted_products) != 0U) {
+          local_frames.publish(frame, context->raw_admitted_products);
+        }
 #endif
 #if defined(DEPTHD_WITH_IMAGE_ENCODER)
         (void)image_encoder.submit_native(frame, context->encoding_plan);
@@ -1598,7 +1668,6 @@ int run_native_daemon(const PipelineArguments& arguments) {
         (void)sd_notify(0, "READY=1\nSTATUS=Associated capture ready; outputs follow subscriber demand");
         ready_notified = true;
       }
-      (void)sd_notify(0, "WATCHDOG=1");
 #endif
       // A finite engineering image/idle run must also terminate without a raw
       // product subscriber. Diagnostic raw runs retain their published limit.

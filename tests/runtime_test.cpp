@@ -422,7 +422,10 @@ void test_pool_clears_optional_preview_products() {
   frame.reset();
   frame = instance.process(request(22U, released));
   require(frame->left_color_yuv420.empty() &&
-              frame->right_color_yuv420.empty(),
+              frame->right_color_yuv420.empty() &&
+              frame->left_color_yuv420.capacity() == 0U &&
+              frame->right_color_yuv420.capacity() == 0U &&
+              frame->left_rgb.capacity() == 0U,
           "raw-only frame retained a prior color preview");
 }
 
@@ -884,6 +887,44 @@ void test_bounded_pool_capacity_and_capture_metadata() {
           result->capture_metadata->left.exposure_time_us == 7000 &&
           result->capture_metadata->right.analogue_gain == 2.0 && result->matching_calibration && result->image_calibration,
           "publication lost capture or calibration metadata before release");
+
+  auto raw_config = configuration();
+  raw_config.raw_mono_only = true;
+  depthd::NativeProcessingPipeline raw_pipeline(
+      raw_config, std::make_unique<CopyRectifier>(),
+      std::make_unique<FixedStereo>(raw_config.matching_calibration.grid));
+  require(raw_pipeline.raw_mono_only(), "raw_mono_only accessor disagreed");
+  auto mono_request = request(2U, released);
+  mono_request.products =
+      depthd::ipc_v2::product_bit(depthd::ipc_v2::ProductKind::kLeftMono) |
+      depthd::ipc_v2::product_bit(depthd::ipc_v2::ProductKind::kRightMono);
+  const auto mono_frame = raw_pipeline.process(std::move(mono_request));
+  require(mono_frame && mono_frame->available_products ==
+                            (depthd::ipc_v2::product_bit(depthd::ipc_v2::ProductKind::kLeftMono) |
+                             depthd::ipc_v2::product_bit(depthd::ipc_v2::ProductKind::kRightMono)),
+          "raw-mono-only pipeline failed valid raw mono request");
+  bool rejected_depth = false;
+  try {
+    (void)raw_pipeline.process(request(3U, released));
+  } catch (const std::invalid_argument&) {
+    rejected_depth = true;
+  }
+  require(rejected_depth, "raw-mono-only pipeline admitted non-raw product");
+
+  depthd::BoundedNativeScheduler raw_scheduler(
+      {1U, 1U}, std::make_unique<depthd::NativeProcessingPipeline>(
+                    raw_config, std::make_unique<CopyRectifier>(),
+                    std::make_unique<FixedStereo>(
+                        raw_config.matching_calibration.grid)));
+  bool rejected_scheduler = false;
+  try {
+    (void)raw_scheduler.try_submit(request(4U, released));
+  } catch (const std::invalid_argument&) {
+    rejected_scheduler = true;
+  }
+  raw_scheduler.stop();
+  require(rejected_scheduler,
+          "raw-mono-only scheduler did not reject non-raw product");
 }
 
 }  // namespace

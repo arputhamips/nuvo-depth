@@ -68,7 +68,8 @@ class LocalFrameClient final {
   [[nodiscard]] std::optional<MappedLocalFrame> next_mapped(
       const LocalFrameCursor& after = {},
       std::chrono::milliseconds timeout = std::chrono::milliseconds(400),
-      std::size_t maximum_wire_bytes = 16U * 1024U * 1024U);
+      std::size_t maximum_wire_bytes = wire::kHeaderBytes +
+          wire::kHardMaximumMetadataBytes + wire::kHardMaximumPayloadBytes);
   [[nodiscard]] std::optional<MappedLocalFrame> next_encoded_mapped(
       const LocalFrameCursor& after = {},
       std::chrono::milliseconds timeout = std::chrono::milliseconds(400),
@@ -91,7 +92,8 @@ class LocalFrameServer final {
   LocalFrameServer(const LocalFrameServer&) = delete;
   LocalFrameServer& operator=(const LocalFrameServer&) = delete;
 
-  void publish(std::shared_ptr<const FrameSetStorage> frame);
+  void publish(std::shared_ptr<const FrameSetStorage> frame,
+               ProductMask admitted_products = kSupportedProducts);
   // Empty bytes invalidate the current preview after demand/configuration changes.
   void publish_encoded(const LocalFrameCursor& cursor, std::span<const std::byte> bytes);
   [[nodiscard]] LocalFrameDemand demand() const noexcept;
@@ -106,8 +108,19 @@ class LocalFrameServer final {
   mutable std::mutex mutex_;
   std::mutex serialization_mutex_;
   std::condition_variable changed_;
-  std::shared_ptr<const FrameSetStorage> latest_;
-  std::shared_ptr<const FrameSetStorage> latest_matcher_;
+  struct PublishedFrame {
+    std::shared_ptr<const FrameSetStorage> frame;
+    ProductMask available_products{};
+  };
+  struct SessionScope {
+    std::array<std::uint8_t, 16> device_uuid{};
+    std::array<std::uint8_t, 16> run_uuid{};
+    std::uint64_t capture_epoch{};
+    std::uint64_t configuration_epoch{};
+  };
+  std::optional<SessionScope> active_session_scope_;
+  std::optional<PublishedFrame> latest_image_;
+  std::optional<PublishedFrame> latest_matcher_;
   struct EncodedPublication { LocalFrameCursor cursor; SealedSharedMemory memory; };
   std::shared_ptr<const EncodedPublication> encoded_;
   struct CachedFrame {
@@ -125,11 +138,14 @@ class LocalFrameServer final {
     double cadence_hz{};
     double preview_cadence_hz{};
     bool pair_preview{};
+    bool persistent{};
     bool waiting{};
   };
   std::map<std::uint64_t, ClientDemand> clients_;
   std::uint64_t next_client_id_{1U};
   LocalFrameDemand demand_{};
+  ProductMask persistent_image_products_{};
+  ProductMask persistent_matcher_products_{};
   bool stopping_{};
   std::thread worker_;
 };

@@ -97,6 +97,9 @@ def main():
         disparity_only['selected_products'] = disparity_only['available_products'] = 4
         check(disparity_only, struct.pack('<ff', 5., math.nan))
         check(disparity_only, struct.pack('<ff', 64., math.nan), accepted=False)
+        zero_disparity = copy.deepcopy(disparity_only)
+        zero_disparity['disparity_metadata']['accepted_min_px'] = 0.0
+        check(zero_disparity, struct.pack('<ff', 0.0, math.nan))
         # A depth-only subscription needs no image/disparity product or geometry.
         depth_only = copy.deepcopy(metadata)
         depth_only['products'] = depth_only['products'][1:]

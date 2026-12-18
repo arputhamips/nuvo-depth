@@ -23,7 +23,7 @@ import sys
 if (Path(__file__).parent.parent / 'nuvo_calibration_store.py').is_file():
     sys.path.insert(0,str(Path(__file__).parent.parent))
 from nuvo_calibration_store import (sha256,fsync_directory,atomic_json,atomic_bytes,
-    exclusive_lock,try_lock,verify_factory_signature,validate_bundle,
+    ensure_shared_dir,exclusive_lock,try_lock,verify_factory_signature,validate_bundle,
     provisioning_status,restart_depth_service,CalibrationStore as _SharedCalibrationStore)
 
 SCHEMA = 1
@@ -580,7 +580,7 @@ def create_web_session(state_root: Path, configuration: object) -> dict:
             raise ValueError("calibration retained session limit reached; finish or allow idle sessions to expire")
         if sum(_session_charge(path) for path in retained) + base_budget > MAX_SESSION_STORE_BYTES:
             raise ValueError("calibration session store storage quota reached")
-        directory.parent.mkdir(parents=True, exist_ok=True)
+        ensure_shared_dir(directory.parent, mode=0o750, group="nuvo-video")
         staging = Path(tempfile.mkdtemp(prefix=".session-staging-", dir=directory.parent))
         try:
             os.chmod(staging, 0o750)
@@ -942,7 +942,7 @@ def _analyze_web_capture(state_root: Path, session_id: str, capture_id: str,
     request_path = None
     error_path = None
     if request_root is not None:
-        request_root.mkdir(parents=True, exist_ok=True)
+        ensure_shared_dir(request_root, stop_at=request_root.parent, mode=0o750, group="nuvo-video")
         request_path = request_root / f"{session_id}--{capture_id}.request"
         error_path = request_path.with_name(request_path.name + ".error")
         profile = configuration["profile"]

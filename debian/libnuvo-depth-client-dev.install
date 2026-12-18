@@ -1,0 +1,4 @@
+usr/include/nuvo/client.hpp
+usr/lib/*/libnuvo_depth_client.a
+usr/lib/*/cmake/nuvo_depth_client/
+usr/share/doc/nuvo_depth_client/

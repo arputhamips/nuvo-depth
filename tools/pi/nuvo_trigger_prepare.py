@@ -115,8 +115,8 @@ def main():
         if not compatible.exists() or b'brcm,bcm2712' not in compatible.read_bytes().split(b'\0'):
             return
     line = trigger['line']
-    if not 0 <= line <= 27 or trigger['gpiochip'] != '/dev/gpiochip0':
-        raise RuntimeError('RP1 PIO trigger requires RP1 GPIO 0..27 on gpiochip0')
+    if not 0 <= line <= 27 or trigger['gpiochip'] not in {'/dev/gpiochip0', '/dev/gpiochip4'}:
+        raise RuntimeError('RP1 PIO trigger requires RP1 GPIO 0..27 on gpiochip0 or gpiochip4')
     with stage('find_channel'):
         chip = find_channel(line)
     if chip is None:

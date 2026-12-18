@@ -117,4 +117,16 @@ int main() {
     (void)depthd::make_native_pipeline(loaded.effective, measured, identity,
                                      engineering);
   }, "provisional seed geometry disagreement was accepted");
+
+  depthd::RuntimeFactoryOptions raw_only;
+  raw_only.uncalibrated_raw_only = true;
+  auto raw_pipeline = depthd::make_native_pipeline(
+      loaded.effective, calibration, identity, raw_only);
+  assert(raw_pipeline != nullptr && raw_pipeline->raw_mono_only());
+  auto invalid_combo = raw_only;
+  invalid_combo.allow_provisional_depth_for_engineering = true;
+  expect_rejection([&] {
+    (void)depthd::make_native_pipeline(loaded.effective, calibration, identity,
+                                     invalid_combo);
+  }, "uncalibrated raw-only was allowed alongside provisional depth");
 }

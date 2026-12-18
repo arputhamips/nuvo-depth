@@ -146,9 +146,15 @@ std::unique_ptr<NativeProcessingPipeline> make_native_pipeline(
     throw std::invalid_argument(
         "runtime geometry disagrees with prepared calibration projections");
   }
+  if (options.uncalibrated_raw_only &&
+      options.allow_provisional_depth_for_engineering) {
+    throw std::invalid_argument(
+        "uncalibrated raw-only mode cannot be combined with provisional depth");
+  }
   if (calibration.authority ==
           CalibrationAuthority::kProvisionalRecalibrationRequired &&
-      !options.allow_provisional_depth_for_engineering) {
+      !options.allow_provisional_depth_for_engineering &&
+      !options.uncalibrated_raw_only) {
     throw std::invalid_argument(
         "provisional calibration requires the explicit engineering-depth opt-in");
   }
@@ -229,10 +235,12 @@ std::unique_ptr<NativeProcessingPipeline> make_native_pipeline(
 
   NativePipelineConfiguration pipeline_configuration;
   pipeline_configuration.image_only = options.image_only;
+  pipeline_configuration.raw_mono_only = options.uncalibrated_raw_only;
   pipeline_configuration.configuration_epochs = options.configuration_epochs;
   pipeline_configuration.frame_pool_capacity = bounded_frame_pool_capacity(
       calibration.image_view.grid, calibration.matching_view.grid,
-      options.frame_pool_capacity, options.frame_pool_payload_budget_bytes, options.image_only);
+      options.frame_pool_capacity, options.frame_pool_payload_budget_bytes,
+      options.image_only || options.uncalibrated_raw_only);
   if (pipeline_configuration.frame_pool_capacity < 2U) {
     throw std::invalid_argument(
         "native publication requires at least two frame slots; increase the explicit payload budget or reduce geometry");
@@ -249,8 +257,9 @@ std::unique_ptr<NativeProcessingPipeline> make_native_pipeline(
       options.allow_provisional_depth_for_engineering;
   return std::make_unique<NativeProcessingPipeline>(
       pipeline_configuration, std::move(rectifier),
-      options.image_only ? make_cpu_sgbm_metadata_backend(stereo_configuration) :
-                           make_cpu_sgbm_native_backend(stereo_configuration),
+      (options.image_only || options.uncalibrated_raw_only)
+          ? make_cpu_sgbm_metadata_backend(stereo_configuration)
+          : make_cpu_sgbm_native_backend(stereo_configuration),
       std::move(rgb_rectifier));
 }
 

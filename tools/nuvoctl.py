@@ -414,6 +414,9 @@ def validate_stereo(value: dict) -> dict:
     if value["median_filter_size"] not in {0,3,5}:
         raise ValueError("median_filter_size must be 0, 3, or 5")
     bounded("opencv_threads",1,4)
+    if value["algorithm"] == "sgbm" and value["sgbm_mode"] == "hh":
+        if 728 * 544 * value["search_range"] > 40_000_000:
+            raise ValueError("sgbm hh mode requires a smaller search_range on the Pi 5 memory budget")
     return value
 
 

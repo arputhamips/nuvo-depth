@@ -24,6 +24,8 @@ inline constexpr ProductMask kLegacyDefaultProducts = (1U << kLegacyProductCount
 // Compatibility alias: this is the original six-product default, not all outputs.
 inline constexpr ProductMask kAllProducts = kLegacyDefaultProducts;
 inline constexpr ProductMask kSupportedProducts = (1U << kProductCount) - 1U;
+inline constexpr ProductMask kUncalibratedRawProducts =
+    product_bit(ProductKind::kLeftMono) | product_bit(ProductKind::kRightMono);
 inline constexpr ProductMask kMatcherProducts =
     product_bit(ProductKind::kDisparity) | product_bit(ProductKind::kDepth) |
     product_bit(ProductKind::kConfidence) | product_bit(ProductKind::kValidity);

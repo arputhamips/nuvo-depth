@@ -118,6 +118,16 @@ void validate_config(const CpuSgbmConfig& config) {
        config.median_filter_size != 5)) {
     throw std::invalid_argument("stereo matcher control is out of range");
   }
+  if (config.algorithm == CpuSgbmConfig::Algorithm::kSgbm &&
+      config.sgbm_mode == "hh") {
+    const auto volume = static_cast<std::uint64_t>(config.working_width) *
+                        config.working_height *
+                        static_cast<std::uint64_t>(config.working_disparities);
+    if (volume > 40'000'000ULL) {
+      throw std::invalid_argument(
+          "SGBM full hh mode volume exceeds the 40M hypothesis memory bound");
+    }
+  }
   const auto search_end =
       static_cast<std::int64_t>(config.working_min_disparity) +
       config.working_disparities;
@@ -255,7 +265,12 @@ class CpuSgbmBackend final : public StereoBackend,
         base_config_.control_file, error);
     if (error) {
       control_time_.reset();
-      configuration_state_.rejection_error = "stereo control file unavailable";
+      if (error == std::errc::no_such_file_or_directory) {
+        configuration_state_.rejection_error.clear();
+      } else {
+        configuration_state_.rejection_error =
+            "stereo control file unavailable";
+      }
       return;
     }
     if (control_time_ && modified == *control_time_) return;

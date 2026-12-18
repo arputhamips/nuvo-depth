@@ -179,54 +179,97 @@ void validate_measurements(const Frame& frame) {
   if (frame.matching_geometry && (depth || disparity))
     require(std::isfinite(offset) && std::isfinite(focal_baseline) && focal_baseline > 0,
             "unrepresentable stereo focal length, baseline or principal offset");
-  for (std::size_t i = 0; i < count; ++i) {
-    const auto z = depth ? float32_le(depth->bytes.data() + 4 * i) : nan;
-    const auto d = disparity ? float32_le(disparity->bytes.data() + 4 * i) : nan;
-    require(!std::isinf(z) && !std::isinf(d), "infinite measurement");
-    const auto code = validity ? std::to_integer<unsigned>(validity->bytes[i]) : 0U;
-    require(code <= 11, "unknown validity code");
-    const bool accepted = validity ? code == 1 : depth ? std::isfinite(z) : std::isfinite(d);
-    if (!accepted) {
-      if (depth) require(std::isnan(z), "invalid depth must be NaN");
-      continue;
-    }
-    if (depth) {
-      require(std::isfinite(z) && z > 0, "accepted depth must be finite and positive");
-      if (frame.depth_constraints)
-        require(z >= frame.depth_constraints->minimum_m && z <= frame.depth_constraints->maximum_m,
-                "accepted depth exceeds declared range");
-    }
-    if (disparity)
-      require(std::isfinite(d), "accepted disparity must be finite");
-    if (frame.disparity_constraints) {
-      const auto& constraints = *frame.disparity_constraints;
-      const auto x = i % reference->grid.width, y = i / reference->grid.width;
-      const auto& roi = constraints.valid_roi;
-      require(x >= roi.x && x < roi.x + roi.width && y >= roi.y && y < roi.y + roi.height,
-              "accepted measurement exceeds valid ROI");
-      if (disparity)
-        require(d >= constraints.accepted_min_px && d < constraints.accepted_max_px,
-                "accepted disparity exceeds declared range");
-    }
-    if (frame.matching_geometry && (depth || disparity)) {
-      if (disparity) {
-        const auto effective = static_cast<double>(d) - offset;
-        require(effective > 0, "accepted effective disparity must be positive");
-        if (depth) {
-          const auto expected = focal_baseline / effective;
-          require(std::isfinite(expected) &&
-                      std::abs(z - expected) <= 1e-4 * std::max(1.0, expected),
-                  "accepted depth/disparity/calibration disagree");
+  const auto* const depth_bytes = depth ? depth->bytes.data() : nullptr;
+  const auto* const disparity_bytes = disparity ? disparity->bytes.data() : nullptr;
+  const auto* const validity_bytes = validity ? validity->bytes.data() : nullptr;
+  const bool has_depth_constraints = frame.depth_constraints.has_value();
+  const auto min_z = has_depth_constraints
+                         ? frame.depth_constraints->minimum_m
+                         : decltype(frame.depth_constraints->minimum_m){};
+  const auto max_z = has_depth_constraints
+                         ? frame.depth_constraints->maximum_m
+                         : decltype(frame.depth_constraints->maximum_m){};
+  const bool has_disp_constraints = frame.disparity_constraints.has_value();
+  const std::size_t roi_x0 =
+      has_disp_constraints ? frame.disparity_constraints->valid_roi.x : 0U;
+  const std::size_t roi_x1 =
+      has_disp_constraints
+          ? static_cast<std::size_t>(frame.disparity_constraints->valid_roi.x) +
+                frame.disparity_constraints->valid_roi.width
+          : 0U;
+  const std::size_t roi_y0 =
+      has_disp_constraints ? frame.disparity_constraints->valid_roi.y : 0U;
+  const std::size_t roi_y1 =
+      has_disp_constraints
+          ? static_cast<std::size_t>(frame.disparity_constraints->valid_roi.y) +
+                frame.disparity_constraints->valid_roi.height
+          : 0U;
+  const auto disp_min =
+      has_disp_constraints
+          ? frame.disparity_constraints->accepted_min_px
+          : decltype(frame.disparity_constraints->accepted_min_px){};
+  const auto disp_max =
+      has_disp_constraints
+          ? frame.disparity_constraints->accepted_max_px
+          : decltype(frame.disparity_constraints->accepted_max_px){};
+  const bool has_geometry =
+      static_cast<bool>(frame.matching_geometry) && (depth_bytes || disparity_bytes);
+  const auto width = static_cast<std::size_t>(reference->grid.width);
+  const auto height = static_cast<std::size_t>(reference->grid.height);
+  (void)count;
+  std::size_t i = 0;
+  for (std::size_t y = 0; y < height; ++y) {
+    const bool y_in_roi = y >= roi_y0 && y < roi_y1;
+    for (std::size_t x = 0; x < width; ++x, ++i) {
+      const auto z = depth_bytes ? float32_le(depth_bytes + 4 * i) : nan;
+      const auto d = disparity_bytes ? float32_le(disparity_bytes + 4 * i) : nan;
+      require(!std::isinf(z) && !std::isinf(d), "infinite measurement");
+      const auto code =
+          validity_bytes ? std::to_integer<unsigned>(validity_bytes[i]) : 0U;
+      require(code <= 11, "unknown validity code");
+      const bool accepted = validity_bytes ? code == 1
+                          : depth_bytes    ? std::isfinite(z)
+                                           : std::isfinite(d);
+      if (!accepted) {
+        if (depth_bytes) require(std::isnan(z), "invalid depth must be NaN");
+        continue;
+      }
+      if (depth_bytes) {
+        require(std::isfinite(z) && z > 0, "accepted depth must be finite and positive");
+        if (has_depth_constraints)
+          require(z >= min_z && z <= max_z,
+                  "accepted depth exceeds declared range");
+      }
+      if (disparity_bytes)
+        require(std::isfinite(d), "accepted disparity must be finite");
+      if (has_disp_constraints) {
+        require(x >= roi_x0 && x < roi_x1 && y_in_roi,
+                "accepted measurement exceeds valid ROI");
+        if (disparity_bytes)
+          require(d >= disp_min && d < disp_max,
+                  "accepted disparity exceeds declared range");
+      }
+      if (has_geometry) {
+        if (disparity_bytes) {
+          const auto effective = static_cast<double>(d) - offset;
+          if (depth_bytes) {
+            require(effective > 0, "accepted effective disparity must be positive");
+            const auto expected = focal_baseline / effective;
+            require(std::isfinite(expected) &&
+                        std::abs(z - expected) <= 1e-4 * std::max(1.0, expected),
+                    "accepted depth/disparity/calibration disagree");
+          }
+        } else if (depth_bytes && has_disp_constraints) {
+          const auto inferred = focal_baseline / z + offset;
+          // Depth was rounded to float32 by the producer. Its inferred disparity
+          // can straddle an interval endpoint by that rounding error.
+          const auto tolerance =
+              1e-6 * std::max({1.0, std::abs(inferred), std::abs(offset)});
+          require(std::isfinite(inferred) &&
+                      inferred >= disp_min - tolerance &&
+                      inferred < disp_max + tolerance,
+                  "accepted depth contradicts declared disparity range");
         }
-      } else if (depth && frame.disparity_constraints) {
-        const auto inferred = focal_baseline / z + offset;
-        const auto& constraints = *frame.disparity_constraints;
-        // Depth was rounded to float32 by the producer. Its inferred disparity
-        // can straddle an interval endpoint by that rounding error.
-        const auto tolerance = 1e-6 * std::max({1.0, std::abs(inferred), std::abs(offset)});
-        require(std::isfinite(inferred) && inferred >= constraints.accepted_min_px - tolerance &&
-                    inferred < constraints.accepted_max_px + tolerance,
-                "accepted depth contradicts declared disparity range");
       }
     }
   }
@@ -238,10 +281,16 @@ const Product* Frame::find(std::string_view kind) const noexcept {
   return it == products.end() ? nullptr : &*it;
 }
 float float32_le(const std::byte* data) noexcept {
-  std::uint32_t value{};
-  for (unsigned i = 0; i < 4; ++i)
-    value |= std::to_integer<std::uint32_t>(data[i]) << (8U * i);
-  return std::bit_cast<float>(value);
+  if constexpr (std::endian::native == std::endian::little) {
+    float value{};
+    std::memcpy(&value, data, sizeof(value));
+    return value;
+  } else {
+    std::uint32_t value{};
+    for (unsigned i = 0; i < 4; ++i)
+      value |= std::to_integer<std::uint32_t>(data[i]) << (8U * i);
+    return std::bit_cast<float>(value);
+  }
 }
 Frame decode_frame(std::span<const std::byte> bytes,
                    std::shared_ptr<const void> owner) {

@@ -102,16 +102,19 @@ class Local final : public Source {
   }
   ~Local() override { cancel(); }
   void cancel() noexcept override {
-    stopped_ = true;
+    cancelled_.store(true, std::memory_order_release);
+    stopped_.store(true, std::memory_order_release);
     if (socket_) ::shutdown(socket_->value, SHUT_RDWR);
   }
   std::optional<Frame> next() override {
-    if (stopped_) return {};
+    if (stopped_.load(std::memory_order_acquire)) return {};
     try {
       return acquire();
     } catch (...) {
       // Never issue another request after a partial response or invalid frame.
-      cancel();
+      stopped_.store(true, std::memory_order_release);
+      if (socket_) ::shutdown(socket_->value, SHUT_RDWR);
+      if (cancelled_.load(std::memory_order_acquire)) return {};
       throw;
     }
   }
@@ -138,7 +141,7 @@ class Local final : public Source {
         !handle)
       throw std::runtime_error("invalid local frame response");
     const auto size = get(response.data() + 8, 8);
-    if (size < 32 || size > 16U * 1024U * 1024U)
+    if (size < 32 || size > maximum_wire_bytes)
       throw std::runtime_error("local frame exceeds size bound");
     struct stat status {};
     const auto seals = ::fcntl(handle->value, F_GET_SEALS);
@@ -180,8 +183,12 @@ class Local final : public Source {
   }
 
   void send(std::span<const std::byte> bytes) {
-    if (::send(socket_->value, bytes.data(), bytes.size(), MSG_NOSIGNAL) !=
-        static_cast<ssize_t>(bytes.size()))
+    ssize_t written{};
+    do {
+      written = ::send(socket_->value, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+    } while (written < 0 && errno == EINTR &&
+             !stopped_.load(std::memory_order_acquire));
+    if (written != static_cast<ssize_t>(bytes.size()))
       throw std::runtime_error("local send failed or cancelled");
   }
   std::vector<std::byte> receive(std::unique_ptr<Fd>* output = nullptr) {
@@ -196,7 +203,8 @@ class Local final : public Source {
               .count();
       if (remaining <= 0) throw std::runtime_error("local response timed out");
       ready = ::poll(&descriptor, 1, static_cast<int>(remaining));
-    } while (ready < 0 && errno == EINTR && !stopped_);
+    } while (ready < 0 && errno == EINTR &&
+             !stopped_.load(std::memory_order_acquire));
     if (ready <= 0)
       throw std::runtime_error("local response timed out or cancelled");
     std::array<std::byte, 1032> payload{};
@@ -204,11 +212,17 @@ class Local final : public Source {
         ancillary{};
     iovec vector{payload.data(), payload.size()};
     msghdr message{};
-    message.msg_iov = &vector;
-    message.msg_iovlen = 1;
-    message.msg_control = ancillary.data();
-    message.msg_controllen = ancillary.size();
-    const auto count = ::recvmsg(socket_->value, &message, MSG_CMSG_CLOEXEC);
+    ssize_t count{};
+    do {
+      vector = {payload.data(), payload.size()};
+      message.msg_iov = &vector;
+      message.msg_iovlen = 1;
+      message.msg_control = ancillary.data();
+      message.msg_controllen = ancillary.size();
+      message.msg_flags = 0;
+      count = ::recvmsg(socket_->value, &message, MSG_CMSG_CLOEXEC);
+    } while (count < 0 && errno == EINTR &&
+             !stopped_.load(std::memory_order_acquire));
     std::vector<std::unique_ptr<Fd>> handles;
     for (auto* c = CMSG_FIRSTHDR(&message); c; c = CMSG_NXTHDR(&message, c)) {
       if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
@@ -231,7 +245,7 @@ class Local final : public Source {
   std::unique_ptr<Fd> socket_;
   std::uint32_t products_;
   std::array<std::byte, 32> cursor_{};
-  std::atomic_bool stopped_{};
+  std::atomic_bool stopped_{false}, cancelled_{false};
 };
 std::int64_t ns(clockid_t clock) {
   timespec value{};
@@ -258,9 +272,14 @@ ClockSample local_clock_sample() {
     return true;
   }();
   (void)checked;
-  const auto before = ns(CLOCK_BOOTTIME), system = ns(CLOCK_REALTIME),
-             after = ns(CLOCK_BOOTTIME);
-  return {before + (after - before) / 2, system, (after - before + 1) / 2};
+  const auto before_boot = ns(CLOCK_BOOTTIME),
+             before_mono = ns(CLOCK_MONOTONIC),
+             system = ns(CLOCK_REALTIME),
+             after_mono = ns(CLOCK_MONOTONIC),
+             after_boot = ns(CLOCK_BOOTTIME);
+  return {before_boot + (after_boot - before_boot) / 2, system,
+          (after_boot - before_boot + 1) / 2,
+          before_mono + (after_mono - before_mono) / 2};
 }
 #else
 std::unique_ptr<Source> local_source(const std::filesystem::path&,

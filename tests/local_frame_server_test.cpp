@@ -344,6 +344,82 @@ int main() {
     }
   }
   {
+    // A-2 regression checks: monotonic cursor across slots, persistent-only
+    // eviction sweeping cache entries cleanly, and admitted-product masking.
+    using namespace depthd::ipc_v2;
+    LocalFrameServer server(socket, 0600U);
+    const auto mono = product_bit(ProductKind::kLeftMono);
+    const auto depth = product_bit(ProductKind::kDepth);
+    auto f9 = frame();
+    f9->metadata.frame.capture_sequence = 9U;
+    f9->available_products = mono;
+    f9->left_rectified.clear(); f9->right_rectified.clear(); f9->disparity.clear();
+    f9->depth_m.clear(); f9->confidence.clear(); f9->validity.clear();
+    f9->left_mono = {1U, 2U};
+    server.publish(f9);
+
+    auto f10 = frame();
+    f10->metadata.frame.capture_sequence = 10U;
+    f10->available_products = mono | depth;
+    f10->left_rectified.clear(); f10->right_rectified.clear(); f10->disparity.clear();
+    f10->confidence.clear(); f10->validity.clear();
+    f10->left_mono = {3U, 4U};
+    server.publish(f10);
+
+    {
+      LocalFrameClient matched(socket, mono | depth, 10.0);
+      LocalFrameClient image_reader(socket, mono, 10.0);
+      const auto m10 = matched.next({}, std::chrono::milliseconds(50));
+      if (!m10 || m10->cursor.capture_sequence != 10U) return 39;
+
+      // Only image-admitted mask published when matcher preview is filtered out.
+      auto f11 = frame();
+      f11->metadata.frame.capture_sequence = 11U;
+      f11->available_products = mono | depth;
+      f11->left_rectified.clear(); f11->right_rectified.clear(); f11->disparity.clear();
+      f11->confidence.clear(); f11->validity.clear();
+      f11->left_mono = {5U, 6U};
+      server.publish(f11, mono);
+      if (matched.next(m10->cursor, std::chrono::milliseconds(20))) return 40;
+      const auto img11 = image_reader.next(m10->cursor, std::chrono::milliseconds(50));
+      if (!img11 || img11->cursor.capture_sequence != 11U) return 41;
+
+      // Ensure seq 10 matcher cursor does not regress to older seq 9 image slot.
+      auto f12_depth = frame();
+      f12_depth->metadata.frame.capture_sequence = 12U;
+      f12_depth->available_products = depth;
+      f12_depth->left_rectified.clear(); f12_depth->right_rectified.clear();
+      f12_depth->disparity.clear(); f12_depth->confidence.clear(); f12_depth->validity.clear();
+      server.publish(f12_depth);
+      const auto d12 = matched.next(m10->cursor, std::chrono::milliseconds(50));
+      if (d12) return 42;
+      server.publish(f9);  // Re-publishing stale seq 9 image cannot hijack seq 10 cursor.
+      if (image_reader.next(img11->cursor, std::chrono::milliseconds(20))) return 43;
+    }
+    const auto drain_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (server.demand().products != 0U &&
+           std::chrono::steady_clock::now() < drain_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (server.demand().products != 0U) return 46;
+    // Persistent subscribers left; slots must be evicted so NVQ2 sees none.
+    bool matcher_evicted = false;
+    try {
+      (void)request_latest_local(socket, depth);
+    } catch (const std::runtime_error&) {
+      matcher_evicted = true;
+    }
+    if (!matcher_evicted) return 44;
+    bool image_evicted = false;
+    try {
+      (void)request_latest_local(socket, mono);
+    } catch (const std::runtime_error&) {
+      image_evicted = true;
+    }
+    if (!image_evicted) return 45;
+  }
+  {
     const auto started = std::chrono::steady_clock::now();
     {
       depthd::ipc_v2::LocalFrameServer server(socket, 0600U);

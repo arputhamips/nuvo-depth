@@ -8,6 +8,7 @@
 #include <cmath>
 #include <functional>
 #include <stdexcept>
+#include <tuple>
 
 #if defined(__linux__)
 #include <unistd.h>
@@ -104,42 +105,72 @@ LocalFrameServer::LocalFrameServer(std::filesystem::path path,
 
 LocalFrameServer::~LocalFrameServer() noexcept { stop(); }
 
-void LocalFrameServer::publish(std::shared_ptr<const FrameSetStorage> frame) {
+void LocalFrameServer::publish(std::shared_ptr<const FrameSetStorage> frame,
+                               const ProductMask admitted_products) {
   if (!frame) {
     throw std::invalid_argument("local frame publication cannot be null");
   }
   (void)frame->view();
+  const auto effective_products = frame->available_products & admitted_products;
+  if (effective_products == 0U) {
+    return;
+  }
   std::lock_guard lock(mutex_);
   if (stopping_) {
     throw std::logic_error("local frame server is stopped");
   }
-  const auto same_scope = [](const auto& a, const auto& b) {
-    return a.run_uuid == b.run_uuid && a.capture_epoch == b.capture_epoch &&
-           a.configuration_epoch == b.configuration_epoch;
-  };
   const auto& identity = frame->metadata.frame;
-  if (latest_ && !same_scope(identity, latest_->metadata.frame)) {
-    // A slow completion from a superseded configuration must not resurrect it.
-    const auto& current = latest_->metadata.frame;
-    if (identity.capture_time_ns < current.capture_time_ns ||
-        (identity.run_uuid == current.run_uuid &&
-         identity.capture_epoch == current.capture_epoch &&
-         identity.configuration_epoch < current.configuration_epoch)) return;
-    latest_.reset();
+  const SessionScope incoming_scope{identity.device_uuid, identity.run_uuid,
+                                    identity.capture_epoch,
+                                    identity.configuration_epoch};
+  if (!active_session_scope_) {
+    active_session_scope_ = incoming_scope;
+  } else if (active_session_scope_->device_uuid != incoming_scope.device_uuid ||
+             active_session_scope_->run_uuid != incoming_scope.run_uuid ||
+             active_session_scope_->capture_epoch !=
+                 incoming_scope.capture_epoch ||
+             active_session_scope_->configuration_epoch !=
+                 incoming_scope.configuration_epoch) {
+    // Discard stale completions from superseded epochs within the same session
+    // before touching either retained slot.
+    if (active_session_scope_->device_uuid == incoming_scope.device_uuid &&
+        active_session_scope_->run_uuid == incoming_scope.run_uuid &&
+        std::tie(incoming_scope.capture_epoch,
+                 incoming_scope.configuration_epoch) <
+            std::tie(active_session_scope_->capture_epoch,
+                     active_session_scope_->configuration_epoch)) {
+      return;
+    }
+    latest_image_.reset();
     latest_matcher_.reset();
+    cache_.clear();
+    cache_bytes_ = 0U;
+    active_session_scope_ = incoming_scope;
   }
-  if ((frame->available_products & kMatcherProducts) != 0U &&
-      (!latest_matcher_ || identity.capture_sequence >
-                              latest_matcher_->metadata.frame.capture_sequence))
-    latest_matcher_ = frame;
-  if (!latest_ || identity.capture_sequence >= latest_->metadata.frame.capture_sequence)
-    latest_ = std::move(frame);
+  if ((effective_products & kMatcherProducts) != 0U) {
+    if (!latest_matcher_ ||
+        identity.capture_sequence >=
+            latest_matcher_->frame->metadata.frame.capture_sequence) {
+      latest_matcher_ = PublishedFrame{std::move(frame), effective_products};
+    }
+  } else {
+    if (!latest_image_ ||
+        identity.capture_sequence >=
+            latest_image_->frame->metadata.frame.capture_sequence) {
+      latest_image_ = PublishedFrame{std::move(frame), effective_products};
+    }
+  }
+  cache_bytes_ = 0U;
   for (auto entry = cache_.begin(); entry != cache_.end();) {
     const auto cached = entry->frame.lock();
-    if (cached && (cached == latest_ || cached == latest_matcher_)) {
+    const bool retained =
+        cached &&
+        ((latest_image_ && latest_image_->frame == cached) ||
+         (latest_matcher_ && latest_matcher_->frame == cached));
+    if (retained) {
+      cache_bytes_ += entry->memory.size();
       ++entry;
     } else {
-      cache_bytes_ -= entry->memory.size();
       entry = cache_.erase(entry);
     }
   }
@@ -182,6 +213,8 @@ LocalFrameDemand LocalFrameServer::demand() const noexcept {
 
 void LocalFrameServer::recompute_demand_locked() noexcept {
   LocalFrameDemand next{};
+  ProductMask next_persistent_image{};
+  ProductMask next_persistent_matcher{};
   for (const auto& [id, client] : clients_) {
     (void)id;
     next.products |= client.products;
@@ -191,9 +224,11 @@ void LocalFrameServer::recompute_demand_locked() noexcept {
     if ((client.products & kMatcherProducts) != 0U) {
       next.matcher_products |= client.products;
       next.matcher_cadence_hz = std::max(next.matcher_cadence_hz, client.cadence_hz);
+      if (client.persistent) next_persistent_matcher |= client.products;
     } else {
       next.image_products |= client.products;
       next.image_cadence_hz = std::max(next.image_cadence_hz, client.cadence_hz);
+      if (client.persistent) next_persistent_image |= client.products;
     }
   }
   next.generation = demand_.generation;
@@ -202,7 +237,31 @@ void LocalFrameServer::recompute_demand_locked() noexcept {
       next.image_products != demand_.image_products || next.image_cadence_hz != demand_.image_cadence_hz ||
       next.matcher_products != demand_.matcher_products || next.matcher_cadence_hz != demand_.matcher_cadence_hz) ++next.generation;
   demand_ = next;
-  if (next.matcher_products == 0U) latest_matcher_.reset();
+  const bool evict_image =
+      persistent_image_products_ != 0U && next_persistent_image == 0U;
+  const bool evict_matcher =
+      persistent_matcher_products_ != 0U && next_persistent_matcher == 0U;
+  persistent_image_products_ = next_persistent_image;
+  persistent_matcher_products_ = next_persistent_matcher;
+  if (evict_image) latest_image_.reset();
+  if (evict_matcher) latest_matcher_.reset();
+  if (evict_image || evict_matcher) {
+    cache_bytes_ = 0U;
+    for (auto entry = cache_.begin(); entry != cache_.end();) {
+      const auto cached = entry->frame.lock();
+      const bool retained =
+          cached &&
+          ((latest_image_ && latest_image_->frame == cached) ||
+           (latest_matcher_ && latest_matcher_->frame == cached));
+      if (retained) {
+        cache_bytes_ += entry->memory.size();
+        ++entry;
+      } else {
+        entry = cache_.erase(entry);
+      }
+    }
+    changed_.notify_all();
+  }
 }
 
 void LocalFrameServer::run() noexcept {
@@ -268,6 +327,7 @@ void LocalFrameServer::serve(SeqpacketConnection connection) {
       client.cadence_hz = static_cast<double>(cadence) / 1000.0;
       client.preview_cadence_hz = static_cast<double>(preview) / 1000.0;
       client.pair_preview = flags != 0U;
+      client.persistent = true;
       recompute_demand_locked();
     }
     persistent = true;
@@ -297,8 +357,13 @@ void LocalFrameServer::serve(SeqpacketConnection connection) {
     const bool stopped = stopping_;
     lock.unlock();
     if (stopped || !value || value->cursor == after) {
-      connection.send_packet(!value ? kInvalidatedMagic : kNoFrameMagic);
-      if (stopped) return;
+      if (stopped) {
+        (void)connection.try_send_packet_nonblocking(kNoFrameMagic);
+        return;
+      }
+      connection.send_packet(!value && after != LocalFrameCursor{}
+                                 ? kInvalidatedMagic
+                                 : kNoFrameMagic);
       continue;
     }
     std::array<std::byte, 48> response{};
@@ -336,7 +401,7 @@ void LocalFrameServer::serve(SeqpacketConnection connection) {
       recompute_demand_locked();
     }
   }
-  std::shared_ptr<const FrameSetStorage> frame;
+  std::optional<PublishedFrame> selected;
   LocalFrameCursor after{};
   std::uint32_t wait_ms{};
   if (wait) {
@@ -351,36 +416,73 @@ void LocalFrameServer::serve(SeqpacketConnection connection) {
   }
   {
     std::unique_lock lock(mutex_);
-    const auto selected_frame = [&]() -> std::shared_ptr<const FrameSetStorage> {
-      if (latest_ && (products & ~latest_->available_products) == 0U) return latest_;
-      if (latest_matcher_ && (products & ~latest_matcher_->available_products) == 0U) return latest_matcher_;
-      return {};
+    const auto matches_candidate =
+        [&](const std::optional<PublishedFrame>& slot,
+            const bool enforce_monotonic) -> bool {
+      if (!slot || (products & ~slot->available_products) != 0U) {
+        return false;
+      }
+      if (!enforce_monotonic || after == LocalFrameCursor{}) {
+        return true;
+      }
+      const auto slot_cursor = cursor(*slot->frame);
+      if (slot_cursor == after) {
+        return false;
+      }
+      if (slot_cursor.run_uuid == after.run_uuid &&
+          slot_cursor.capture_epoch == after.capture_epoch &&
+          slot_cursor.capture_sequence <= after.capture_sequence) {
+        return false;
+      }
+      return true;
+    };
+    const auto selected_frame =
+        [&](const bool enforce_monotonic) -> std::optional<PublishedFrame> {
+      const bool image_ok = matches_candidate(latest_image_, enforce_monotonic);
+      const bool matcher_ok =
+          matches_candidate(latest_matcher_, enforce_monotonic);
+      if (image_ok && matcher_ok) {
+        if (latest_image_->frame->metadata.frame.capture_sequence >
+            latest_matcher_->frame->metadata.frame.capture_sequence) {
+          return latest_image_;
+        }
+        return latest_matcher_;
+      }
+      if (matcher_ok) return latest_matcher_;
+      if (image_ok) return latest_image_;
+      return std::nullopt;
     };
     if (wait) {
       clients_.at(client_id).waiting = true;
       changed_.wait_for(lock, std::chrono::milliseconds(wait_ms), [&] {
-        const auto candidate = selected_frame();
-        return stopping_ || (candidate && cursor(*candidate) != after);
+        return stopping_ || selected_frame(true).has_value();
       });
       clients_.at(client_id).waiting = false;
-      const auto candidate = selected_frame();
-      if (stopping_ || !candidate || cursor(*candidate) == after) {
+      const auto candidate = selected_frame(true);
+      if (stopping_ || !candidate) {
         const bool stopped = stopping_;
         lock.unlock();
+        if (stopped) {
+          (void)connection.try_send_packet_nonblocking(kNoFrameMagic);
+          return;
+        }
         connection.send_packet(kNoFrameMagic);
-        if (stopped || !persistent) return;
+        if (!persistent) return;
         continue;
       }
+      selected = candidate;
+    } else {
+      selected = selected_frame(false);
     }
-    frame = selected_frame();
   }
-  if (!frame) {
+  if (!selected) {
     send_error(connection, "no frame available");
     return;
   }
-  if ((products & ~frame->available_products) != 0U) {
+  if ((products & ~selected->available_products) != 0U) {
     send_error(connection, "selected local products are not available"); return;
   }
+  const auto frame = selected->frame;
   std::unique_lock serialization_lock(serialization_mutex_);
   std::unique_lock lock(mutex_);
   // Publication only swaps a pointer. Serializing outside the producer lock
@@ -399,7 +501,10 @@ void LocalFrameServer::serve(SeqpacketConnection connection) {
     temporary = SealedSharedMemory::create("nuvo-local-frame", parts.wire_bytes());
     wire::write_frame_set_message(parts, temporary.writable_bytes());
     lock.lock();
-    if ((latest_ == frame || latest_matcher_ == frame) && parts.wire_bytes() <= kCacheMaximumBytes) {
+    const bool frame_active =
+        (latest_image_ && latest_image_->frame == frame) ||
+        (latest_matcher_ && latest_matcher_->frame == frame);
+    if (frame_active && parts.wire_bytes() <= kCacheMaximumBytes) {
       while (!cache_.empty() && (cache_.size() >= kCacheMaximumEntries ||
              cache_bytes_ + parts.wire_bytes() > kCacheMaximumBytes)) {
         cache_bytes_ -= cache_.front().memory.size();
@@ -422,8 +527,13 @@ void LocalFrameServer::serve(SeqpacketConnection connection) {
   // Duplicate while the cache is protected, then release all producer locks
   // before sending. Publication may now evict the cached owner safely.
 #if defined(__linux__)
-  OwnedFd exported(::fcntl(memory->readonly_handle(), F_DUPFD_CLOEXEC, 0));
-  if (!exported) throw std::runtime_error("duplicate local frame descriptor failed");
+  const int duplicated = ::fcntl(memory->readonly_handle(), F_DUPFD_CLOEXEC, 0);
+  if (duplicated < 0) {
+    throw std::runtime_error(
+        std::string("duplicate local frame descriptor failed: ") +
+        std::strerror(errno));
+  }
+  OwnedFd exported(duplicated);
   const std::array handle{exported.get()};
 #else
   const std::array handle{memory->readonly_handle()};

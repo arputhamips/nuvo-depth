@@ -6,6 +6,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -919,6 +920,7 @@ struct AsyncFrameEncoder::Impl {
       pending.reset();
       last_submitted.reset();
       last_numeric_admitted.reset();
+      transferred_native_captures.clear();
       ++stats_value.configuration_reloads;
       ++stats_value.configuration_generation;
       stats_value.requested_revision = requested_revision;
@@ -946,6 +948,7 @@ struct AsyncFrameEncoder::Impl {
       pending.reset();
       last_submitted.reset();
       last_numeric_admitted.reset();
+      transferred_native_captures.clear();
     }
     capture_scope = identity;
   }
@@ -1018,23 +1021,51 @@ struct AsyncFrameEncoder::Impl {
     return true;
   }
 
+  void transfer_native_capture(const FrameSetIdentity& from,
+                               const FrameSetIdentity& to) noexcept {
+    std::lock_guard lock(mutex);
+    if (stop_requested || !requires_depth(config.source) ||
+        !encoded_enabled(config) || demand_cadence_hz == 0.0 ||
+        !last_numeric_admitted ||
+        !same_capture(*last_numeric_admitted, from)) {
+      return;
+    }
+    last_numeric_admitted = to;
+    if (transferred_native_captures.size() >= 16U) {
+      transferred_native_captures.pop_front();
+    }
+    transferred_native_captures.push_back({to, generation});
+  }
+
   SubmitResult submit(std::shared_ptr<const FrameSetStorage> frame,
                       const CapturePlan* plan, const bool native_only = false) {
     if (!frame) throw std::invalid_argument("encoder cannot submit a null frame");
     refresh();
     std::lock_guard lock(mutex);
     if (stop_requested) return SubmitResult::kStopped;
+    bool transferred = false;
     if (native_only) {
-      if (!plan || plan->result != SubmitResult::kAccepted) {
-        return plan ? plan->result : SubmitResult::kDisabled;
+      const auto match = std::find_if(
+          transferred_native_captures.begin(),
+          transferred_native_captures.end(), [&](const auto& entry) {
+            return entry.generation == generation &&
+                   same_capture(entry.identity, frame->metadata.frame);
+          });
+      if (match != transferred_native_captures.end()) {
+        transferred_native_captures.erase(match);
+        transferred = true;
+      } else {
+        if (!plan || plan->result != SubmitResult::kAccepted) {
+          return plan ? plan->result : SubmitResult::kDisabled;
+        }
+        if (plan->generation != generation) {
+          ++stats_value.stale_discarded;
+          return SubmitResult::kConfigurationChanged;
+        }
+        if (!requires_depth(config.source)) return SubmitResult::kDisabled;
       }
-      if (plan->generation != generation) {
-        ++stats_value.stale_discarded;
-        return SubmitResult::kConfigurationChanged;
-      }
-      if (!requires_depth(config.source)) return SubmitResult::kDisabled;
     }
-    if (plan) {
+    if (plan && !transferred) {
       if (!same_capture(plan->identity, frame->metadata.frame)) {
         throw std::invalid_argument("encoder capture plan belongs to another frame");
       }
@@ -1046,12 +1077,12 @@ struct AsyncFrameEncoder::Impl {
       align_scope(frame->metadata.frame);
     }
     if (!encoded_enabled(config) || demand_cadence_hz == 0.0) return SubmitResult::kDisabled;
-    if ((plan && plan->result == SubmitResult::kCadenceLimited) ||
+    if ((plan && !transferred && plan->result == SubmitResult::kCadenceLimited) ||
         cadence_limited(frame->metadata.frame)) {
       ++stats_value.cadence_limited;
       return SubmitResult::kCadenceLimited;
     }
-    if (plan && plan->result != SubmitResult::kAccepted) {
+    if (plan && !transferred && plan->result != SubmitResult::kAccepted) {
       return plan->result;
     }
     if ((config.source == Source::kLeftColor && frame->left_color_yuv420.empty()) ||
@@ -1402,7 +1433,12 @@ struct AsyncFrameEncoder::Impl {
   std::optional<Work> pending;
   std::optional<FrameSetIdentity> capture_scope;
   std::optional<FrameSetIdentity> last_submitted;
+  struct TransferredCapture {
+    FrameSetIdentity identity{};
+    std::uint64_t generation{};
+  };
   std::optional<FrameSetIdentity> last_numeric_admitted;
+  std::deque<TransferredCapture> transferred_native_captures;
   std::string last_error;
   std::string active_revision;
   std::optional<std::filesystem::file_time_type> observed_modified;
@@ -1451,6 +1487,11 @@ CapturePlan AsyncFrameEncoder::prepare_capture(const FrameSetIdentity& identity)
 
 bool AsyncFrameEncoder::commit_native_capture(const CapturePlan& plan) {
   return impl_->commit_native_capture(plan);
+}
+
+void AsyncFrameEncoder::transfer_native_capture(const FrameSetIdentity& from,
+                                                const FrameSetIdentity& to) noexcept {
+  impl_->transfer_native_capture(from, to);
 }
 
 SubmitResult AsyncFrameEncoder::submit_capture(

@@ -57,6 +57,8 @@ struct MappingAllocation final {
   void* address{MAP_FAILED};
   std::size_t bytes{}, data_offset{};
   std::uint64_t device{}, inode{}, epoch{}, buffer_id{}, offset{}, length{};
+  std::mutex sync_mutex;
+  std::size_t sync_readers{};
   ~MappingAllocation() noexcept {
     if (address != MAP_FAILED) (void)::munmap(address, bytes);
     if (fd >= 0) (void)::close(fd);
@@ -136,11 +138,16 @@ class CpuDmaBufMapping final {
  public:
   CpuDmaBufMapping(const CaptureBufferPlane& plane, const std::uint64_t epoch)
       : allocation_(acquire_mapping(plane, epoch)) {
-    if (synchronize_dmabuf(allocation_->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
-                          sync_start_retries) != 0) {
-      ++sync_start_failures;
-      mapping_error("begin DMA-BUF CPU read access");
+    std::lock_guard sync_lock(allocation_->sync_mutex);
+    if (allocation_->sync_readers == 0U) {
+      if (synchronize_dmabuf(allocation_->fd,
+                             DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+                             sync_start_retries) != 0) {
+        ++sync_start_failures;
+        mapping_error("begin DMA-BUF CPU read access");
+      }
     }
+    ++allocation_->sync_readers;
     sync_active_ = true;
   }
 
@@ -160,9 +167,16 @@ class CpuDmaBufMapping final {
     if (!sync_active_) {
       return;
     }
-    if (synchronize_dmabuf(allocation_->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
-                          sync_end_retries) != 0) {
-      ++sync_end_failures;
+    std::lock_guard sync_lock(allocation_->sync_mutex);
+    if (allocation_->sync_readers > 0U) {
+      --allocation_->sync_readers;
+      if (allocation_->sync_readers == 0U) {
+        if (synchronize_dmabuf(allocation_->fd,
+                               DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
+                               sync_end_retries) != 0) {
+          ++sync_end_failures;
+        }
+      }
     }
     sync_active_ = false;
   }
@@ -537,6 +551,15 @@ CpuDmabufMappingStats cpu_dmabuf_mapping_stats() noexcept {
           cache.entries.size(), cache.bytes};
 #else
   return {};
+#endif
+}
+
+void clear_cpu_dmabuf_mapping_cache() noexcept {
+#if defined(__linux__)
+  auto& cache = mapping_cache();
+  std::lock_guard lock(cache.mutex);
+  cache.entries.clear();
+  cache.bytes = 0U;
 #endif
 }
 

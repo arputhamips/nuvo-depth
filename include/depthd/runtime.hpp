@@ -1,11 +1,13 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -127,6 +129,7 @@ class NativeConfigurationEpochs final {
 
 struct NativePipelineConfiguration {
   bool image_only{};
+  bool raw_mono_only{};
   std::array<std::uint8_t, 16> device_uuid{};
   std::array<std::uint8_t, 16> run_uuid{};
   std::uint64_t configuration_epoch{1U};
@@ -220,6 +223,9 @@ class NativeProcessingPipeline final {
   [[nodiscard]] std::shared_ptr<const FrameSetStorage> process(
       StereoProcessingRequest request);
   [[nodiscard]] bool has_available_storage() const noexcept;
+  [[nodiscard]] bool raw_mono_only() const noexcept {
+    return configuration_.raw_mono_only;
+  }
 
  private:
   NativePipelineConfiguration configuration_{};
@@ -260,6 +266,15 @@ struct SchedulerStats {
   bool running{};
 };
 
+struct SchedulerLivenessSnapshot {
+  std::optional<std::chrono::steady_clock::time_point> oldest_pending_at;
+  std::optional<std::chrono::steady_clock::time_point> oldest_active_at;
+};
+
+using PreviewTransferCallback = std::function<void(
+    const std::shared_ptr<const CapturePublicationContext>&,
+    const std::shared_ptr<const CapturePublicationContext>&)>;
+
 // Each lane owns its stateful backends and bounded input/output queues. An
 // optional image lane keeps image subscriptions independent of slow matching.
 // When completed output is full, the oldest complete frame set is
@@ -279,10 +294,17 @@ class BoundedNativeScheduler final {
   [[nodiscard]] std::shared_ptr<const FrameSetStorage> wait_next(
       std::chrono::milliseconds timeout);
   [[nodiscard]] SchedulerStats stats() const noexcept;
+  [[nodiscard]] SchedulerLivenessSnapshot liveness_snapshot() const noexcept;
+  void set_preview_transfer_callback(PreviewTransferCallback callback);
   [[nodiscard]] std::string take_last_error();
   void stop() noexcept;
 
  private:
+  struct QueuedRequest {
+    StereoProcessingRequest request;
+    std::chrono::steady_clock::time_point enqueued_at{};
+  };
+
   void worker_loop(bool image_lane) noexcept;
   SubmitResult enqueue(StereoProcessingRequest request, bool image_lane);
 
@@ -292,10 +314,13 @@ class BoundedNativeScheduler final {
   mutable std::mutex mutex_;
   std::condition_variable input_ready_;
   std::condition_variable output_ready_;
-  std::deque<StereoProcessingRequest> pending_;
+  std::deque<QueuedRequest> pending_;
   std::deque<std::shared_ptr<const FrameSetStorage>> completed_;
-  std::deque<StereoProcessingRequest> image_pending_;
+  std::deque<QueuedRequest> image_pending_;
   std::deque<std::shared_ptr<const FrameSetStorage>> image_completed_;
+  std::atomic<std::int64_t> active_started_at_ns_{0};
+  std::atomic<std::int64_t> image_active_started_at_ns_{0};
+  PreviewTransferCallback preview_transfer_callback_;
   SchedulerStats stats_{};
   std::string last_error_;
   bool stop_requested_{};
@@ -346,5 +371,6 @@ struct CpuDmabufMappingStats {
 // Process-lifetime counters make otherwise-noexcept DMA-BUF cleanup failures
 // visible to status/diagnostic callers.
 [[nodiscard]] CpuDmabufMappingStats cpu_dmabuf_mapping_stats() noexcept;
+void clear_cpu_dmabuf_mapping_cache() noexcept;
 
 }  // namespace depthd

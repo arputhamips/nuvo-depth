@@ -17,6 +17,7 @@
 #include <libcamera/libcamera.h>
 #include <libcamera/orientation.h>
 #include <libcamera/property_ids.h>
+#include <libcamera/version.h>
 
 #include <algorithm>
 #include <atomic>
@@ -89,6 +90,8 @@ struct RequestGate {
   libcamera::Camera* camera{};
   bool running{};
   bool stop_requested{};
+  bool supports_awb_enable{};
+  bool supports_colour_gains{};
   std::deque<libcamera::Request*> pending;
   std::thread worker;
   std::atomic<std::size_t> outstanding{};
@@ -101,23 +104,29 @@ struct SharedControls {
 };
 
 void apply_request_controls(libcamera::Request& request,
-                            SharedControls& shared) {
+                            SharedControls& shared,
+                            const bool supports_awb_enable,
+                            const bool supports_colour_gains) {
   CaptureControls controls;
   {
     std::lock_guard lock(shared.mutex);
     controls = shared.value;
   }
   request.controls().set(libcamera::controls::AeEnable, false);
-  request.controls().set(libcamera::controls::AwbEnable, false);
+  if (supports_awb_enable) {
+    request.controls().set(libcamera::controls::AwbEnable, false);
+  }
   request.controls().set(libcamera::controls::ExposureTime,
                          static_cast<std::int32_t>(controls.exposure_time_us));
   request.controls().set(libcamera::controls::AnalogueGain,
                          static_cast<float>(controls.analogue_gain));
-  const std::array<float, 2> colour_gains{
-      static_cast<float>(controls.colour_gains[0]),
-      static_cast<float>(controls.colour_gains[1])};
-  request.controls().set(libcamera::controls::ColourGains,
-                         {colour_gains[0], colour_gains[1]});
+  if (supports_colour_gains) {
+    const std::array<float, 2> colour_gains{
+        static_cast<float>(controls.colour_gains[0]),
+        static_cast<float>(controls.colour_gains[1])};
+    request.controls().set(libcamera::controls::ColourGains,
+                           {colour_gains[0], colour_gains[1]});
+  }
 }
 
 void recycle_request(const std::shared_ptr<RequestGate>& gate,
@@ -163,7 +172,9 @@ void start_request_recycler(const std::shared_ptr<RequestGate>& gate,
       }
       request->reuse(libcamera::Request::ReuseBuffers);
       if (gate->controls != nullptr) {
-        apply_request_controls(*request, *gate->controls);
+        apply_request_controls(*request, *gate->controls,
+                               gate->supports_awb_enable,
+                               gate->supports_colour_gains);
       }
       if (gate->camera->queueRequest(request) != 0) {
         ++session_failures;
@@ -216,6 +227,17 @@ CameraIdentity identity_for(const std::shared_ptr<libcamera::Camera>& camera,
                             .get(libcamera::properties::Location)
                             .value_or(-1);
   switch (location) {
+#if (LIBCAMERA_VERSION_MAJOR > 0) || (LIBCAMERA_VERSION_MINOR >= 8)
+    case libcamera::properties::LocationFront:
+      identity.location = "front";
+      break;
+    case libcamera::properties::LocationBack:
+      identity.location = "back";
+      break;
+    case libcamera::properties::LocationExternal:
+      identity.location = "external";
+      break;
+#else
     case libcamera::properties::CameraLocationFront:
       identity.location = "front";
       break;
@@ -225,6 +247,7 @@ CameraIdentity identity_for(const std::shared_ptr<libcamera::Camera>& camera,
     case libcamera::properties::CameraLocationExternal:
       identity.location = "external";
       break;
+#endif
     default:
       identity.location = "unknown";
       break;
@@ -355,7 +378,8 @@ class Pi5LibcameraCapture final : public CaptureSource {
       configure_camera(*right_, options, right_binding);
 
       if (options.hardware_trigger_enabled) {
-        if (options.gpiochip == "/dev/gpiochip0") {
+        if (options.gpiochip == "/dev/gpiochip0" ||
+            options.gpiochip == "/dev/gpiochip4") {
           trigger_pwm_ = PioPwmTrigger::discover(options.gpio_line);
         }
         require_trigger_source(options, static_cast<bool>(trigger_pwm_));
@@ -715,6 +739,13 @@ class Pi5LibcameraCapture final : public CaptureSource {
     }
     state.gate->camera = state.camera.get();
     state.gate->controls = &controls_;
+    const auto& supported_controls = state.camera->controls();
+    state.gate->supports_awb_enable =
+        supported_controls.find(&libcamera::controls::AwbEnable) !=
+        supported_controls.end();
+    state.gate->supports_colour_gains =
+        supported_controls.find(&libcamera::controls::ColourGains) !=
+        supported_controls.end();
     state.negotiated.binding = binding;
     state.negotiated.grid = make_reference_grid(
         stream_configuration.size.width, stream_configuration.size.height);
@@ -727,16 +758,20 @@ class Pi5LibcameraCapture final : public CaptureSource {
   void start_camera(CameraState& state, const CaptureOpenOptions& options) {
     libcamera::ControlList controls(libcamera::controls::controls);
     controls.set(libcamera::controls::AeEnable, false);
-    controls.set(libcamera::controls::AwbEnable, false);
+    if (state.gate->supports_awb_enable) {
+      controls.set(libcamera::controls::AwbEnable, false);
+    }
     controls.set(libcamera::controls::ExposureTime,
                  static_cast<std::int32_t>(options.exposure_time_us));
     controls.set(libcamera::controls::AnalogueGain,
                  static_cast<float>(options.analogue_gain));
-    const std::array<float, 2> colour_gains{
-        static_cast<float>(options.colour_gains[0]),
-        static_cast<float>(options.colour_gains[1])};
-    controls.set(libcamera::controls::ColourGains,
-                 {colour_gains[0], colour_gains[1]});
+    if (state.gate->supports_colour_gains) {
+      const std::array<float, 2> colour_gains{
+          static_cast<float>(options.colour_gains[0]),
+          static_cast<float>(options.colour_gains[1])};
+      controls.set(libcamera::controls::ColourGains,
+                   {colour_gains[0], colour_gains[1]});
+    }
     const std::int64_t frame_duration =
         static_cast<std::int64_t>(1'000'000.0 / options.target_hz);
     const std::array<std::int64_t, 2> duration_limits{frame_duration,
@@ -754,7 +789,9 @@ class Pi5LibcameraCapture final : public CaptureSource {
   static void queue_requests(CameraState& state) {
     for (const auto& request : state.requests) {
       if (state.gate->controls != nullptr) {
-        apply_request_controls(*request, *state.gate->controls);
+        apply_request_controls(*request, *state.gate->controls,
+                               state.gate->supports_awb_enable,
+                               state.gate->supports_colour_gains);
       }
       if (state.camera->queueRequest(request.get()) != 0) {
         throw std::runtime_error("failed to queue initial camera request");

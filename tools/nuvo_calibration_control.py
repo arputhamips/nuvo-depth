@@ -15,7 +15,9 @@ import struct
 import tempfile
 import time
 
-from nuvo_calibration_store import CalibrationStore, REQUIRED_ASSETS, atomic_bytes, atomic_json, exclusive_lock, fsync_directory, read_transaction, validate_bundle
+from nuvo_calibration_store import CalibrationStore, REQUIRED_ASSETS, _group_gid, atomic_bytes, atomic_json, exclusive_lock, fsync_directory, read_transaction, validate_bundle
+
+_UNSET = object()
 
 STATE = Path('var/lib/nuvo-depth')
 CONFIG = Path('etc/nuvo-depth/daemon.yaml')
@@ -68,7 +70,35 @@ def daemon_health(root, run=subprocess.run):
                 'error_code': 'daemon_status_missing' if not path.exists() else 'daemon_status_malformed'}
 
 
-def service_configuration(root, run=subprocess.run):
+def _override_bytes_from_snapshot(snapshot):
+    files = (snapshot or {}).get('files') or {}
+    if str(POLICY_OVERRIDE) not in files:
+        return _UNSET
+    encoded = files[str(POLICY_OVERRIDE)]
+    return None if encoded is None else base64.b64decode(encoded, validate=True)
+
+
+def _write_verification_receipt(root, bundle_id, authority, run_uuid, sequences):
+    receipt = root / STATE / 'calibration-verification.json'
+    atomic_json(
+        receipt,
+        {
+            'schema_version': 1,
+            'bundle_id': bundle_id,
+            'authority': authority,
+            'run_uuid': run_uuid,
+            'capture_sequences': sequences,
+            'verified_at_unix_ns': time.time_ns(),
+        },
+    )
+    os.chmod(receipt, 0o640)
+    if os.name == 'posix' and os.geteuid() == 0:
+        gid = _group_gid('nuvo-video')
+        if gid is not None:
+            os.chown(receipt, -1, gid)
+
+
+def service_configuration(root, run=subprocess.run, policy_override_bytes=_UNSET):
     directories = ['usr/lib/systemd/system', 'lib/systemd/system', 'etc/systemd/system']
     units = [root / directory / SERVICE for directory in directories]
     units = [path for path in units if path.is_file()]
@@ -78,8 +108,13 @@ def service_configuration(root, run=subprocess.run):
     dropins = {}
     for directory in directories:
         for path in (root / directory / (SERVICE + '.d')).glob('*.conf'):
-            dropins[path.name] = path
-    texts = [base] + [dropins[name].read_text() for name in sorted(dropins)]
+            dropins[path.name] = path.read_text()
+    if policy_override_bytes is not _UNSET:
+        if policy_override_bytes is None:
+            dropins.pop(POLICY_OVERRIDE.name, None)
+        else:
+            dropins[POLICY_OVERRIDE.name] = policy_override_bytes.decode()
+    texts = [base] + [dropins[name] for name in sorted(dropins)]
     command = None
     guarded = False
     for text in texts:
@@ -88,7 +123,7 @@ def service_configuration(root, run=subprocess.run):
                 command = shlex.split(line.split('=', 1)[1]) or None
             if line.startswith('ConditionPathExists=') and 'capture-enabled' in line:
                 guarded = True
-    if root == Path('/') and (root / 'run/systemd/system').is_dir():
+    if policy_override_bytes is _UNSET and root == Path('/') and (root / 'run/systemd/system').is_dir():
         result = run(['systemctl', 'show', SERVICE, '--property=ExecStart', '--value'],
                      capture_output=True, text=True, timeout=10, check=False)
         match = re.search(r'argv\[\]=(.*?)\s*;', result.stdout)
@@ -255,7 +290,7 @@ class CapturePolicy:
         return {'files': files, 'runtime': {key: health.get(key) for key in ['calibration_sha256', 'calibration_authority']}}
 
     def accepted(self, snapshot):
-        target = copy.deepcopy(snapshot)
+        target = preview_policy(self.root, False, snapshot)
         target['files'][str(MARKER)] = base64.b64encode(b'accepted-calibration\n').decode()
         return target
 
@@ -348,9 +383,7 @@ def restart_and_verify(root, policy, expected_bundle, run=subprocess.run, *,
     if not expected or health.get('calibration_sha256') != expected or health.get('calibration_authority') != authority:
         raise RuntimeError('Capture loaded a different calibration than the requested selection')
     sequences = fresh_frame(root, expected, authority, health['run_uuid'], run)
-    atomic_json(root/STATE/'calibration-verification.json',
-                {'schema_version':1,'bundle_id':expected,'authority':authority,'run_uuid':health['run_uuid'],
-                 'capture_sequences':sequences,'verified_at_unix_ns':time.time_ns()})
+    _write_verification_receipt(root, expected, authority, health['run_uuid'], sequences)
     if verified_runtime is not None:
         # Bind the reply to the run whose frames passed verification. A later
         # daemon status may already describe a different, unverified restart.
@@ -414,10 +447,7 @@ def import_bundle(root, source, dry_run=False, run=subprocess.run, *,
                     health.get('calibration_authority') != authority):
                 return False
             sequences[:] = fresh_frame(root, expected, authority, health['run_uuid'], run)
-            atomic_json(root/STATE/'calibration-verification.json',
-                        {'schema_version':1,'bundle_id':expected,'authority':authority,
-                         'run_uuid':health['run_uuid'],'capture_sequences':sequences,
-                         'verified_at_unix_ns':time.time_ns()})
+            _write_verification_receipt(root, expected, authority, health['run_uuid'], sequences)
             unchanged = True
             verified_runtime.update(health)
             return True
@@ -441,7 +471,9 @@ def rollback(root, namespace=None, run=subprocess.run):
 
 def preview_policy(root, enable, before, run=subprocess.run):
     target = copy.deepcopy(before)
-    command = [arg for arg in service_configuration(root,run)['command'] if arg != '--allow-provisional-depth']
+    override_bytes = _override_bytes_from_snapshot(before)
+    command = [arg for arg in service_configuration(root, run, policy_override_bytes=override_bytes)['command']
+               if arg != '--allow-provisional-depth']
     if enable:
         command.append('--allow-provisional-depth')
     content = '[Service]\nExecStart=\nExecStart=' + shlex.join(command) + '\n'

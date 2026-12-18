@@ -127,8 +127,13 @@ struct HttpsOptions {
 [[nodiscard]] std::unique_ptr<Source> https_source(const HttpsOptions& options);
 [[nodiscard]] std::unique_ptr<Source> replay_source(
     const std::filesystem::path& recording);
+struct CalibrationAuthority {
+  static constexpr unsigned kProvisionalRecalibrationRequired = 0U;
+  static constexpr unsigned kUserValidated = 1U;
+  static constexpr unsigned kFactoryValidated = 2U;
+};
 struct ClockSample {
-  std::int64_t boottime_ns{}, system_ns{}, uncertainty_ns{};
+  std::int64_t boottime_ns{}, system_ns{}, uncertainty_ns{}, monotonic_ns{};
 };
 // Same Linux kernel/time namespace only. Default Docker on the native Pi shares
 // this clock; this must never be used to correlate a remote device.

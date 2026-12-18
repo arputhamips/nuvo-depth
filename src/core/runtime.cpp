@@ -324,6 +324,11 @@ std::shared_ptr<const FrameSetStorage> NativeProcessingPipeline::process(
   if (configuration_.image_only && (request.products & ipc_v2::kMatcherProducts) != 0U) {
     throw std::invalid_argument("image-only pipeline cannot produce matcher products");
   }
+  if (configuration_.raw_mono_only &&
+      (request.products & ~ipc_v2::kUncalibratedRawProducts) != 0U) {
+    throw std::invalid_argument(
+        "uncalibrated raw-only pipeline permits only left_mono and right_mono");
+  }
   if (request.left.width != configuration_.image_calibration.grid.width ||
       request.left.height != configuration_.image_calibration.grid.height) {
     throw std::invalid_argument(
@@ -354,6 +359,12 @@ std::shared_ptr<const FrameSetStorage> NativeProcessingPipeline::process(
   output->stats = {};
   output->left_color_yuv420.clear();
   output->right_color_yuv420.clear();
+  if (request.color_preview != ColorPreviewRequest::kLeft) {
+    output->left_color_yuv420.shrink_to_fit();
+  }
+  if (request.color_preview != ColorPreviewRequest::kRight) {
+    output->right_color_yuv420.shrink_to_fit();
+  }
 
   const auto started = Clock::now();
   stereo_->refresh_configuration();
@@ -560,6 +571,13 @@ std::shared_ptr<const FrameSetStorage> NativeProcessingPipeline::process(
   const auto clear_unselected = [&](const ProductKind kind, auto& buffer) {
     if (!has(kind)) buffer.clear();
   };
+  const auto release_optional_unselected = [&](const ProductKind kind,
+                                               auto& buffer) {
+    if (!has(kind)) {
+      buffer.clear();
+      buffer.shrink_to_fit();
+    }
+  };
   clear_unselected(ProductKind::kLeftRectified, output->left_rectified);
   clear_unselected(ProductKind::kRightRectified, output->right_rectified);
   clear_unselected(ProductKind::kDisparity, output->disparity);
@@ -568,12 +586,16 @@ std::shared_ptr<const FrameSetStorage> NativeProcessingPipeline::process(
   clear_unselected(ProductKind::kValidity, output->validity);
   clear_unselected(ProductKind::kLeftMono, output->left_mono);
   clear_unselected(ProductKind::kRightMono, output->right_mono);
-  clear_unselected(ProductKind::kLeftRgb, output->left_rgb);
-  clear_unselected(ProductKind::kRightRgb, output->right_rgb);
-  clear_unselected(ProductKind::kLeftRectifiedRgb, output->left_rectified_rgb);
-  clear_unselected(ProductKind::kRightRectifiedRgb, output->right_rectified_rgb);
-  clear_unselected(ProductKind::kRectifiedStereo, output->rectified_stereo);
-  clear_unselected(ProductKind::kRectifiedStereoRgb, output->rectified_stereo_rgb);
+  release_optional_unselected(ProductKind::kLeftRgb, output->left_rgb);
+  release_optional_unselected(ProductKind::kRightRgb, output->right_rgb);
+  release_optional_unselected(ProductKind::kLeftRectifiedRgb,
+                              output->left_rectified_rgb);
+  release_optional_unselected(ProductKind::kRightRectifiedRgb,
+                              output->right_rectified_rgb);
+  release_optional_unselected(ProductKind::kRectifiedStereo,
+                              output->rectified_stereo);
+  release_optional_unselected(ProductKind::kRectifiedStereoRgb,
+                              output->rectified_stereo_rgb);
 
   output->metadata.frame = make_frame_set_identity(
       request.capture, configuration_.device_uuid, configuration_.run_uuid,
@@ -674,6 +696,11 @@ BoundedNativeScheduler::~BoundedNativeScheduler() noexcept { stop(); }
 SubmitResult BoundedNativeScheduler::try_submit(
     StereoProcessingRequest request) {
   validate(request);
+  if (pipeline_ && pipeline_->raw_mono_only() &&
+      (request.products & ~ipc_v2::kUncalibratedRawProducts) != 0U) {
+    throw std::invalid_argument(
+        "uncalibrated raw-only scheduler permits only left_mono and right_mono");
+  }
   const auto images = request.independent_image_products;
   if ((images & ipc_v2::kMatcherProducts) != 0U || (images & ~request.products) != 0U)
     throw std::invalid_argument("independent images must be an image subset of the request");
@@ -727,6 +754,7 @@ SubmitResult BoundedNativeScheduler::enqueue(
     StereoProcessingRequest request, const bool image_lane) {
   auto& pending = image_lane ? image_pending_ : pending_;
   std::optional<StereoProcessingRequest> replaced;
+  const auto now = std::chrono::steady_clock::now();
   {
     std::lock_guard lock(mutex_);
     if (stop_requested_) {
@@ -734,20 +762,34 @@ SubmitResult BoundedNativeScheduler::enqueue(
     }
     if (pending.size() >= configuration_.pending_capacity) {
       auto victim = std::find_if(pending.begin(), pending.end(),
-            [&request](const auto& queued) {
-              return (!queued.preserve_for_preview || request.preserve_for_preview) &&
-                  ((queued.products & ipc_v2::kMatcherProducts) == 0U ||
-                   (request.products & queued.products) == queued.products);
+            [&request](const auto& entry) {
+              const auto& queued = entry.request;
+              const bool raw_matcher_superset =
+                  !request.preserve_for_preview &&
+                  (request.products & ipc_v2::kMatcherProducts) != 0U &&
+                  (request.products & queued.products) == queued.products;
+              return (!queued.preserve_for_preview ||
+                      request.preserve_for_preview || raw_matcher_superset) &&
+                     ((queued.products & ipc_v2::kMatcherProducts) == 0U ||
+                      (request.products & queued.products) == queued.products);
             });
       if (victim == pending.end()) {
         ++stats_.protected_pending_dropped;
         return SubmitResult::kQueueFull;
       }
-      replaced.emplace(std::move(*victim));
+      const bool was_preview = victim->request.preserve_for_preview;
+      replaced.emplace(std::move(victim->request));
       pending.erase(victim);
       ++stats_.pending_replaced;
+      if (was_preview && !request.preserve_for_preview) {
+        request.preserve_for_preview = true;
+        if (preview_transfer_callback_) {
+          preview_transfer_callback_(replaced->publication_context,
+                                     request.publication_context);
+        }
+      }
     }
-    pending.push_back(std::move(request));
+    pending.push_back(QueuedRequest{std::move(request), now});
     ++stats_.accepted;
 
   }
@@ -781,14 +823,50 @@ SchedulerStats BoundedNativeScheduler::stats() const noexcept {
   return result;
 }
 
+SchedulerLivenessSnapshot BoundedNativeScheduler::liveness_snapshot()
+    const noexcept {
+  SchedulerLivenessSnapshot snapshot;
+  std::lock_guard lock(mutex_);
+  const auto consider_pending = [&](const std::deque<QueuedRequest>& queue) {
+    if (!queue.empty()) {
+      const auto oldest = queue.front().enqueued_at;
+      if (!snapshot.oldest_pending_at || oldest < *snapshot.oldest_pending_at) {
+        snapshot.oldest_pending_at = oldest;
+      }
+    }
+  };
+  consider_pending(pending_);
+  consider_pending(image_pending_);
+  const auto consider_active = [&](const std::atomic<std::int64_t>& slot) {
+    const auto ns = slot.load(std::memory_order_acquire);
+    if (ns > 0) {
+      const auto tp = std::chrono::steady_clock::time_point{
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              std::chrono::nanoseconds{ns})};
+      if (!snapshot.oldest_active_at || tp < *snapshot.oldest_active_at) {
+        snapshot.oldest_active_at = tp;
+      }
+    }
+  };
+  consider_active(active_started_at_ns_);
+  consider_active(image_active_started_at_ns_);
+  return snapshot;
+}
+
+void BoundedNativeScheduler::set_preview_transfer_callback(
+    PreviewTransferCallback callback) {
+  std::lock_guard lock(mutex_);
+  preview_transfer_callback_ = std::move(callback);
+}
+
 std::string BoundedNativeScheduler::take_last_error() {
   std::lock_guard lock(mutex_);
   return std::exchange(last_error_, {});
 }
 
 void BoundedNativeScheduler::stop() noexcept {
-  std::deque<StereoProcessingRequest> abandoned;
-  std::deque<StereoProcessingRequest> abandoned_images;
+  std::deque<QueuedRequest> abandoned;
+  std::deque<QueuedRequest> abandoned_images;
   {
     std::lock_guard lock(mutex_);
     if (stop_requested_) {
@@ -809,6 +887,12 @@ void BoundedNativeScheduler::worker_loop(const bool image_lane) noexcept {
   auto& pending = image_lane ? image_pending_ : pending_;
   auto& completed = image_lane ? image_completed_ : completed_;
   auto& pipeline = image_lane ? image_pipeline_ : pipeline_;
+  auto& active_ns =
+      image_lane ? image_active_started_at_ns_ : active_started_at_ns_;
+  struct ActiveGuard {
+    std::atomic<std::int64_t>& slot;
+    ~ActiveGuard() noexcept { slot.store(0, std::memory_order_release); }
+  };
   while (true) {
     std::optional<StereoProcessingRequest> request;
     {
@@ -818,9 +902,13 @@ void BoundedNativeScheduler::worker_loop(const bool image_lane) noexcept {
       if (stop_requested_) {
         return;
       }
-      request.emplace(std::move(pending.front()));
+      request.emplace(std::move(pending.front().request));
       pending.pop_front();
-
+      const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+      active_ns.store(std::max<std::int64_t>(1, now_ns),
+                      std::memory_order_release);
     }
 
     try {
@@ -828,15 +916,18 @@ void BoundedNativeScheduler::worker_loop(const bool image_lane) noexcept {
       // Frames already handed to consumers remain immutable and pinned. If
       // those consume every slot, drop this input whole rather than allocate
       // more memory or wait while retaining camera requests.
+      std::shared_ptr<const FrameSetStorage> result;
       {
-        std::lock_guard lock(mutex_);
-        while (!pipeline->has_available_storage() && !completed.empty()) {
-          completed.pop_front();
-          ++stats_.completed_dropped;
+        ActiveGuard active_guard{active_ns};
+        {
+          std::lock_guard lock(mutex_);
+          while (!pipeline->has_available_storage() && !completed.empty()) {
+            completed.pop_front();
+            ++stats_.completed_dropped;
+          }
         }
-
+        result = pipeline->process(std::move(*request));
       }
-      auto result = pipeline->process(std::move(*request));
       std::lock_guard lock(mutex_);
       if (stop_requested_) {
         return;

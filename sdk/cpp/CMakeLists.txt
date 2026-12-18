@@ -4,6 +4,9 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 option(NUVO_CLIENT_WITH_HTTPS "Build verified HTTPS/WebSocket acquisition" ON)
 option(NUVO_CLIENT_BUILD_TESTS "Build client contract and transport tests" OFF)
+option(NUVO_CLIENT_INSTALL
+       "Install nuvo_depth_client headers, archive and CMake package"
+       ${PROJECT_IS_TOP_LEVEL})
 find_package(nlohmann_json 3.10 REQUIRED)
 find_package(Threads REQUIRED)
 # The export tool copies this exact dependency closure into a standalone tree.
@@ -25,32 +28,34 @@ target_include_directories(nuvo_depth_client PUBLIC
 target_link_libraries(nuvo_depth_client PRIVATE $<BUILD_INTERFACE:nlohmann_json::nlohmann_json> PUBLIC Threads::Threads)
 if(NUVO_CLIENT_WITH_HTTPS)
   find_package(OpenSSL 3 REQUIRED)
-  find_package(Boost 1.74 REQUIRED COMPONENTS system)
+  find_package(Boost 1.74 REQUIRED CONFIG)
   find_package(c-ares CONFIG REQUIRED)
   target_sources(nuvo_depth_client PRIVATE src/https.cpp)
-  target_link_libraries(nuvo_depth_client PUBLIC OpenSSL::SSL OpenSSL::Crypto Boost::system c-ares::cares)
+  target_link_libraries(nuvo_depth_client PUBLIC OpenSSL::SSL OpenSSL::Crypto Boost::headers c-ares::cares)
 else()
   target_sources(nuvo_depth_client PRIVATE src/https_disabled.cpp)
 endif()
 if(NOT MSVC)
   target_compile_options(nuvo_depth_client PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
 endif()
-install(TARGETS nuvo_depth_client EXPORT nuvo_depth_clientTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(DIRECTORY include/nuvo DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
-  set(NUVO_CLIENT_LICENSE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
-else()
-  set(NUVO_CLIENT_LICENSE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+if(NUVO_CLIENT_INSTALL)
+  install(TARGETS nuvo_depth_client EXPORT nuvo_depth_clientTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  install(DIRECTORY include/nuvo DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+    set(NUVO_CLIENT_LICENSE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
+  else()
+    set(NUVO_CLIENT_LICENSE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+  endif()
+  install(FILES "${NUVO_CLIENT_LICENSE_ROOT}/LICENSE" "${NUVO_CLIENT_LICENSE_ROOT}/NOTICE"
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/nuvo_depth_client)
+  install(EXPORT nuvo_depth_clientTargets NAMESPACE nuvo:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nuvo_depth_client)
+  configure_package_config_file(cmake/nuvo_depth_clientConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/nuvo_depth_clientConfig.cmake INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nuvo_depth_client)
+  write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/nuvo_depth_clientConfigVersion.cmake
+    VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/nuvo_depth_clientConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/nuvo_depth_clientConfigVersion.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nuvo_depth_client)
 endif()
-install(FILES "${NUVO_CLIENT_LICENSE_ROOT}/LICENSE" "${NUVO_CLIENT_LICENSE_ROOT}/NOTICE"
-  DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/nuvo_depth_client)
-install(EXPORT nuvo_depth_clientTargets NAMESPACE nuvo:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nuvo_depth_client)
-configure_package_config_file(cmake/nuvo_depth_clientConfig.cmake.in
-  ${CMAKE_CURRENT_BINARY_DIR}/nuvo_depth_clientConfig.cmake INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nuvo_depth_client)
-write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/nuvo_depth_clientConfigVersion.cmake
-  VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/nuvo_depth_clientConfig.cmake
-  ${CMAKE_CURRENT_BINARY_DIR}/nuvo_depth_clientConfigVersion.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nuvo_depth_client)
 if(NUVO_CLIENT_BUILD_TESTS)
   enable_testing()
   find_package(Python3 REQUIRED COMPONENTS Interpreter)

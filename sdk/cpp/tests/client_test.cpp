@@ -37,8 +37,12 @@ int main(int argc, char** argv) {
   try {
     if (argc == 1) {
       auto sample = local_clock_sample();
-      if (sample.boottime_ns <= 0 || sample.system_ns <= sample.boottime_ns ||
-          sample.uncertainty_ns < 0)
+      if (sample.boottime_ns <= 0 || sample.monotonic_ns <= 0 ||
+          sample.system_ns <= sample.boottime_ns || sample.uncertainty_ns < 0)
+        return 1;
+      if (CalibrationAuthority::kProvisionalRecalibrationRequired != 0U ||
+          CalibrationAuthority::kUserValidated != 1U ||
+          CalibrationAuthority::kFactoryValidated != 2U)
         return 1;
       const std::array<std::byte, 5> unaligned{std::byte{7}, std::byte{0},
                                                std::byte{0}, std::byte{128},
@@ -153,12 +157,9 @@ int main(int argc, char** argv) {
         source->cancel();
       });
       const auto start = std::chrono::steady_clock::now();
-      try {
-        (void)source->next();
-      } catch (const std::exception&) {
-      }
+      const auto cancelled_first = source->next();
       cancel.join();
-      return !source->next() &&
+      return !cancelled_first && !source->next() &&
                      std::chrono::steady_clock::now() - start <
                          std::chrono::seconds(2)
                  ? 0

@@ -79,7 +79,8 @@ NativeCaptureRunner::NativeCaptureRunner(
       pair_timeout_(pair_timeout),
       before_capture_(std::move(before_capture)),
       prepare_request_(std::move(prepare_request)),
-      submission_observer_(std::move(submission_observer)) {
+      submission_observer_(std::move(submission_observer)),
+      started_at_(std::chrono::steady_clock::now()) {
   if (pair_timeout_.count() <= 0 || !prepare_request_) {
     throw std::invalid_argument("capture runner requires a timeout and factory");
   }
@@ -107,6 +108,12 @@ void NativeCaptureRunner::producer_loop() noexcept {
       if (stop_requested_.load()) {
         break;
       }
+      const auto pair_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count();
+      last_capture_pair_at_ns_.store(std::max<std::int64_t>(1, pair_ns),
+                                     std::memory_order_release);
       auto request = prepare_request_(std::move(*pair));
       if (!request) {
         continue;
@@ -162,6 +169,46 @@ std::shared_ptr<const FrameSetStorage> NativeCaptureRunner::next(
   return {};
 }
 
+bool is_watchdog_healthy(
+    const std::chrono::steady_clock::time_point started_at,
+    const std::optional<std::chrono::steady_clock::time_point>
+        last_capture_pair_at,
+    const SchedulerLivenessSnapshot& scheduler,
+    const std::chrono::steady_clock::time_point now,
+    const std::chrono::milliseconds capture_timeout,
+    const std::chrono::milliseconds worker_timeout) noexcept {
+  const auto capture_reference = last_capture_pair_at.value_or(started_at);
+  if (now - capture_reference > capture_timeout) {
+    return false;
+  }
+  if (scheduler.oldest_pending_at &&
+      now - *scheduler.oldest_pending_at > worker_timeout) {
+    return false;
+  }
+  if (scheduler.oldest_active_at &&
+      now - *scheduler.oldest_active_at > worker_timeout) {
+    return false;
+  }
+  return true;
+}
+
+bool NativeCaptureRunner::watchdog_healthy(
+    const std::chrono::steady_clock::time_point now) const noexcept {
+  const auto last_ns =
+      last_capture_pair_at_ns_.load(std::memory_order_acquire);
+  std::optional<std::chrono::steady_clock::time_point> last_capture_pair_at;
+  if (last_ns > 0) {
+    last_capture_pair_at = std::chrono::steady_clock::time_point{
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::nanoseconds{last_ns})};
+  }
+  const auto capture_timeout =
+      std::max<std::chrono::milliseconds>(std::chrono::seconds(3), pair_timeout_);
+  return is_watchdog_healthy(started_at_, last_capture_pair_at,
+                             scheduler_.liveness_snapshot(), now,
+                             capture_timeout, std::chrono::seconds(3));
+}
+
 void NativeCaptureRunner::stop() noexcept {
   if (stopped_) {
     return;
@@ -172,6 +219,7 @@ void NativeCaptureRunner::stop() noexcept {
   }
   scheduler_.stop();
   capture_.stop();
+  clear_cpu_dmabuf_mapping_cache();
   stopped_ = true;
 }
 

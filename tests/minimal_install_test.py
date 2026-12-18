@@ -41,6 +41,25 @@ class PreflightTest(unittest.TestCase):
             return self.runner(args, **kwargs)
         with self.assertRaisesRegex(ValueError, 'exclusive'):
             cli.install_preflight(self.root, installed)
+        self.assertNotIn('nuvo-depth-calibration', cli.CONFLICTS)
+
+    def test_allow_untested_platform_permits_non_trixie_but_keeps_arch_and_board(self):
+        (self.root/'etc/os-release').write_text('ID=debian\nVERSION_CODENAME=forky\n')
+        with self.assertRaisesRegex(ValueError, 'allow-untested-platform'):
+            cli.install_preflight(self.root, self.runner)
+        result = cli.install_preflight(self.root, self.runner, kernel='6.12.99-custom', allow_untested_platform=True)
+        self.assertEqual(result['codename'], 'forky')
+        self.assertTrue(result['untested_platform'])
+        armhf = lambda args, **kw: subprocess.CompletedProcess(args, 0, 'armhf\n' if args == ['dpkg', '--print-architecture'] else '')
+        with self.assertRaisesRegex(ValueError, 'arm64'):
+            cli.install_preflight(self.root, armhf, allow_untested_platform=True)
+
+    def test_minimal_bootstrap_syntax_and_package_flag_handling(self):
+        script = (ROOT / 'install-nuvo-depth-minimal.sh').read_text(encoding='utf-8')
+        if shutil.which('bash'):
+            subprocess.run(['bash', '-n', str(ROOT / 'install-nuvo-depth-minimal.sh')], check=True)
+        self.assertIn('--package|--platform)', script)
+        self.assertIn('--allow-untested-platform', script)
 
     def test_existing_disabled_capture_gets_control_socket_without_policy_change(self):
         import nuvo_calibration_control as calibration

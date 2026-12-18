@@ -844,6 +844,108 @@ int main() {
     test_encoder_preflight_under_capture_overload();
 #endif
     test_failures_and_stop_lease_order();
+    {
+      const auto t0 = std::chrono::steady_clock::now();
+      depthd::SchedulerLivenessSnapshot empty;
+      require(depthd::is_watchdog_healthy(t0, t0 + 10ms, empty, t0 + 100ms),
+              "healthy low-cadence idle tripped watchdog");
+      require(!depthd::is_watchdog_healthy(t0, t0, empty, t0 + 3500ms),
+              "stale capture pair did not trip watchdog");
+      depthd::SchedulerLivenessSnapshot hung_worker;
+      hung_worker.oldest_active_at = t0 + 10ms;
+      require(!depthd::is_watchdog_healthy(t0, t0 + 3200ms, hung_worker,
+                                           t0 + 3300ms),
+              "blocked worker > 3s did not trip watchdog");
+      auto gate = std::make_shared<Gate>();
+      FakeCapture capture;
+      depthd::BoundedNativeScheduler scheduler({1U, 2U}, pipeline(gate));
+      const ReleaseGate release_on_failure{gate};
+      capture.offer(1U);
+      auto pair = capture.wait_for_pair(50ms);
+      require(scheduler.try_submit(prepare(std::move(*pair))) ==
+                  depthd::SubmitResult::kAccepted,
+              "watchdog test submit failed");
+      eventually([&] {
+        std::lock_guard lock(gate->mutex);
+        return gate->entered;
+      }, "worker did not enter blocked state");
+      const auto active = scheduler.liveness_snapshot();
+      require(active.oldest_active_at.has_value(),
+              "active worker timestamp missing during execution");
+      require(!depthd::is_watchdog_healthy(
+                  t0, *active.oldest_active_at + 3050ms, active,
+                  *active.oldest_active_at + 3100ms),
+              "hung worker snapshot stayed healthy past 3s");
+      {
+        std::lock_guard lock(gate->mutex);
+        gate->released = true;
+        gate->condition.notify_all();
+      }
+      require(scheduler.wait_next(2s) != nullptr,
+              "blocked worker did not emit frame on release");
+      const auto cleared = scheduler.liveness_snapshot();
+      require(!cleared.oldest_active_at.has_value() &&
+                  !cleared.oldest_pending_at.has_value(),
+              "scheduler liveness did not clear after completion");
+      scheduler.stop();
+    }
+    {
+      const auto depth =
+          depthd::ipc_v2::product_bit(depthd::ipc_v2::ProductKind::kDepth);
+      const auto disparity =
+          depthd::ipc_v2::product_bit(depthd::ipc_v2::ProductKind::kDisparity);
+      auto gate = std::make_shared<Gate>();
+      FakeCapture capture;
+      depthd::BoundedNativeScheduler scheduler({1U, 2U}, pipeline(gate));
+      const ReleaseGate release_on_failure{gate};
+      unsigned callback_count{};
+      scheduler.set_preview_transfer_callback(
+          [&](const std::shared_ptr<const depthd::CapturePublicationContext>&
+                  from,
+              const std::shared_ptr<const depthd::CapturePublicationContext>&
+                  to) {
+            (void)from;
+            (void)to;
+            ++callback_count;
+          });
+      capture.offer(1U);
+      auto pair1 = capture.wait_for_pair(50ms);
+      require(scheduler.try_submit(prepare(std::move(*pair1))) ==
+                  depthd::SubmitResult::kAccepted,
+              "initial blocking frame failed");
+      eventually([&] {
+        std::lock_guard lock(gate->mutex);
+        return gate->entered;
+      }, "worker did not block");
+      capture.offer(2U);
+      auto pair2 = capture.wait_for_pair(50ms);
+      auto preview_req = prepare(std::move(*pair2));
+      preview_req.products = depth;
+      preview_req.preserve_for_preview = true;
+      require(scheduler.try_submit(std::move(preview_req)) ==
+                  depthd::SubmitResult::kAccepted,
+              "preview pending submit failed");
+      capture.offer(3U);
+      auto pair3 = capture.wait_for_pair(50ms);
+      auto superset_req = prepare(std::move(*pair3));
+      superset_req.products = depth | disparity;
+      superset_req.preserve_for_preview = false;
+      require(scheduler.try_submit(std::move(superset_req)) ==
+                      depthd::SubmitResult::kAccepted &&
+                  callback_count == 1U,
+              "raw matcher superset did not replace preview subset cleanly");
+      {
+        std::lock_guard lock(gate->mutex);
+        gate->released = true;
+        gate->condition.notify_all();
+      }
+      (void)scheduler.wait_next(2s);
+      const auto upgraded = scheduler.wait_next(2s);
+      require(upgraded && upgraded->available_products == (depth | disparity) &&
+                  upgraded->metadata.frame.capture_sequence == 3U,
+              "upgraded matcher superset did not complete");
+      scheduler.stop();
+    }
     std::cout << "native capture runner tests passed\n";
     return 0;
   } catch (const std::exception& error) {

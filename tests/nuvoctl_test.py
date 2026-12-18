@@ -340,4 +340,16 @@ module.atomic_write(Path({str(path)!r}),"interrupted replacement",0o644)
             (gadget/'UDC').unlink()
             self.assertIsNone(module.usb_status(root)['bound'],'unreadable existing gadget state is unknown')
 
+    def test_validate_stereo_rejects_oversized_sgbm_hh_and_allows_bm_or_3way(self):
+        base = json.loads((Path(__file__).parents[1] / "config/stereo.json").read_text())
+        oversized = dict(base, algorithm="sgbm", sgbm_mode="hh", min_disparity=0, search_range=112, max_disparity=112)
+        with self.assertRaisesRegex(ValueError, "memory budget"):
+            module.validate_stereo(oversized)
+        allowed_hh = dict(base, algorithm="sgbm", sgbm_mode="hh", min_disparity=0, search_range=96, max_disparity=96)
+        self.assertEqual(module.validate_stereo(allowed_hh), allowed_hh)
+        allowed_3way = dict(oversized, sgbm_mode="3way")
+        self.assertEqual(module.validate_stereo(allowed_3way), allowed_3way)
+        allowed_bm = dict(oversized, algorithm="bm")
+        self.assertEqual(module.validate_stereo(allowed_bm), allowed_bm)
+
 if __name__=="__main__": unittest.main()

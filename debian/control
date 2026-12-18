@@ -8,8 +8,10 @@ Vcs-Browser: https://github.com/arputhamips/nuvo-depth
 Build-Depends: debhelper-compat (= 13), cmake (>= 3.25), ninja-build,
  pkgconf, g++ (>= 12), libyaml-cpp-dev, libopencv-dev (>= 4.6),
  libavcodec-dev, libavutil-dev, libswscale-dev,
- libboost-system-dev, libssl-dev (>= 3.0), libsystemd-dev,
- libegl-dev, libgles-dev, libcamera-dev (= 0.7.2+rpt20261009-1) [arm64],
+ libboost-dev (>= 1.74), nlohmann-json3-dev (>= 3.10), libssl-dev (>= 3.0),
+ libc-ares-dev, libsystemd-dev,
+ libegl-dev, libgles-dev,
+ libcamera-dev (>= 0.7.2) [arm64],
  python3, python3-numpy, python3-opencv (>= 4.6), python3-yaml, python3-cryptography
 Standards-Version: 4.7.2
 Rules-Requires-Root: no
@@ -28,12 +30,12 @@ Description: Nuvo Depth stereo camera appliance metapackage
 
 Package: nuvo-depth-core
 Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}, python3, python3-yaml,
- nuvo-depth-calibration (= ${source:Version})
+Depends: ${shlibs:Depends}, ${misc:Depends}, python3, python3-yaml
 Conflicts: nuvo-depthd (<< 0.1.1~)
-Replaces: nuvo-depthd (<< 0.1.1~)
+Replaces: nuvo-depthd (<< 0.1.1~), nuvo-depth-calibration (<< ${source:Version})
+Breaks: nuvo-depth-calibration (<< ${source:Version})
 Provides: nuvo-depthd
-Recommends: nuvo-depth-gateway (= ${binary:Version})
+Recommends: nuvo-depth-gateway (= ${binary:Version}), nuvo-depth-calibration (= ${source:Version})
 Description: Nuvo Depth native capture and processing core
  Owns stereo capture, pairing, rectification, disparity, depth products,
  bounded IPC storage, configuration, and the native service unit.
@@ -41,8 +43,7 @@ Description: Nuvo Depth native capture and processing core
 Package: nuvo-depth-platform-pi5
 Architecture: arm64
 Depends: nuvo-depth-core (= ${binary:Version}), raspi-config, iw, rfkill,
- libcamera0.7 (= 0.7.2+rpt20261009-1), libcamera-ipa (= 0.7.2+rpt20261009-1),
- rpicam-apps-core (= 1.14.0-1), ${misc:Depends}
+ libcamera-ipa (>= 0.7.2), rpicam-apps-core (>= 1.14.0), ${misc:Depends}
 Description: Raspberry Pi 5 platform integration for Nuvo Depth
  Contains the libcamera/GPIO capture backend and opt-in platform preparation
  assets. Installation alone never modifies Raspberry Pi boot configuration.
@@ -70,6 +71,14 @@ Depends: libnuvo-depth1 (= ${binary:Version}), ${misc:Depends}
 Description: Nuvo Depth SDK development files
  C and C++ headers plus pkg-config metadata for host integrations.
 
+Package: libnuvo-depth-client-dev
+Section: libdevel
+Architecture: any
+Depends: libboost-dev (>= 1.74), libssl-dev (>= 3.0), libc-ares-dev, ${misc:Depends}
+Description: Nuvo Depth C++20 client SDK development files
+ Static nuvo::client library, C++20 header, and CMake package configuration
+ for local UNIX socket and verified HTTPS/WebSocket depth acquisition.
+
 Package: python3-nuvo-depth
 Section: python
 Architecture: all
@@ -79,7 +88,8 @@ Description: Python client SDK for Nuvo Depth cameras
 
 Package: nuvo-depth-calibration
 Architecture: all
-Depends: python3, python3-numpy, python3-opencv (>= 4.6), python3-yaml,
+Depends: nuvo-depth-core (>= ${source:Version}) | nuvo-depth-minimal (>= ${source:Version}),
+ python3, python3-numpy, python3-opencv (>= 4.6), python3-yaml,
  python3-cryptography, ${misc:Depends}
 Description: Nuvo Depth stereo calibration workflow
  Synchronized target-pair solving, profile-matrix generation, quantitative validation,
@@ -99,10 +109,11 @@ Description: Nuvo Depth administration and diagnostic tools
 Package: nuvo-depth-minimal
 Architecture: arm64
 Depends: ${shlibs:Depends}, ${misc:Depends}, python3 (>= 3.11), python3-cryptography, systemd,
- libcamera0.7 (= 0.7.2+rpt20261009-1), libcamera-ipa (= 0.7.2+rpt20261009-1),
- raspi-utils-dt
+ libcamera-ipa (>= 0.7.2), raspi-utils-dt
+Replaces: nuvo-depth-calibration (<< ${source:Version})
+Breaks: nuvo-depth-calibration (<< ${source:Version})
 Conflicts: nuvo-depth, nuvo-depth-core, nuvo-depth-platform-pi5,
- nuvo-depth-tools, nuvo-depthd, nuvo-depth-calibration, nuvo-depth-factory
+ nuvo-depth-tools, nuvo-depthd, nuvo-depth-factory
 Description: Nuvo Depth minimal raw stereo depth runtime and terminal interface
  Reuses the native Pi 5 capture and depth pipeline with local Unix socket output.
  Includes terminal configuration and raw depth export without the web console,

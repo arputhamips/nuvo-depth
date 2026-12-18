@@ -264,4 +264,24 @@ class ImportTest(unittest.TestCase):
         self.assertFalse(any(args[0].endswith('/nuvo-calibration') and 'activate' in args for args in calls))
         self.assertGreaterEqual(self.restarts,2)
 
+    def test_preview_then_accepted_import_strips_provisional_depth_under_umask_0077(self):
+        state = self.root / control.STATE
+        bundle_copy = self.root / 'external-umask-input'
+        shutil.copytree(self.source, bundle_copy)
+        shutil.rmtree(state / 'calibrations', ignore_errors=True)
+        shutil.rmtree(state / 'transactions', ignore_errors=True)
+        previous_umask = os.umask(0o077)
+        try:
+            control.preview(self.root, True, self.native)
+            self.assertTrue(control.service_configuration(self.root, self.native)['preview_enabled'])
+            control.import_bundle(self.root, bundle_copy, False, self.native)
+            self.assertFalse(control.service_configuration(self.root, self.native)['preview_enabled'])
+            self.assertEqual((self.root / control.MARKER).read_text(), 'accepted-calibration\n')
+            for directory in (state, state / 'calibrations', state / 'calibrations/user',
+                              state / 'calibrations/user' / self.value['bundle_id'], state / 'transactions'):
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o750, str(directory))
+            self.assertEqual((state / 'calibration-verification.json').stat().st_mode & 0o777, 0o640)
+        finally:
+            os.umask(previous_umask)
+
 if __name__=='__main__':unittest.main()

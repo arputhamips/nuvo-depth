@@ -23,6 +23,7 @@ struct RuntimeIdentity {
 struct RuntimeFactoryOptions {
   bool image_only{};
   bool allow_provisional_depth_for_engineering{};
+  bool uncalibrated_raw_only{};
   std::string stereo_control_file{};
   float minimum_depth_m{0.05F};
   float maximum_depth_m{100.0F};

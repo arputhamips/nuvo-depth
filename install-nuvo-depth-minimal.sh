@@ -18,17 +18,21 @@ main() {
   release="$DEFAULT_RELEASE"
   public_key=""
   bundle=""
+  package=""
+  platform_path=""
   factory=true
   arguments=("$@")
   while (($#)); do
     case "$1" in
-      --repository|--release|--public-key|--bundle)
+      --repository|--release|--public-key|--bundle|--package|--platform)
         (($# >= 2)) || { echo "Missing value for $1" >&2; exit 2; }
         case "$1" in
           --repository) repository="$2" ;;
           --release) release="$2" ;;
           --public-key) public_key="$2" ;;
           --bundle) bundle="$2" ;;
+          --package) package="$2" ;;
+          --platform) platform_path="$2" ;;
         esac
         shift 2 ;;
       --factory) factory=true; shift ;;
@@ -45,6 +49,7 @@ Nuvo Depth minimal raw-depth installer
   --calibration-bundle PATH Import an existing compatible per-unit calibration
   --allow-provisional-preview Explicitly enable preview (distance accuracy unverified)
   --defer-capture        Leave capture disabled instead of fresh minimal preview
+  --allow-untested-platform Allow untested OS codename or kernel
   --reboot              Permit a required camera-overlay reboot
 Run over existing SSH; internet access must already be configured.
 HELP
@@ -52,6 +57,10 @@ HELP
       *) shift ;;
     esac
   done
+  if [[ -n "$package" && ( -n "$bundle" || -z "$platform_path" ) ]]; then
+    echo '--package requires --platform and cannot be combined with --bundle' >&2
+    exit 2
+  fi
   if ! "$factory" && [[ ! -t 0 ]]; then
     if ! ( : </dev/tty ) 2>/dev/null; then
       echo 'Normal setup needs a controlling terminal for questions. Use SSH with a terminal or run locally.' >&2
@@ -229,8 +238,12 @@ if len(data) != files[0]['size'] or hashlib.sha256(data).hexdigest() != files[0]
 print(manifest['tag'])
 PY
 )"
-  python3 "$payload/nuvo-install.pyz" "${arguments[@]}" \
-    --repository "$repository" --release "$release" --public-key "$public_key" --bundle "$package_source"
+  if [[ -n "$package" ]]; then
+    python3 "$payload/nuvo-install.pyz" "${arguments[@]}"
+  else
+    python3 "$payload/nuvo-install.pyz" "${arguments[@]}" \
+      --repository "$repository" --release "$release" --public-key "$public_key" --bundle "$package_source"
+  fi
   # Never resume parsing Bash commands from the reattached terminal.
   exit 0
 }

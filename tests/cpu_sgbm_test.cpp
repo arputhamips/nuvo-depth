@@ -253,6 +253,9 @@ int main() {
   if (selectable->configuration_state().generation != equal_state.generation ||
       selectable->configuration_state().applied_revision != equal_state.applied_revision ||
       selectable->configuration_state().rejection_error.empty()) return 19;
+  std::filesystem::remove(control);
+  selectable->refresh_configuration();
+  if (!selectable->configuration_state().rejection_error.empty()) return 34;
   selectable->process_native(left_view,right_view,full_output,bm_stats);
   write_control("sgbm", 128);
   std::filesystem::last_write_time(control, observed_time + std::chrono::seconds(5));
@@ -394,6 +397,25 @@ int main() {
   try { image_backend->process_native(left_view, right_view, full_output, bm_stats); }
   catch (const std::logic_error&) { image_matching_rejected = true; }
   if (!image_matching_rejected) return 33;
+  {
+    auto hh_overflow = full;
+    hh_overflow.control_file.clear();
+    hh_overflow.algorithm = depthd::CpuSgbmConfig::Algorithm::kSgbm;
+    hh_overflow.sgbm_mode = "hh";
+    hh_overflow.working_width = 728;
+    hh_overflow.working_height = 544;
+    hh_overflow.input_width = 728;
+    hh_overflow.input_height = 544;
+    hh_overflow.working_disparities = 128;
+    hh_overflow.accepted_max_disparity_px = 128.0F;
+    bool rejected_hh = false;
+    try { (void)depthd::make_cpu_sgbm_native_backend(hh_overflow); }
+    catch (const std::invalid_argument&) { rejected_hh = true; }
+    if (!rejected_hh) return 35;
+    hh_overflow.algorithm = depthd::CpuSgbmConfig::Algorithm::kBm;
+    const auto bm_with_dormant_hh = depthd::make_cpu_sgbm_native_backend(hh_overflow);
+    if (!bm_with_dormant_hh) return 36;
+  }
   std::filesystem::remove(control);
   return 0;
 }

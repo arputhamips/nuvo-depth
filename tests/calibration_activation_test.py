@@ -2,6 +2,7 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -186,6 +187,20 @@ class ActivationTest(unittest.TestCase):
             manifest["signature"]["value"] = base64.b64encode(b"0"*64).decode()
             module.atomic_json(item/"manifest.json",manifest)
             self.assertRaises(ValueError,module.validate_bundle,item,require_factory_signature=True,trusted_keys=trust)
+
+    def test_activate_under_restrictive_umask_sets_group_readable_modes(self):
+        previous_umask = os.umask(0o077)
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                store = module.CalibrationStore(root / "fresh-state")
+                bundle_id = store.activate(bundle(root, "umask-test"))
+                for path in (store.root, store.calibrations, store.calibrations / "user",
+                             store.calibrations / "user" / bundle_id, store.transactions):
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o750, str(path))
+                self.assertEqual((store.calibrations / "user" / bundle_id / "manifest.json").stat().st_mode & 0o777, 0o640)
+        finally:
+            os.umask(previous_umask)
 
 
 if __name__ == "__main__": unittest.main()

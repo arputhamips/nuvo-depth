@@ -116,7 +116,10 @@ class Https final : public Source {
     }
     close_sockets();
   }
+  struct CancelledException {};
+  using Completion = std::function<void(Error)>;
   void cancel() noexcept override {
+    cancelled_ = true;
     stopped_ = true;
     try {
       net::post(io_, [this] { interrupt_io(); });
@@ -124,7 +127,7 @@ class Https final : public Source {
     }
   }
   std::optional<Frame> next() override {
-    if (stopped_) return {};
+    if (stopped_ || cancelled_) return {};
     try {
       if (!connected_) connect();
       // flat_buffer is contiguous. Retain its allocation with the Frame rather
@@ -138,18 +141,23 @@ class Https final : public Source {
       const auto bytes = buffer->data();
       return decode_frame(
           {static_cast<const std::byte*>(bytes.data()), bytes.size()}, buffer);
+    } catch (const CancelledException&) {
+      stopped_ = true;
+      close_sockets();
+      return {};
     } catch (...) {
       // A partial handshake/read cannot be retried on this stream.
       stopped_ = true;
       close_sockets();
+      if (cancelled_) return {};
       throw;
     }
   }
 
  private:
-  using Completion = std::function<void(Error)>;
   void operation(const std::function<void(Completion)>& start,
                  bool cleanup = false) {
+    if (!cleanup && cancelled_) throw CancelledException{};
     if (stopped_ && !cleanup)
       throw std::runtime_error("HTTPS acquisition cancelled");
     io_.restart();
@@ -169,6 +177,7 @@ class Https final : public Source {
       timer.cancel();
     });
     io_.run();
+    if (!cleanup && cancelled_) throw CancelledException{};
     if (expired) throw std::runtime_error("Nuvo HTTPS operation timed out");
     if (result || (!cleanup && stopped_))
       throw std::runtime_error("Nuvo HTTPS connection failed or was cancelled");
@@ -212,6 +221,7 @@ class Https final : public Source {
         cleanup);
   }
   void resolve(bool cleanup) {
+    if (!cleanup && cancelled_) throw CancelledException{};
     if (stopped_ && !cleanup)
       throw std::runtime_error("HTTPS acquisition cancelled");
     Error error;
@@ -285,6 +295,7 @@ class Https final : public Source {
         &state);
     const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
     while (!state.done) {
+      if (!cleanup && cancelled_) throw CancelledException{};
       if ((stopped_ && !cleanup) ||
           std::chrono::steady_clock::now() >= deadline)
         throw std::runtime_error("Nuvo DNS lookup timed out or was cancelled");
@@ -292,6 +303,7 @@ class Https final : public Source {
       for (const auto& [fd, events] : state.sockets)
         descriptors.push_back({fd, events, 0});
       const auto ready = ::poll(descriptors.data(), descriptors.size(), 20);
+      if (!cleanup && cancelled_) throw CancelledException{};
       if (ready < 0 && errno != EINTR)
         throw std::runtime_error("Nuvo DNS poll failed");
       for (const auto& descriptor : descriptors)
@@ -414,6 +426,7 @@ class Https final : public Source {
   std::vector<tcp::endpoint> endpoints_;
   std::string host_, port_, authority_, token_, cookie_, csrf_;
   std::atomic_bool stopped_{};
+  std::atomic_bool cancelled_{};
   bool connected_{};
 };
 }  // namespace

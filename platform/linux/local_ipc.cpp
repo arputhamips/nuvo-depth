@@ -1,5 +1,6 @@
 #include "depthd/local_ipc.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <stdexcept>
@@ -36,6 +37,47 @@ void validate_socket(const OwnedFd& socket) {
   if (!socket) {
     throw std::logic_error("SOCK_SEQPACKET connection is closed");
   }
+}
+
+OwnedFd adopt_fd(const int fd, const char* operation) {
+  if (fd < 0) {
+    system_error(operation);
+  }
+  return OwnedFd(fd);
+}
+
+void configure_send_timeout(const int fd, const char* operation) {
+  const timeval timeout{1, 0};
+  if (::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+    system_error(operation);
+  }
+}
+
+bool poll_fd_with_eintr_retry(const int fd, const short events,
+                              const std::chrono::milliseconds timeout,
+                              const char* operation) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  struct pollfd descriptor { fd, events, 0 };
+  int ready{};
+  for (;;) {
+    const auto remaining = std::max<std::int64_t>(
+        0, std::chrono::duration_cast<std::chrono::milliseconds>(
+               deadline - std::chrono::steady_clock::now())
+               .count());
+    ready = ::poll(&descriptor, 1, static_cast<int>(remaining));
+    if (ready < 0 && errno == EINTR) {
+      if (timeout.count() > 0 &&
+          std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      continue;
+    }
+    break;
+  }
+  if (ready < 0) {
+    system_error(operation);
+  }
+  return ready > 0;
 }
 #endif
 
@@ -97,8 +139,8 @@ SealedSharedMemory SealedSharedMemory::create(const char* name,
     throw std::invalid_argument("sealed shared-memory settings are invalid");
   }
   SealedSharedMemory result;
-  result.writer_ =
-      OwnedFd(::memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING));
+  result.writer_ = adopt_fd(::memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING),
+                            "create sealed shared memory");
   if (::ftruncate(result.writer_.get(), static_cast<off_t>(bytes)) != 0) {
     system_error("size sealed shared memory");
   }
@@ -119,7 +161,9 @@ SealedSharedMemory SealedSharedMemory::create(const char* name,
   }
   const auto descriptor_path =
       std::string("/proc/self/fd/") + std::to_string(result.writer_.get());
-  result.readonly_ = OwnedFd(::open(descriptor_path.c_str(), O_RDONLY | O_CLOEXEC));
+  result.readonly_ =
+      adopt_fd(::open(descriptor_path.c_str(), O_RDONLY | O_CLOEXEC),
+               "open read-only shared memory handle");
   return result;
 #else
   (void)name;
@@ -203,7 +247,10 @@ void SeqpacketConnection::send_packet(
     std::memcpy(CMSG_DATA(header), handles.data(),
                 handles.size() * sizeof(int));
   }
-  const auto sent = ::sendmsg(socket_.get(), &message, MSG_NOSIGNAL);
+  ssize_t sent{};
+  do {
+    sent = ::sendmsg(socket_.get(), &message, MSG_NOSIGNAL);
+  } while (sent < 0 && errno == EINTR);
   if (sent < 0) {
     system_error("sendmsg(SOCK_SEQPACKET)");
   }
@@ -214,6 +261,29 @@ void SeqpacketConnection::send_packet(
   (void)payload;
   (void)handles;
   unavailable();
+#endif
+}
+
+bool SeqpacketConnection::try_send_packet_nonblocking(
+    const std::span<const std::byte> payload) const noexcept {
+#if defined(__linux__)
+  if (!socket_ || payload.empty()) {
+    return false;
+  }
+  struct iovec vector {
+    const_cast<std::byte*>(payload.data()), payload.size()
+  };
+  struct msghdr message {};
+  message.msg_iov = &vector;
+  message.msg_iovlen = 1;
+  ssize_t sent{};
+  do {
+    sent = ::sendmsg(socket_.get(), &message, MSG_NOSIGNAL | MSG_DONTWAIT);
+  } while (sent < 0 && errno == EINTR);
+  return sent >= 0 && static_cast<std::size_t>(sent) == payload.size();
+#else
+  (void)payload;
+  return false;
 #endif
 }
 
@@ -228,18 +298,10 @@ ReceivedPacket SeqpacketConnection::receive_packet(
       timeout.count() > 300'000) {
     throw std::invalid_argument("SOCK_SEQPACKET receive bounds are invalid");
   }
-  if (timeout.count() >= 0) {
-    struct pollfd descriptor { socket_.get(), POLLIN, 0 };
-    int ready{};
-    do {
-      ready = ::poll(&descriptor, 1, static_cast<int>(timeout.count()));
-    } while (ready < 0 && errno == EINTR);
-    if (ready < 0) {
-      system_error("poll SOCK_SEQPACKET connection");
-    }
-    if (ready == 0) {
-      throw std::runtime_error("SOCK_SEQPACKET receive timed out");
-    }
+  if (timeout.count() >= 0 &&
+      !poll_fd_with_eintr_retry(socket_.get(), POLLIN, timeout,
+                                "poll SOCK_SEQPACKET connection")) {
+    throw std::runtime_error("SOCK_SEQPACKET receive timed out");
   }
   ReceivedPacket result;
   result.payload.resize(maximum_payload_bytes);
@@ -254,7 +316,10 @@ ReceivedPacket SeqpacketConnection::receive_packet(
     message.msg_control = control.data();
     message.msg_controllen = control.size();
   }
-  const auto received = ::recvmsg(socket_.get(), &message, MSG_CMSG_CLOEXEC);
+  ssize_t received{};
+  do {
+    received = ::recvmsg(socket_.get(), &message, MSG_CMSG_CLOEXEC);
+  } while (received < 0 && errno == EINTR);
   if (received < 0) {
     system_error("recvmsg(SOCK_SEQPACKET)");
   }
@@ -319,14 +384,11 @@ SeqpacketListener::SeqpacketListener(const std::filesystem::path& path,
     system_error("inspect local IPC socket path");
   }
 
-  OwnedFd candidate(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+  OwnedFd candidate = adopt_fd(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0),
+                               "create local IPC listener socket");
   // A full peer backlog or a non-reading peer must not indefinitely block a
   // producer/gateway shutdown. Packet receives have their own explicit bound.
-  const timeval timeout{1, 0};
-  if (::setsockopt(candidate.get(), SOL_SOCKET, SO_SNDTIMEO, &timeout,
-                   sizeof(timeout)) != 0) {
-    system_error("set local IPC send/connect deadline");
-  }
+  configure_send_timeout(candidate.get(), "set local IPC send/connect deadline");
   struct sockaddr_un address {};
   address.sun_family = AF_UNIX;
   std::memcpy(address.sun_path, native.c_str(), native.size() + 1U);
@@ -377,19 +439,18 @@ SeqpacketConnection SeqpacketListener::accept(
   if (timeout.count() < 0 || timeout.count() > 300'000) {
     throw std::invalid_argument("SOCK_SEQPACKET accept timeout is invalid");
   }
-  struct pollfd descriptor { socket_.get(), POLLIN, 0 };
-  const auto ready = ::poll(&descriptor, 1, static_cast<int>(timeout.count()));
-  if (ready < 0) {
-    system_error("poll local IPC listener");
-  }
-  if (ready == 0) {
+  if (!poll_fd_with_eintr_retry(socket_.get(), POLLIN, timeout,
+                                "poll local IPC listener")) {
     return {};
   }
-  const auto accepted = ::accept4(socket_.get(), nullptr, nullptr, SOCK_CLOEXEC);
-  if (accepted < 0) {
-    system_error("accept local IPC connection");
-  }
-  return SeqpacketConnection(OwnedFd(accepted));
+  int accepted{-1};
+  do {
+    accepted = ::accept4(socket_.get(), nullptr, nullptr, SOCK_CLOEXEC);
+  } while (accepted < 0 && errno == EINTR);
+  OwnedFd accepted_fd = adopt_fd(accepted, "accept local IPC connection");
+  configure_send_timeout(accepted_fd.get(),
+                         "set accepted local IPC send deadline");
+  return SeqpacketConnection(std::move(accepted_fd));
 #else
   (void)timeout;
   unavailable();
@@ -407,12 +468,10 @@ SeqpacketConnection connect_seqpacket(const std::filesystem::path& path) {
       native.size() >= sizeof(sockaddr_un{}.sun_path)) {
     throw std::invalid_argument("SOCK_SEQPACKET connection path is invalid");
   }
-  OwnedFd candidate(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-  const timeval timeout{1, 0};
-  if (::setsockopt(candidate.get(), SOL_SOCKET, SO_SNDTIMEO, &timeout,
-                   sizeof(timeout)) != 0) {
-    system_error("set local IPC connect/send deadline");
-  }
+  OwnedFd candidate = adopt_fd(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0),
+                               "create local IPC connection socket");
+  configure_send_timeout(candidate.get(),
+                         "set local IPC connect/send deadline");
   struct sockaddr_un address {};
   address.sun_family = AF_UNIX;
   std::memcpy(address.sun_path, native.c_str(), native.size() + 1U);

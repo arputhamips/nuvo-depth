@@ -58,6 +58,9 @@ class NativeCaptureRunner final {
   // storage drops). Capture/backend failures are rethrown to the owner.
   [[nodiscard]] std::shared_ptr<const FrameSetStorage> next(
       std::chrono::milliseconds timeout);
+  [[nodiscard]] bool watchdog_healthy(
+      std::chrono::steady_clock::time_point now =
+          std::chrono::steady_clock::now()) const noexcept;
 
   // Called by the publication owner. Joins capture collection, then drains
   // processing requests/mappings before stopping camera allocations. Idempotent.
@@ -73,11 +76,21 @@ class NativeCaptureRunner final {
   std::function<void()> before_capture_;
   PrepareRequest prepare_request_;
   SubmissionObserver submission_observer_;
+  std::chrono::steady_clock::time_point started_at_{};
+  std::atomic<std::int64_t> last_capture_pair_at_ns_{0};
   std::atomic<bool> stop_requested_{};
   std::mutex failure_mutex_;
   std::exception_ptr failure_;
   std::thread producer_;
   bool stopped_{};
 };
+
+[[nodiscard]] bool is_watchdog_healthy(
+    std::chrono::steady_clock::time_point started_at,
+    std::optional<std::chrono::steady_clock::time_point> last_capture_pair_at,
+    const SchedulerLivenessSnapshot& scheduler,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::milliseconds capture_timeout = std::chrono::seconds(3),
+    std::chrono::milliseconds worker_timeout = std::chrono::seconds(3)) noexcept;
 
 }  // namespace depthd

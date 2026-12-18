@@ -13,6 +13,8 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace {
@@ -57,6 +59,13 @@ int main() {
         const auto peer = connection.peer_credentials();
         require(peer.process_id > 0 && peer.user_id == ::geteuid(),
                 "SO_PEERCRED did not authenticate the local peer");
+        timeval send_timeout{};
+        socklen_t timeout_length = sizeof(send_timeout);
+        require(::getsockopt(connection.native_handle(), SOL_SOCKET, SO_SNDTIMEO,
+                             &send_timeout, &timeout_length) == 0 &&
+                    timeout_length == sizeof(send_timeout) &&
+                    send_timeout.tv_sec == 1 && send_timeout.tv_usec == 0,
+                "accepted seqpacket socket did not configure 1s SO_SNDTIMEO");
         auto packet = connection.receive_packet(32U, 1U);
         require(packet.payload.size() == 4U && packet.handles.size() == 1U,
                 "seqpacket payload or SCM_RIGHTS handle was lost");
@@ -78,6 +87,10 @@ int main() {
               "seqpacket response was corrupted");
       server.join();
     }
+    depthd::ipc_v2::SeqpacketConnection empty_connection;
+    const std::array<std::byte, 1> ignored_byte{std::byte{'x'}};
+    require(!empty_connection.try_send_packet_nonblocking(ignored_byte),
+            "empty seqpacket connection reported nonblocking send success");
     require(!std::filesystem::exists(directory / "data.sock"),
             "listener did not safely remove its own socket inode");
     std::filesystem::remove(directory);

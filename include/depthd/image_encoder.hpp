@@ -222,6 +222,8 @@ class AsyncFrameEncoder final {
   // Commit numeric cadence after its protected native request enters the
   // scheduler. Failed admission leaves the next capture due.
   [[nodiscard]] bool commit_native_capture(const CapturePlan& plan);
+  void transfer_native_capture(const FrameSetIdentity& from,
+                               const FrameSetIdentity& to) noexcept;
   [[nodiscard]] SubmitResult submit_capture(
       const ProductSetMetadata& metadata, const CaptureImageReader& reader);
   // Native daemon sets this from persistent subscribed consumers. Zero drops
