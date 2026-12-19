@@ -352,6 +352,10 @@
             "label": "Right mono · unrectified"
           },
           {
+            "value": "raw_stereo",
+            "label": "Raw stereo side by side · mono"
+          },
+          {
             "value": "left_rgb",
             "label": "Left RGB · unrectified"
           },
@@ -567,7 +571,7 @@
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`;
     try { const value = await response.json(); detail = value.error || detail; } catch (_) {}
-    throw new Error(detail);
+    const error = new Error(detail); error.status = response.status; throw error;
   }
   if(configurationPath){
     const revision=response.headers.get('ETag');
@@ -671,6 +675,14 @@
     if(!preset||!['jpeg','h264'].includes(config?.codec))throw new Error('Choose a supported picture quality.');
     return {...config,...(config.codec==='jpeg'?{jpeg_quality:preset.jpeg_quality}:{bitrate_bps:preset.bitrate_bps})};
   }
+  // Raspberry Pi get_throttled bit layout (health field throttle_flags).
+  const THROTTLE_CONDITIONS=[[0,'under-voltage'],[1,'frequency capped'],[2,'throttled'],[3,'soft temperature limit']];
+  function throttleState(flags){
+    if(!Number.isSafeInteger(flags)||flags<0)return null;
+    const now=THROTTLE_CONDITIONS.filter(([bit])=>(flags>>>bit)&1).map(([,name])=>name);
+    const sinceBoot=THROTTLE_CONDITIONS.filter(([bit])=>(flags>>>(bit+16))&1).map(([,name])=>name);
+    return {now,sinceBoot,label:now.length?now.join(', '):sinceBoot.length?'Earlier: '+sinceBoot.join(', '):'None'};
+  }
   return Object.freeze({DEFINITIONS,validate,validateOutputSelection,outputFrameBytes,values,configuration,request,saveDraft,loadDraft,clearDraft,
-    OUTPUT_RECIPES,outputRecipe,normalizeOutputSelection,outputRecipeName,outputSelectionLabel,outputSelectionStatus,outputApplicationRecipe,DELIVERY_PATHS,deliveryPathModel,wiredTransportPatch,pictureQualityConfiguration});
+    OUTPUT_RECIPES,outputRecipe,normalizeOutputSelection,outputRecipeName,outputSelectionLabel,outputSelectionStatus,outputApplicationRecipe,DELIVERY_PATHS,deliveryPathModel,wiredTransportPatch,pictureQualityConfiguration,throttleState});
 });

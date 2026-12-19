@@ -15,7 +15,7 @@ function applyTheme(theme, persist = false) {
   const selected = theme === 'light' ? 'light' : 'dark';
   document.documentElement.dataset.theme = selected;
   document.documentElement.style.colorScheme = selected;
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', selected === 'light' ? '#f1f3f6' : '#171a1f');
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', selected === 'light' ? '#f3f4f5' : '#111316');
   const toggle = document.getElementById('themeToggle');
   if (toggle) {
     const next = selected === 'light' ? 'dark' : 'light';
@@ -50,6 +50,12 @@ let csrf = '';
 const configurationRevisions = new Map(), latestConfigurationRevisions = new Map();
 let selectedPage = '';
 let lastHealth = null, calibrationSession = null, calibrationOriginalSource = null;
+let calibrationAutoCapture=false,calibrationCaptureBusy=false;
+let calibrationDetectTimer=null,calibrationDetectToken=0,calibrationDetectInFlight=false,calibrationDetectUnsupported=false;
+let calibrationDetect=null,calibrationDetectAt=0,calibrationPrevDetect=null;
+let calibrationHoldStartMs=null,calibrationHoldFraction=0,calibrationMotionPx=null;
+let calibrationCooldownUntil=0,lastCalibrationSource='',calibrationAudioContext=null;
+const CALIBRATION_STEADY_MAX_PX=1.8,CALIBRATION_HOLD_MS=400,CALIBRATION_COOLDOWN_MS=750,CALIBRATION_DETECT_INTERVAL_MS=250,CALIBRATION_DETECT_STALE_MS=1800;
 
 let calibrationReadiness = null;
 let supportReport = null;
@@ -57,6 +63,9 @@ let depthOutputRate = null;
 const formControllers = new Map();
 const restoredDraftForms = new Set();
 const performanceModel = {run:null, published:null, samples:[], latest:null, stale:false};
+const signalModel = {run:null, samples:[]};
+const SVG_NS='http://www.w3.org/2000/svg';
+const STAGE_SHORT={'Rectification':'rect','Stereo preparation':'prep','Stereo match':'match','Disparity filtering':'filter','Depth + overhead':'other'};
 let analysisTarget = 10;
 const OUTPUT_PRODUCTS = [
   ['left_mono','Left mono · unrectified',1], ['right_mono','Right mono · unrectified',1],
@@ -77,6 +86,11 @@ let receivingTimes = [];
 let wifiDirty=false, wiredDirty=false, transportState=null, deliveryPolicyBusy=false;
 let outputDeliveryPath='', lastRecipeTarget='';
 let pictureQualityDirty=false, pictureQualityBusy=false, previewSourceDirty=false, previewSourceBusy=false;
+let setupStatus=null, lastHealthOkAt=0, healthReachable=false;
+const VIEW_PREFERENCES_KEY='nuvo-console-view';
+let viewPreferences={colourMap:'viridis',rowGuides:false};
+try{const saved=JSON.parse(localStorage.getItem(VIEW_PREFERENCES_KEY)||'null');if(saved&&['viridis','inferno','grey'].includes(saved.colourMap))viewPreferences={colourMap:saved.colourMap,rowGuides:saved.rowGuides===true};}catch(_){}
+let lastPreviewMetadata=null, pendingViewSource=null;
 try {
   const saved=JSON.parse(localStorage.getItem('nuvo-application-outputs')||'null');
   if(saved&&Array.isArray(saved.products)&&saved.products.length<=14&&saved.products.every(p=>OUTPUT_PRODUCTS.some(x=>x[0]===p))&&
@@ -133,8 +147,8 @@ function updateOutputDelivery(draft){
   if(model.discovered&&model.ready&&!model.addresses.some(item=>item.address===target.address&&item.interface===target.interface))error='Choose a currently reported camera address.';
   const origin=new URL(location.origin),port=Number(origin.port||(origin.protocol==='https:'?443:80));
   if(model.discovered&&transportState.listener?.port&&port!==transportState.listener.port)error='Open the direct device HTTPS console to generate this route. Its gateway port differs from this console address.';
-  if(draft.preview&&encoding?.mode==='raw')error='The shared picture encoder is off. Enable it explicitly in Device → Advanced preview encoder.';
-  if(draft.enabled&&encoding?.mode==='encoded')error='Uncompressed network data is off. Enable it explicitly in Device → Advanced preview encoder.';
+  if(draft.preview&&encoding?.mode==='raw')error='The shared picture encoder is off. Enable it explicitly in System → Preview encoder.';
+  if(draft.enabled&&encoding?.mode==='encoded')error='Uncompressed network data is off. Enable it explicitly in System → Preview encoder.';
   if(draft.enabled&&draft.preview&&capabilities?.paired_stream?.supported!==true)error='Paired outputs are unavailable on this device. Choose data or pictures separately, or update the device.';
   if(draft.enabled&&draft.preview&&draft.delivery==='exact')error='Paired outputs use best-effort capture association. Choose Auto or Best effort; Exact is available only for standalone data.';
   if(draft.enabled&&draft.delivery==='exact'&&outputDeliveryPath==='wifi')error='Wi-Fi uses best-effort delivery. Choose Best effort in Advanced products and delivery.';
@@ -170,6 +184,25 @@ function updateOutputBudget() {
   $('outputPending').textContent=state.dirty?'Editing application recipe · not saved yet':'Application recipe ready';$('outputDiscard').disabled=!state.dirty;
   $('outputRequested').textContent='The application starts its own subscriptions when this code runs.';
   $('outputReceiving').textContent='Application reception is not monitored by this browser.';$('outputWarning').textContent=route.error;
+  renderOutputSpec(draft,width,height,lastHealth?.depth_width||width,lastHealth?.depth_height||height);
+}
+const MATCHING_GRID_PRODUCTS=new Set(['disparity','depth','confidence','validity']);
+const OUTPUT_TYPES={disparity:'float32 px',depth:'float32 m',confidence:'uint8 0/255',validity:'uint8 0/1'};
+function renderOutputSpec(draft,width,height,depthWidth,depthHeight){
+  const rows=[];
+  if(draft.enabled)for(const name of draft.products){
+    const product=OUTPUT_PRODUCTS.find(item=>item[0]===name);if(!product)continue;
+    const stereo=name.startsWith('rectified_stereo'),grid=MATCHING_GRID_PRODUCTS.has(name)?`${depthWidth} × ${depthHeight}`:`${stereo?2*width:width} × ${height}`;
+    const type=OUTPUT_TYPES[name]||(product[2]%3===0?'uint8 RGB':'uint8 mono');
+    rows.push([product[1],grid,type,`${draft.cadence_hz} fps`]);
+  }
+  if(draft.preview){
+    const source=encoding?encoding.source.replaceAll('_',' '):'source not loaded',grid=encoding?.width&&encoding?.height?`${encoding.width} × ${encoding.height}`:'native';
+    rows.push([`Encoded picture · ${source}`,grid,encoding?encoding.codec.toUpperCase():'JPEG / H.264',`≤ ${draft.preview_cadence_hz} fps`]);
+  }
+  const body=$('outputSpecTable');body.replaceChildren();
+  if(!rows.length){const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=4;cell.textContent='Choose at least one output';row.append(cell);body.append(row);return;}
+  for(const values of rows){const row=document.createElement('tr');values.forEach((text,index)=>{const cell=document.createElement(index?'td':'th');if(!index)cell.scope='row';cell.textContent=text;row.append(cell);});body.append(row);}
 }
 function outputLimits(){return {width:lastHealth?.image_width||728,height:lastHealth?.image_height||544,
   matchingWidth:lastHealth?.depth_width,matchingHeight:lastHealth?.depth_height,
@@ -179,6 +212,8 @@ function updatePreviewSourceControls(){
   $('previewSource').disabled=!encoding||previewSourceBusy;
   $('previewSourceApply').disabled=!encoding||previewSourceBusy;
   $('previewSourceReset').disabled=!previewSourceDirty||previewSourceBusy;
+  $('previewSourceApply').hidden=!previewSourceDirty&&!previewSourceBusy;$('previewSourceReset').hidden=!previewSourceDirty&&!previewSourceBusy;
+  updateViewButtons();
 }
 function initializeOutputControls() {
   for(const [title,products] of [['Camera images',OUTPUT_PRODUCTS.slice(0,10)],['Measurements and masks',OUTPUT_PRODUCTS.slice(10)]]){
@@ -207,23 +242,77 @@ function initializeOutputControls() {
       $('outputSaveState').textContent='Connection code ready · no browser subscription started';updateOutputBudget();
     }catch(error){$('outputWarning').textContent=error.message;}
   });
-  $('liveSelectionForm').addEventListener('submit',event=>{event.preventDefault();const rate=Number($('liveCadence').value);if(!Number.isFinite(rate)||rate<1||rate>60)return;previewCadence=rate;restartStreams();});
+  $('liveSelectionForm').addEventListener('submit',event=>{event.preventDefault();const rate=Number($('liveCadence').value);if(!Number.isFinite(rate)||rate<1||rate>60)return;if(rate===previewCadence)return;previewCadence=rate;restartStreams();});
+  $('liveCadence').addEventListener('change',()=>$('liveSelectionForm').requestSubmit());
   $('viewerPause').addEventListener('click',()=>{viewerPaused=!viewerPaused;restartStreams();});
   $('calibrationPause').addEventListener('click',()=>{calibrationPaused=!calibrationPaused;restartStreams();});
   $('previewSource').replaceChildren(...[...$('streamSource').children].map(item=>item.cloneNode(true)));
   $('previewSource').addEventListener('change',()=>{previewSourceDirty=true;$('previewSourceState').textContent='Editing shared source · not applied';updatePreviewSourceControls();});
   $('previewSourceReset').addEventListener('click',()=>{previewSourceDirty=false;if(encoding)$('previewSource').value=encoding.source;$('previewSourceState').textContent='Source draft discarded';updatePreviewSourceControls();});
-  $('previewSourceForm').addEventListener('submit',async event=>{
-    event.preventDefault();if(!encoding||previewSourceBusy)return;if(encodingFormDirty){$('previewSourceState').textContent='Apply or discard pending Advanced preview encoder changes first.';return;}previewSourceBusy=true;updatePreviewSourceControls();
-    try{const requested={...encoding,source:$('previewSource').value};encoding=await(await api('/api/v1/encoding',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(requested)})).json();previewSourceDirty=false;$('previewSourceReset').disabled=true;showEncodingConfig(encoding);$('previewSourceState').textContent='Shared source saved · affects all encoded clients';restartStreams();}catch(error){$('previewSourceState').textContent=error.message;}finally{previewSourceBusy=false;updatePreviewSourceControls();}
-  });
+  $('previewSourceForm').addEventListener('submit',event=>{event.preventDefault();applySharedSource($('previewSource').value);});
+  document.querySelectorAll('[data-view-source]').forEach(button=>button.addEventListener('click',()=>requestViewSource(button.dataset.viewSource)));
+  $('viewSwitchAccept').addEventListener('click',()=>{const source=pendingViewSource;pendingViewSource=null;$('viewSwitchConfirm').hidden=true;if(source)applySharedSource(source);});
+  $('viewSwitchCancel').addEventListener('click',()=>{pendingViewSource=null;$('viewSwitchConfirm').hidden=true;});
+  $('rowGuides').checked=viewPreferences.rowGuides;$('colourMap').value=viewPreferences.colourMap;
+  $('rowGuides').addEventListener('change',()=>{viewPreferences.rowGuides=$('rowGuides').checked;saveViewPreferences();updateViewOverlays();});
+  $('colourMap').addEventListener('change',()=>{viewPreferences.colourMap=$('colourMap').value;saveViewPreferences();updateViewOverlays();});
+  updateViewOverlays();
   updateOutputBudget();
+}
+function saveViewPreferences(){try{localStorage.setItem(VIEW_PREFERENCES_KEY,JSON.stringify(viewPreferences));}catch(_){}}
+// Another client is watching when aggregate preview demand exceeds this browser's own.
+function otherPreviewClients(){
+  const aggregate=Number(lastHealth?.preview_demand_cadence_hz);
+  if(!Number.isFinite(aggregate)||aggregate<=0)return false;
+  return aggregate>(encodedPreviewPage()?previewCadence:0)+0.01;
+}
+function requestViewSource(source){
+  if(!encoding||previewSourceBusy||source===encoding.source)return;
+  if(otherPreviewClients()){
+    pendingViewSource=source;
+    $('viewSwitchMessage').textContent=`Another client is receiving the preview. Switching to ${source.replaceAll('_',' ')} changes its picture too.`;
+    $('viewSwitchConfirm').hidden=false;$('viewSwitchAccept').focus();return;
+  }
+  applySharedSource(source);
+}
+async function applySharedSource(source){
+  if(!encoding||previewSourceBusy)return;
+  if(encodingFormDirty){$('previewSourceState').textContent='Apply or discard pending Preview encoder changes in System first.';return;}
+  previewSourceBusy=true;updatePreviewSourceControls();
+  try{const requested={...encoding,source};encoding=await(await api('/api/v1/encoding',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(requested)})).json();previewSourceDirty=false;$('previewSourceReset').disabled=true;showEncodingConfig(encoding);$('previewSourceState').textContent='Shared source saved · affects all encoded clients';restartStreams();}
+  catch(error){$('previewSourceState').textContent=error.message;}
+  finally{previewSourceBusy=false;updatePreviewSourceControls();}
+}
+function updateViewButtons(){
+  const source=encoding?.source;
+  if(encoding&&!previewSourceDirty&&!previewSourceBusy)$('previewSource').value=source;
+  document.querySelectorAll('[data-view-source]').forEach(button=>{button.setAttribute('aria-pressed',String(button.dataset.viewSource===source));button.disabled=!encoding||previewSourceBusy;});
+}
+function updateViewOverlays(){
+  const metadata=lastPreviewMetadata,mapping=window.NuvoFrameCodec.previewValueMapping(metadata);
+  const guides=$('rowGuideOverlay');guides.hidden=!viewPreferences.rowGuides;
+  if(metadata?.height)guides.style.setProperty('--rows',String(metadata.height));
+  const bar=$('viewColorbar');bar.hidden=!mapping;
+  $('viewCaption').textContent=mapping?'Preview · 8-bit, lossy · not a measurement':'Preview · lossy';
+  if(!mapping)return;
+  const lut=window.NuvoFrameCodec.colourLut(viewPreferences.colourMap),stops=[];
+  for(let step=0;step<=8;step++){const entry=Math.round(255*step/8)*3;stops.push(`rgb(${lut[entry]} ${lut[entry+1]} ${lut[entry+2]}) ${100-step*12.5}%`);}
+  $('viewColorbarRamp').style.background=`linear-gradient(to bottom, ${stops.reverse().join(', ')})`;
+  $('viewColorbarUnit').textContent=mapping.unit;$('viewColorbarInvalid').hidden=!mapping.declared;
+  const ticks=$('viewColorbarTicks');ticks.replaceChildren();
+  if(!mapping.declared){for(const [label,fraction] of [['high',1],['low',0]]){const item=document.createElement('li');item.textContent=label;item.style.top=`${100-fraction*100}%`;ticks.append(item);}return;}
+  const values=mapping.unit==='m'?[0.5,1,2,4,8,12]:[0,mapping.high/2,mapping.high].map(value=>Math.round(value));
+  for(const value of values){
+    const fraction=window.NuvoFrameCodec.valueFraction(value,mapping);if(fraction===null||fraction<0||fraction>1)continue;
+    const item=document.createElement('li');item.textContent=String(value);item.style.top=`${100-fraction*100}%`;ticks.append(item);
+  }
 }
 async function refreshCapabilities() {
   try {
     const before=capabilities?.connection?.encoded_products_permitted;
     capabilities=await (await api('/api/v1/capabilities')).json();
     const c=capabilities.connection;
+    renderDeviceLink();
     $('outputRecommendation').textContent=`${(c.resource_budget_bytes_per_second/1048576).toFixed(1)} MiB/s ${c.budget_is_measured_capacity?'measured capacity':'resource budget'} for this browser connection. Wi-Fi is best effort. Camera-side interface detection does not identify every network segment to this browser.`;
     updateOutputBudget();
     if(typeof before==='boolean'&&before!==c.encoded_products_permitted)restartStreams();
@@ -242,6 +331,28 @@ function setFlowState(id, text, tone = 'waiting') {
   const status = $(id);
   status.textContent = text;
   status.className = `flow-state ${tone}`;
+  updateSetupStrip();
+}
+function updateSetupStrip(){
+  const incomplete=['flowConnectionState','flowCaptureState'].some(id=>!$(id).classList.contains('complete'));
+  const readiness=calibrationReadiness?.state;
+  const setupIssue=!!(setupStatus&&(setupStatus.reboot_required||setupStatus.capture_error||setupStatus.error));
+  $('setupStrip').hidden=!(incomplete||setupIssue||readiness==='calibration_needed'||readiness==='unavailable');
+}
+const LINK_LABELS={ethernet:'ETH',usb_device:'USB',wifi:'WLAN',usb_host_adapter:'USB adapter'};
+function renderDeviceLink(){
+  const c=capabilities?.connection;
+  $('deviceLink').textContent=c?`${LINK_LABELS[c.path]||c.interface||'Link'} ${c.local_address||''}`.trim():'—';
+  $('deviceLink').title=c?`${c.interface||'interface unknown'} · ${c.local_address||'address unknown'}`:'';
+}
+function setConnectionState(text,tone){
+  const element=$('connection');element.textContent=text;element.className=`state state-${tone}`;
+}
+function updateHealthAge(){
+  if(!lastHealthOkAt){$('healthAge').textContent='';return;}
+  const age=(Date.now()-lastHealthOkAt)/1000;
+  $('healthAge').textContent=age<1.5?'':`${age.toFixed(0)} s`;
+  if(healthReachable&&age>6)setConnectionState('Stale','warn');
 }
 
 function setMeasurement(id, value, unit) {
@@ -254,11 +365,13 @@ function setMeasurement(id, value, unit) {
   element.append(suffix);
 }
 
-const LEGACY_PAGES={exposure:'viewer',presets:'viewer',algorithm:'viewer',streaming:'device',calibration:'device',diagnostics:'device',recovery:'device'};
+const LEGACY_PAGES={overview:'monitor',viewer:'monitor',exposure:'monitor',presets:'monitor',algorithm:'monitor',network:'outputs',device:'system',streaming:'system',diagnostics:'system',recovery:'system',calibration:'calibrate'};
+const CONSOLE_PAGES=['monitor','calibrate','outputs','system'];
 function openPage(id) {
-  const section=LEGACY_PAGES[id]?$(id):null;
-  const page=LEGACY_PAGES[id]||(['overview','viewer','network','device'].includes(id)?id:'overview');
-  if(section)section.open=true;
+  const page=CONSOLE_PAGES.includes(id)?id:LEGACY_PAGES[id]||'monitor';
+  // Legacy hashes that name a section on the destination page scroll to it.
+  const anchored=LEGACY_PAGES[id]?$(id):null;
+  if(anchored?.tagName==='DETAILS')anchored.open=true;
   const changed=page!==selectedPage;selectedPage=page;
   document.querySelectorAll('.page').forEach(x=>x.classList.toggle('active',x.id===page));
   document.querySelectorAll('nav [data-page]').forEach(x=>{
@@ -267,9 +380,9 @@ function openPage(id) {
   });
   placePerformanceMonitor(page);
   if(changed)restartStreams();
-  if(section)requestAnimationFrame(()=>section.scrollIntoView({block:'start'}));
+  if(anchored)requestAnimationFrame(()=>anchored.scrollIntoView({block:'start'}));
   else {window.scrollTo(0,0);requestAnimationFrame(()=>window.scrollTo(0,0));}
-  if(page==='device')queueMicrotask(refreshDiagnostics);
+  if(page==='system')queueMicrotask(refreshDiagnostics);
 }
 function navigateToPage(id){
   if(location.hash!==`#${id}`)history.pushState(null,'',`#${id}`);
@@ -318,6 +431,8 @@ async function refreshSetupStatus(){
     const payload=await(await api('/api/v1/setup/status')).json(),state=payload.result;
     if(!state?.schema_version)return;
     calibrationReadiness=state.calibration_readiness||{state:'unavailable',label:'Status unavailable/error',message:'This device does not expose shared calibration readiness.',next_action:'Inspect device status and the installed software version.'};
+    setupStatus=state;
+    $('deviceName').textContent=state.display_name||'Nuvo';$('deviceName').title=state.phase||'';
     renderCalibrationReadiness();
     const note=$('setupState');note.hidden=false;
     note.textContent=`${state.display_name||'Nuvo'} · ${state.phase||'Setup pending'}`+
@@ -325,23 +440,23 @@ async function refreshSetupStatus(){
       ` · ${calibrationReadiness.label}`+
       (state.capture_error?` · ${state.capture_error}`:'')+
       (state.error?` · ${state.error}`:'');
+    updateSetupStrip();
     return true;
   }catch(_){
     calibrationReadiness={state:'unavailable',label:'Status unavailable/error',message:'Cannot read calibration readiness from the device.',next_action:'Reconnect and inspect setup and capture services.'};
-    renderCalibrationReadiness();return false;
+    renderCalibrationReadiness();updateSetupStrip();return false;
   }
 }
 
 function renderCalibrationReadiness(){
   const ready=calibrationReadiness||{state:'unavailable',label:'Status unavailable/error',message:'Waiting for shared calibration status.',next_action:'Wait for the device status response.'};
-  const tone=ready.state==='calibration_accepted'?'green':ready.state==='unavailable'?'red':'amber';
-  $('calibrationState').textContent=ready.label;$('calibrationState').className=`chip chip-${tone}`;
-  $('calibrationDetail').textContent=ready.message;
-  $('calibrationNotice').textContent=`${ready.label}. ${ready.message} Next: ${ready.next_action}`;
-  $('calibrationBanner').hidden=ready.state==='calibration_accepted';
+  const tone=ready.state==='calibration_accepted'?'ok':ready.state==='unavailable'?'bad':'warn';
+  $('calibrationState').textContent=ready.label;$('calibrationState').className=`state state-${tone}`;
+  $('calibrationState').title=`${ready.message} Next: ${ready.next_action}`;
   $('calibrationReadinessTitle').textContent=ready.label;
   $('calibrationReadinessMessage').textContent=ready.message;
   $('calibrationReadinessAction').textContent=ready.next_action;
+  $('calibrationActiveNow').textContent=`${lastHealth?.calibration_sha256?lastHealth.calibration_sha256.slice(0,16)+'…':'Not loaded'} · ${ready.label}`;
 }
 
 async function refreshTransport() {
@@ -398,6 +513,8 @@ function showEncodingConfig(value) {
   updateEncodingFields();
   setFormBaseline('encodingForm');
   updatePictureQuality();
+  updateViewButtons();
+  if(typeof updateCalibrationSourceHint==='function')updateCalibrationSourceHint();
 }
 
 function updatePictureQuality(){
@@ -415,7 +532,7 @@ $('pictureQualityApply').addEventListener('click',async()=>{
   if(!encoding||pictureQualityBusy)return;
   $('pictureQualityState').textContent='Applying shared picture quality…';pictureQualityBusy=true;updatePictureQuality();
   try{
-    if(encodingFormDirty)throw new Error('Apply or discard pending Advanced preview encoder changes first.');
+    if(encodingFormDirty)throw new Error('Apply or discard pending Preview encoder changes in System first.');
     const requested=window.NuvoDeviceSettings.pictureQualityConfiguration(encoding,$('pictureQuality').value);
     encoding=await (await api('/api/v1/encoding',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(requested)})).json();
     pictureQualityDirty=false;encodingPreviewPending=encoding.mode!=='raw';showEncodingConfig(encoding);restartStreams();
@@ -473,7 +590,7 @@ async function refreshEncoding() {
     if(changed){encodingPreviewPending=encoding.mode!=='raw';restartStreams();updateOutputBudget();}
     $('encodingError').textContent='';
     const delivery = encoding.mode === 'both' ? 'Network data + preview' : encoding.mode === 'raw' ? 'Network data' : 'Network preview only';
-    setFlowState('flowDeliveryState', delivery, encoding.mode === 'encoded' ? 'attention' : 'waiting');
+    setFlowState('flowDeliveryState', delivery, encoding.mode === 'encoded' ? 'attention' : 'complete');
   } catch (error) { $('encodingError').textContent=error.message; setFlowState('flowDeliveryState','Waiting'); }
 }
 
@@ -596,16 +713,15 @@ $('algorithmForm').addEventListener('submit',async event=>{
 
 let depthProfiles=null;
 async function loadDepthProfiles(){
-  const buttons=[...document.querySelectorAll('[data-depth-preset]')];
-  buttons.forEach(button=>{button.disabled=true});
+  const names=[...$('depthProfileChoice').options].map(option=>option.value).filter(name=>name!=='custom');
   try{
     const response=await fetch('/depth-profiles.json',{cache:'no-store'});
     if(!response.ok)throw new Error('Depth profile catalog unavailable');
     const catalog=await response.json();
     if(catalog.schema_version!==1||catalog.capture?.width!==728||catalog.capture?.height!==544||
        catalog.base_controls?.schema_version!==1||!catalog.profiles)throw new Error('Unsupported depth profile catalog');
-    for(const button of buttons){
-      const profile=catalog.profiles[button.dataset.depthPreset];
+    for(const name of names){
+      const profile=catalog.profiles[name];
       if(!profile||profile.qualification!=='unqualified_candidate'||profile.depth_rate_guarantee_hz!==null||
          profile.matching?.width!==catalog.capture.width||profile.matching?.height!==catalog.capture.height||
          !profile.controls||typeof profile.label!=='string'||typeof profile.description!=='string'){
@@ -613,13 +729,8 @@ async function loadDepthProfiles(){
       }
     }
     depthProfiles=catalog;
+    for(const option of $('depthProfileChoice').options)if(catalog.profiles[option.value])option.textContent=catalog.profiles[option.value].label;
     updateDepthProfileLabel();
-    for(const button of buttons){
-      const profile=catalog.profiles[button.dataset.depthPreset];
-      button.closest('article').querySelector('h2').textContent=profile.label;
-      button.closest('article').querySelector('p').textContent=profile.description;
-      button.disabled=false;
-    }
   }catch(error){depthProfiles=null;$('presetError').textContent=error.message;}
 }
 loadDepthProfiles();
@@ -632,30 +743,16 @@ function updateDepthProfileLabel(){
     return Object.keys(controls).every(field=>controls[field]===candidate[field]);
   })||'custom';
   $('depthProfileChoice').disabled=false;$('depthProfileChoice').value=name;
-  $('depthProfileApply').disabled=!algorithmFormDirty;
-  $('depthProfileState').textContent=algorithmFormDirty?`Pending matcher changes · ${name==='custom'?'Custom':depthProfiles.profiles[name].label}`:`Requested profile: ${name==='custom'?'Custom':depthProfiles.profiles[name].label}`;
+  $('depthProfileDescription').textContent=name==='custom'?'Custom matcher values. Every control is in Matcher below.':depthProfiles.profiles[name].description;
+  $('depthProfileState').textContent=algorithmFormDirty?`Pending · ${name==='custom'?'Custom':depthProfiles.profiles[name].label} · apply below`:'';
 }
 $('depthProfileChoice').addEventListener('change',()=>{
   const name=$('depthProfileChoice').value;
   if(name==='custom'){openPage('algorithm');return;}
-  const config={...depthProfiles.base_controls,...depthProfiles.profiles[name].controls};
+  if(!depthProfiles)return;
+  const profile=depthProfiles.profiles[name],config={...depthProfiles.base_controls,...profile.controls};
   for(const [id,value] of Object.entries(window.NuvoDeviceSettings.values('algorithm',config)))$(id).value=value;
   $('algorithmForm').dispatchEvent(new Event('input',{bubbles:true}));updateDepthProfileLabel();
-});
-$('depthProfileApply').addEventListener('click',()=>$('algorithmForm').requestSubmit());
-document.querySelectorAll('[data-depth-preset]').forEach(button=>{
-  button.onclick=async()=>{
-    $('presetSaveState').textContent='Applying…';$('presetError').textContent='';
-    try{
-      if(!depthProfiles)throw new Error('Depth profile catalog unavailable');
-      const profile=depthProfiles.profiles[button.dataset.depthPreset];
-      const requested={...depthProfiles.base_controls,...profile.controls};
-      stereo=await (await api('/api/v1/stereo',{method:'POST',
-        headers:{'Content-Type':'application/json'},body:JSON.stringify(requested)})).json();
-      algorithmFormDirty=false;showStereoConfig(stereo);
-      $('presetSaveState').textContent=`Saved ${profile.label} · throughput unqualified · waiting for depth frame`;
-    }catch(error){$('presetSaveState').textContent='';$('presetError').textContent=error.message;}
-  };
 });
 
 function showExposureConfig(value){
@@ -755,34 +852,28 @@ async function refreshHealth() {
   try {
     const health = await (await api('/api/v1/health')).json();
     lastHealth = health;
+    healthReachable=true;lastHealthOkAt=Date.now();
     updateViewerAvailability();
     $('calibrationPresetId').value=health.profile_id||'';
     const now=performance.now();
-    let depthActivity='Waiting for sample';
     const depthPublished=depthPublicationCount(health);
     if (health.run_uuid===lastHealthRun && lastHealthPublished!==null && depthPublished>=lastHealthPublished && now>lastHealthAt) {
       const fps=1000*(depthPublished-lastHealthPublished)/(now-lastHealthAt);
       depthOutputRate=fps;
       setMeasurement('frameRate',fps.toFixed(1),'fps');
-      depthActivity=fps>0?'Active':'No new frames';
     } else { $('frameRate').textContent='—'; depthOutputRate=null; }
     // matcher_active is an instantaneous sample and can be false between frames.
-    if(health.matcher_active===false&&!(depthOutputRate>0)){depthOutputRate=0;setMeasurement('frameRate','0.0','fps');depthActivity='Idle · no new depth frames';}
+    if(health.matcher_active===false&&!(depthOutputRate>0)){depthOutputRate=0;setMeasurement('frameRate','0.0','fps');}
     lastHealthRun=health.run_uuid||'';lastHealthPublished=depthPublished;lastHealthAt=now;
-    $('connection').textContent = 'Connected'; $('connection').className = 'pill online';
-    document.querySelector('.status-strip').classList.remove('stale');
+    const running=health.status==='running';
+    setConnectionState(running?'Live':'Capture '+String(health.status||'unknown'),running?'ok':'warn');updateHealthAge();
     setFlowState('flowConnectionState','Secure session','complete');
-    setFlowState('flowCaptureState',health.status === 'running' ? 'Frames active' : String(health.status || 'Needs attention'),health.status === 'running' ? 'complete' : 'attention');
-    $('cameraState').textContent = health.status === 'running' ? 'Streaming' : health.status;
-    $('overviewCaptureState').textContent = health.status === 'running' ? 'Active' : String(health.status || 'Unknown');
-    $('overviewDepthState').textContent = depthActivity;
-    $('deviceResolution').textContent = `${health.depth_width ?? '—'} × ${health.depth_height ?? '—'}`;
-    $('cameraDetail').textContent = `Capture ${health.capture_epoch ?? '—'} · frame ${health.capture_sequence ?? '—'}`;
-    $('frameDetail').textContent=`${health.depth_width??'—'} × ${health.depth_height??'—'} native depth grid`;
+    setFlowState('flowCaptureState',running ? 'Frames active' : String(health.status || 'Needs attention'),running ? 'complete' : 'attention');
+    setMeasurement('captureTarget',health.capture_target_hz==null?null:health.capture_target_hz,'fps');
     $('outputDeliveryStats').textContent=health.publication_sequence_gaps==null?'Detailed sequence counters are unavailable from this runtime.':
       `Sensor-frame sequence gaps: L ${health.left_sensor_sequence_gaps??'—'} / R ${health.right_sensor_sequence_gaps??'—'} · publication sequence skips: ${health.publication_sequence_gaps} (includes intentional demand/cadence skips). These counters are not lost stereo pairs or browser/network loss rates.`;
-    setMeasurement('processingTime',health.processing_ms == null ? null : health.processing_ms.toFixed(1),'ms');
     recordPerformanceSample(performanceModel,health,Date.now());
+    recordSignalSample(signalModel,health,depthOutputRate,Date.now());
     renderPerformanceMonitor();
     updateLiveMetrics(health);
     const requestedStereoRevision=configurationRevisions.get('/api/v1/stereo')?.slice(1,-1);
@@ -797,24 +888,7 @@ async function refreshHealth() {
     }
     activeStereoBackend=health.stereo_backend||'';
     updateActiveStereoLabel();
-    $('exposureActive').textContent=health.exposure_mode==='auto'?'Auto':'Manual';
-    const safeExposure=Number(health.exposure_safe_max_us)||8000;
-    const periodUs=Number(health.exposure_frame_period_us);
-    for(const id of ['manualExposure','autoMinExposure','autoMaxExposure'])$(id).max=String(safeExposure);
-    $('exposureTiming').textContent=Number.isFinite(periodUs)&&periodUs>0
-      ?`At ${health.capture_target_hz??'—'} fps the trigger period is ${(periodUs/1000).toFixed(2)} ms; the live shutter limit is ${(safeExposure/1000).toFixed(2)} ms, including a ${health.exposure_trigger_guard_us??'—'} µs guard.`
-      :`The live shutter limit is ${(safeExposure/1000).toFixed(2)} ms.`;
-    $('exposureRequested').textContent=health.requested_exposure_us==null?'—':`${health.requested_exposure_us} µs`;
-    $('gainRequested').textContent=health.requested_analogue_gain==null?'—':`${health.requested_analogue_gain.toFixed(2)}× analogue gain`;
-    const leftExposure=health.left_reported_exposure_us,rightExposure=health.right_reported_exposure_us;
-    $('exposureReported').textContent=leftExposure==null?'—':`${leftExposure} / ${rightExposure} µs`;
-    $('gainReported').textContent=health.left_reported_analogue_gain==null?'—':`${health.left_reported_analogue_gain.toFixed(2)}× / ${health.right_reported_analogue_gain.toFixed(2)}×`;
-    const exposureAutomatic=health.exposure_mode==='auto';
-    $('exposureMedian').textContent=!exposureAutomatic?'Off':health.metered_median==null?'—':health.metered_median.toFixed(0);
-    const leftMedian=health.metered_left_median,rightMedian=health.metered_right_median;
-    const stateLabels={within_deadband:'Inside target band',stable:health.exposure_last_reason==='highlight_compromise'?'Exposure held · highlight/shadow compromise':'Exposure held · monitoring scene changes',awaiting_applied_controls:'Waiting for both cameras to report the command',applied_metadata_unavailable:'Holding exposure · camera control metadata unavailable',settling:'Camera controls settling',waiting_interval:'Waiting for next sample',confirming_dark:'Confirming darker scene',confirming_bright:'Confirming brighter scene',adjusted:'Adjustment sent',at_limit_or_quantized:'At limit or below one step',auto_ready:'Auto ready'};
-    const stateText=health.exposure_last_error||stateLabels[health.exposure_controller_state]||health.exposure_last_reason||'No adjustment needed';
-    $('exposureReason').textContent=!exposureAutomatic?'Manual values held constant':`${stateText}${leftMedian==null?'':` · L/R ${leftMedian.toFixed(0)}/${rightMedian.toFixed(0)}`}`;
+    renderCameraTelemetry(health);
     if(exposurePending){
       const reloaded=Number(health.exposure_configuration_reloads)>exposurePending.baselineReloads;
       if(reloaded&&health.exposure_mode===exposurePending.mode){
@@ -822,27 +896,58 @@ async function refreshHealth() {
         toneSaveStatus($('exposureSaveState'));
       }
     }
+    $('calibrationHash').textContent = health.calibration_sha256 ? health.calibration_sha256.slice(0,8) : 'none';
+    $('calibrationHash').title=health.calibration_sha256 || 'No calibration loaded';
     renderCalibrationReadiness();
-    $('calibrationHash').textContent = health.calibration_sha256 ? health.calibration_sha256.slice(0,16)+'…' : 'Not loaded';
-    $('calibrationHash').title=health.calibration_sha256 || '';
   } catch (_) {
     if(await refreshSetupStatus()){
       updateViewerAvailability(true);
-      $('connection').textContent='Connected';$('connection').className='pill online';
-      $('cameraState').textContent='Capture unavailable';
-      $('cameraDetail').textContent=calibrationReadiness?.camera_service?.error||'Inspect capture service health separately from calibration.';
-      $('overviewCaptureState').textContent='Unavailable';$('overviewDepthState').textContent='No fresh depth';
+      healthReachable=false;setConnectionState('Capture down','warn');
+      $('connection').title=calibrationReadiness?.camera_service?.error||'Inspect capture service health separately from calibration.';
       $('frameRate').textContent='—';depthOutputRate=null;lastHealthPublished=null;
       setFlowState('flowConnectionState','Secure session','complete');setFlowState('flowCaptureState','Needs attention','attention');
       return;
     }
-    updateViewerAvailability(true); $('connection').textContent = 'Not connected'; $('connection').className = 'pill offline'; $('frameRate').textContent='—'; depthOutputRate=null; lastHealthPublished=null; performanceModel.stale=true; performanceModel.latest=null; renderPerformanceMonitor(); updateLiveMetrics(null); document.querySelector('.status-strip').classList.add('stale'); $('overviewCaptureState').textContent='Disconnected'; $('overviewDepthState').textContent='Unknown'; $('deviceResolution').textContent='Last known device state'; setFlowState('flowConnectionState','Waiting'); setFlowState('flowCaptureState','Waiting'); }
+    healthReachable=false;updateViewerAvailability(true); setConnectionState('Offline','bad'); $('frameRate').textContent='—'; depthOutputRate=null; lastHealthPublished=null; performanceModel.stale=true; performanceModel.latest=null; renderPerformanceMonitor(); updateLiveMetrics(null); setFlowState('flowConnectionState','Waiting'); setFlowState('flowCaptureState','Waiting'); }
+}
+
+// Left and right values share one row; a mismatch beyond tolerance turns it amber.
+function renderPair(id,left,right,unit,digits,tolerance){
+  const value=$(id),row=value.closest('.pair-row');
+  if(!Number.isFinite(left)||!Number.isFinite(right)){value.textContent='—';row?.classList.remove('mismatch');return;}
+  const pair=document.createElement('span');pair.className='pair';
+  const cell=(text,className)=>{const element=document.createElement('span');element.className=className;element.textContent=text;pair.append(element);};
+  cell(left.toFixed(digits),'l');cell('','sep');cell(right.toFixed(digits),'r');cell(unit,'unit');
+  const difference=Math.abs(left-right),mismatch=tolerance(left,right,difference);
+  if(mismatch)cell(`Δ ${difference.toFixed(digits)} ${unit}`.trim(),'delta');
+  value.replaceChildren(pair);row?.classList.toggle('mismatch',mismatch);
+}
+const EXPOSURE_STATE_LABELS={within_deadband:'Inside target band',awaiting_applied_controls:'Waiting for both cameras to report the command',applied_metadata_unavailable:'Holding · camera control metadata unavailable',settling:'Camera controls settling',waiting_interval:'Waiting for next sample',confirming_dark:'Confirming darker scene',confirming_bright:'Confirming brighter scene',adjusted:'Adjustment sent',at_limit_or_quantized:'At limit or below one step',auto_ready:'Auto ready'};
+function renderCameraTelemetry(health){
+  const automatic=health.exposure_mode==='auto';
+  $('exposureActive').textContent=automatic?'Auto':'Manual';
+  const safeExposure=Number(health.exposure_safe_max_us)||8000;
+  const periodUs=Number(health.exposure_frame_period_us);
+  for(const id of ['manualExposure','autoMinExposure','autoMaxExposure'])$(id).max=String(safeExposure);
+  $('exposureTiming').textContent=Number.isFinite(periodUs)&&periodUs>0
+    ?`At ${health.capture_target_hz??'—'} fps the trigger period is ${(periodUs/1000).toFixed(2)} ms; the live shutter limit is ${(safeExposure/1000).toFixed(2)} ms including a ${health.exposure_trigger_guard_us??'—'} µs guard. Exposure is the active-low XTR pulse: longer adds motion blur, gain adds noise.`
+    :`The live shutter limit is ${(safeExposure/1000).toFixed(2)} ms.`;
+  $('exposureRequested').textContent=health.requested_exposure_us==null?'—':`${health.requested_exposure_us} µs`;
+  $('gainRequested').textContent=health.requested_analogue_gain==null?'—':`${health.requested_analogue_gain.toFixed(2)}×`;
+  renderPair('exposureReported',Number(health.left_reported_exposure_us??NaN),Number(health.right_reported_exposure_us??NaN),'µs',0,(l,r,d)=>d>0.01*Math.max(l,r));
+  renderPair('gainReported',Number(health.left_reported_analogue_gain??NaN),Number(health.right_reported_analogue_gain??NaN),'×',2,(l,r,d)=>d>0.02);
+  const leftMedian=health.metered_left_median,rightMedian=health.metered_right_median;
+  if(automatic&&leftMedian!=null)renderPair('exposureMedian',Number(leftMedian),Number(rightMedian),'luma',0,()=>false);
+  else {$('exposureMedian').textContent=automatic?'—':'Off';$('exposureMedian').closest('.pair-row')?.classList.remove('mismatch');}
+  const stable=health.exposure_last_reason==='highlight_compromise'?'Held · highlight/shadow compromise':'Held · monitoring scene changes';
+  const stateText=health.exposure_last_error||(health.exposure_controller_state==='stable'?stable:EXPOSURE_STATE_LABELS[health.exposure_controller_state])||health.exposure_last_reason||'No adjustment needed';
+  $('exposureReason').textContent=automatic?stateText:'Manual values held constant';
 }
 
 function setSampleCanvasLive(id, live) { $(id).closest('.sample-canvas')?.classList.toggle('live', live); }
 function updateViewerAvailability(disconnected=false) {
   const blocked=capabilities?.connection?.encoded_products_permitted===false;
-  const state=disconnected?'Disconnected · waiting for device':viewerPaused?'Paused · this browser released its preview demand.':blocked?'Compressed preview blocked by device delivery policy':encoding?.mode==='raw'?'Shared encoder paused globally. Enable encoded output in Device to receive pictures.':encodedFrameAt?'Compressed preview received':'Waiting for compressed preview.';
+  const state=disconnected?'Disconnected · waiting for device':viewerPaused?'Paused · this browser released its preview demand.':blocked?'Compressed preview blocked by device delivery policy':encoding?.mode==='raw'?'Shared encoder paused globally. Enable encoded output in System → Preview encoder to receive pictures.':encodedFrameAt?'Compressed preview received':'Waiting for compressed preview.';
   $('viewerEmptyState').textContent=state;$('encodedEmptyState').textContent=state;
   $('viewerPause').textContent=viewerPaused?'Resume preview':'Pause preview';$('calibrationPause').textContent=calibrationPaused?'Resume preview':'Pause preview';
   $('calibrationPreviewEmpty').textContent=disconnected?'Disconnected · waiting for device':calibrationPaused?'Positioning preview paused':encoding?.mode==='raw'?'Shared encoder paused globally':'Waiting for compressed preview';
@@ -897,24 +1002,39 @@ function ensureDecoder(codec,width,height,generation) {
 }
 function drawEncodedSource(source,width,height,metadata,payloadBytes){
   const canvases=[];
-  if(selectedPage==='viewer'&&!viewerPaused)canvases.push($('encodedCanvas'));
-  if(selectedPage==='device'&&$('calibration').open&&!calibrationPaused)canvases.push($('calibrationCanvas'));
-  for(const canvas of canvases){if(canvasVisible(canvas))window.NuvoFrameCodec.prepareCanvas(canvas,width,height).context.drawImage(source,0,0);}
+  if(selectedPage==='monitor'&&!viewerPaused)canvases.push($('encodedCanvas'));
+  if(selectedPage==='calibrate'&&!calibrationPaused)canvases.push($('calibrationCanvas'));
+  const mapping=canvases.length?window.NuvoFrameCodec.previewValueMapping(metadata):null;
+  for(const canvas of canvases){
+    if(!canvasVisible(canvas))continue;
+    const context=window.NuvoFrameCodec.prepareCanvas(canvas,width,height).context;
+    context.drawImage(source,0,0);
+    canvas.parentElement?.style?.setProperty('--ar',String(width/height));
+    if(mapping&&canvas.id==='encodedCanvas'&&context.getImageData){
+      const image=context.getImageData(0,0,width,height);
+      context.putImageData(window.NuvoFrameCodec.colourise(image,viewPreferences.colourMap,mapping),0,0);
+    }
+  }
   encodedFrameAt=Date.now();$('encodedAge').textContent='Updated now';for(const canvas of canvases)setSampleCanvasLive(canvas.id,true);
-  if(metadata&&selectedPage==='viewer'){
+  if(metadata&&selectedPage==='monitor'){
     const numeric=['depth','disparity'].includes(metadata.source);
     const label=`${metadata.codec.toUpperCase()} picture · ${metadata.source.replaceAll('_',' ')}${numeric?' visualization':''} · ${width} × ${height}`;
     recordReceiving('picture',label);
-    $('viewerSource').textContent=numeric?'Compressed grayscale visualization · numeric measurement unavailable':'Compressed ISP/processed camera picture · one shared device encoder';
+    $('viewerSource').textContent=numeric?'Compressed 8-bit visualization, coloured in this browser · numeric measurement unavailable':'Compressed ISP/processed camera picture · one shared device encoder';
     $('viewerEmptyState').textContent='Compressed preview received';
+    const changed=lastPreviewMetadata?.source!==metadata.source||lastPreviewMetadata?.height!==metadata.height||lastPreviewMetadata?.value_at_max_code!==metadata.value_at_max_code;
+    lastPreviewMetadata=metadata;if(changed)updateViewOverlays();
   }
   $('encodedSequence').textContent=`Frame ${metadata.capture_sequence}`;
   $('encodedSize').textContent=`${(payloadBytes/1024).toFixed(1)} KiB`;
   $('encodedLatency').textContent=Number.isFinite(metadata.total_ms)?`Preview pipeline ${metadata.total_ms.toFixed(1)} ms`:`Encode only ${metadata.encode_ms.toFixed(1)} ms`;
   $('encodedLatency').title=Number.isFinite(metadata.total_ms)?`Preparation ${metadata.preparation_ms.toFixed(1)} ms · queue ${metadata.queue_ms.toFixed(1)} ms · encode ${metadata.encode_ms.toFixed(1)} ms. Excludes camera exposure, transport and display.`:'Encode only; excludes preview preparation, queueing, transport and display.';
   const actualFormat=`${metadata.codec.toUpperCase()} · ${metadata.source.replaceAll('_',' ')}${['depth','disparity'].includes(metadata.source)?' visualization':''} · ${metadata.width} × ${metadata.height}`;
-  if(selectedPage==='viewer')$('encodedFormat').textContent=actualFormat;
-  if(selectedPage==='device')$('calibrationPreviewSideLabel').textContent=actualFormat;
+  if(selectedPage==='monitor')$('encodedFormat').textContent=actualFormat;
+  if(selectedPage==='calibrate'){
+    $('calibrationPreviewSideLabel').textContent=actualFormat;
+    if(typeof onCalibrationPreviewFrame==='function')onCalibrationPreviewFrame(metadata);
+  }
   $('encodingError').textContent='';
   if(encodingPreviewPending){
     encodingPreviewPending=false;
@@ -969,7 +1089,7 @@ async function pollEncoded(generation,token=encodedPollToken) {
   catch(error){if(generation===encodedGeneration&&token===encodedPollToken&&encodedPolling){$('encodingError').textContent=error.message;}}
   if(generation===encodedGeneration&&token===encodedPollToken&&encodedPolling)setTimeout(()=>pollEncoded(generation,token),Math.max(0,1000/previewCadence-(Date.now()-started)));
 }
-function encodedPreviewPage(){return pageActive&&!document.hidden&&capabilities?.connection?.encoded_products_permitted!==false&&(selectedPage==='device'&&$('calibration').open&&!calibrationPaused&&previewVisible.calibration||selectedPage==='viewer'&&!viewerPaused&&previewVisible.viewer);}
+function encodedPreviewPage(){return pageActive&&!document.hidden&&capabilities?.connection?.encoded_products_permitted!==false&&(selectedPage==='calibrate'&&!calibrationPaused&&previewVisible.calibration||selectedPage==='monitor'&&!viewerPaused&&previewVisible.viewer);}
 function startEncodedViewer(){
   if(encodedSocket||!encodedPreviewPage()||!encoding||encoding.mode==='raw')return;
   const generation=encodedGeneration, socket=new WebSocket(socketUrl(`/api/v1/encoded/stream?cadence_hz=${previewCadence}`));
@@ -996,6 +1116,7 @@ function restartStreams(){
   for(const id of ['encodedCanvas','calibrationCanvas'])setSampleCanvasLive(id,false);
   $('encodedSequence').textContent='Frame —';$('encodedSize').textContent='—';$('encodedLatency').textContent='—';$('encodedAge').textContent='Waiting';
   updateViewerAvailability();$('viewerReceiving').textContent=receivingStatus();startEncodedViewer();
+  if(typeof syncCalibrationDetect==='function')syncCalibrationDetect();
 }
 
 const CALIBRATION_SESSION_KEY='nuvo-calibration-session';
@@ -1053,22 +1174,338 @@ function calibrationCoverageCells(status){
   return occupied;
 }
 
+const CALIBRATION_CORNER_LABELS=['TL','TR','BL','BR'];
+const CALIBRATION_CORNER_NAMES=['top-left (TL)','top-right (TR)','bottom-left (BL)','bottom-right (BR)'];
+const CALIBRATION_CELL_NAMES=['top-left','top-centre','top-right','middle-left','centre','middle-right','bottom-left','bottom-centre','bottom-right'];
+const CALIBRATION_DEFAULT_BOX={width_fraction:0.18,height_fraction:0.19,target_corners:8};
+
+function calibrationCornerSpec(status){
+  const box=status?.coverage?.corner_box;
+  const width=Number(box?.width_fraction),height=Number(box?.height_fraction),target=Number(box?.target_corners);
+  return {
+    width_fraction:Number.isFinite(width)&&width>0&&width<0.5?width:CALIBRATION_DEFAULT_BOX.width_fraction,
+    height_fraction:Number.isFinite(height)&&height>0&&height<0.5?height:CALIBRATION_DEFAULT_BOX.height_fraction,
+    target_corners:Number.isInteger(target)&&target>0?target:CALIBRATION_DEFAULT_BOX.target_corners
+  };
+}
+function calibrationCornerCounts(status){
+  const spec=calibrationCornerSpec(status);
+  const normalize=list=>Array.isArray(list)&&list.length===4?list.map(v=>Math.max(0,Math.trunc(Number(v)||0))):[0,0,0,0];
+  const left=normalize(status?.coverage?.corner_counts_left),right=normalize(status?.coverage?.corner_counts_right);
+  const met=left.filter(n=>n>=spec.target_corners).length+right.filter(n=>n>=spec.target_corners).length;
+  return {left,right,target:spec.target_corners,met};
+}
+function calibrationTargetsMet(status,minCoverage){
+  if(!status)return false;
+  return status.accepted_pairs>=status.required_pairs&&(status.coverage?.score||0)>=minCoverage&&calibrationCornerCounts(status).met===8;
+}
+function calibrationCanSolve(status,minCoverage){
+  if(!status)return false;
+  return status.accepted_pairs>=status.required_pairs&&(status.coverage?.score||0)>=minCoverage&&!['solving','activating','active'].includes(status.state);
+}
+function calibrationCornerMotionPx(previous,current){
+  if(!previous||!current||current.capture_sequence===previous.capture_sequence)return null;
+  const diffs=[];
+  for(const key of ['left_corners','right_corners']){
+    const before=previous[key],after=current[key];
+    if(!Array.isArray(before)||!Array.isArray(after))continue;
+    const map=new Map();
+    for(const entry of before)if(Array.isArray(entry)&&entry.length>=3)map.set(entry[0],entry);
+    for(const entry of after){
+      if(!Array.isArray(entry)||entry.length<3)continue;
+      const prior=map.get(entry[0]);
+      if(prior)diffs.push(Math.hypot(entry[1]-prior[1],entry[2]-prior[2]));
+    }
+  }
+  if(diffs.length<4)return null;
+  diffs.sort((a,b)=>a-b);
+  return diffs[Math.floor((diffs.length-1)*0.75)];
+}
+function calibrationNextPoseHint(status,minCoverage){
+  if(!status)return {ready:false,text:''};
+  const corners=calibrationCornerCounts(status);
+  let bestCorner=-1,bestScore=Infinity,bestMin=Infinity;
+  for(let index=0;index<4;index++){
+    const low=Math.min(corners.left[index],corners.right[index]);
+    if(low>=corners.target)continue;
+    const sum=corners.left[index]+corners.right[index];
+    if(sum<bestScore||(sum===bestScore&&low<bestMin)){bestCorner=index;bestScore=sum;bestMin=low;}
+  }
+  if(bestCorner>=0){
+    return {ready:false,text:`Next: place board in ${CALIBRATION_CORNER_NAMES[bestCorner]} corner · L ${corners.left[bestCorner]}/${corners.target} │ R ${corners.right[bestCorner]}/${corners.target}`};
+  }
+  const bands=new Set(Array.isArray(status.coverage?.size_bands)?status.coverage.size_bands:[]);
+  for(const [band,prompt] of [['near','move closer for a near pose'],['far','step back for a far pose'],['mid','capture a mid-range pose']]){
+    if(!bands.has(band))return {ready:false,text:`Next: ${prompt}`};
+  }
+  const occupied=calibrationCoverageCells(status);
+  for(let cell=0;cell<9;cell++){
+    if(!occupied.has(cell))return {ready:false,text:`Next: cover the ${CALIBRATION_CELL_NAMES[cell]} region`};
+  }
+  if(status.accepted_pairs<status.required_pairs){
+    return {ready:false,text:`Next: vary board tilt and position (${status.accepted_pairs} / ${status.required_pairs} pairs)`};
+  }
+  if((status.coverage?.score||0)<minCoverage){
+    return {ready:false,text:`Next: add varied poses to reach ${Math.round(minCoverage*100)}% coverage`};
+  }
+  return {ready:true,text:'All 8 corners and coverage targets met · ready to solve'};
+}
+function calibrationConvexHull(points){
+  if(points.length<3)return points;
+  const sorted=[...points].sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+  const cross=(o,a,b)=>(a[0]-o[0])*(b[1]-o[1])-(a[1]-o[1])*(b[0]-o[0]);
+  const lower=[],upper=[];
+  for(const point of sorted){while(lower.length>=2&&cross(lower.at(-2),lower.at(-1),point)<=0)lower.pop();lower.push(point);}
+  for(let index=sorted.length-1;index>=0;index--){const point=sorted[index];while(upper.length>=2&&cross(upper.at(-2),upper.at(-1),point)<=0)upper.pop();upper.push(point);}
+  lower.pop();upper.pop();return lower.concat(upper);
+}
+
+function setCalibrationAutoCapture(enabled){
+  calibrationAutoCapture=Boolean(enabled)&&!calibrationDetectUnsupported;
+  const button=$('calibrationAutoToggle');
+  button.setAttribute('aria-pressed',String(calibrationAutoCapture));
+  button.textContent=calibrationAutoCapture?'Auto-capture: on':'Auto-capture: off';
+  button.disabled=calibrationDetectUnsupported||!calibrationSession||['solving','activating','active'].includes(calibrationSession?.state);
+  button.title=calibrationDetectUnsupported?'Live ChArUco detection unavailable on this runtime':'Automatically capture once the board is valid and held steady';
+  if(!calibrationAutoCapture)resetCalibrationHold();
+}
+function playCalibrationChime(accepted){
+  if(!$('calibrationChime')?.checked)return;
+  try{
+    const AudioCtor=window.AudioContext||window.webkitAudioContext;if(!AudioCtor)return;
+    if(!calibrationAudioContext)calibrationAudioContext=new AudioCtor();
+    if(calibrationAudioContext.state==='suspended')calibrationAudioContext.resume().catch(()=>{});
+    const now=calibrationAudioContext.currentTime,osc=calibrationAudioContext.createOscillator(),gain=calibrationAudioContext.createGain();
+    osc.type='sine';osc.connect(gain);gain.connect(calibrationAudioContext.destination);
+    if(accepted){
+      osc.frequency.setValueAtTime(880,now);osc.frequency.setValueAtTime(1174.66,now+0.055);
+      gain.gain.setValueAtTime(0.08,now);gain.gain.exponentialRampToValueAtTime(0.0001,now+0.15);
+      osc.start(now);osc.stop(now+0.16);
+    }else{
+      osc.frequency.setValueAtTime(330,now);osc.frequency.setValueAtTime(247,now+0.07);
+      gain.gain.setValueAtTime(0.06,now);gain.gain.exponentialRampToValueAtTime(0.0001,now+0.17);
+      osc.start(now);osc.stop(now+0.18);
+    }
+  }catch(_){}
+}
+function updateCalibrationSourceHint(){
+  const hint=$('calibrationSourceHint');
+  const active=Boolean(calibrationSession)&&encoding&&encoding.source!=='raw_stereo';
+  hint.hidden=!active;
+  if(active)hint.textContent='Tip: select Raw stereo · mono (L + R) above and apply for side-by-side corner tracking.';
+}
+function onCalibrationPreviewFrame(metadata){
+  lastCalibrationSource=metadata?.source||'';
+  drawCalibrationOverlay();
+}
+function calibrationDetectActive(){
+  return pageActive&&!document.hidden&&selectedPage==='calibrate'&&!calibrationPaused&&previewVisible.calibration&&
+    Boolean(calibrationSession)&&!['solving','activating','active'].includes(calibrationSession.state)&&
+    !calibrationCaptureBusy&&!calibrationDetectUnsupported;
+}
+function resetCalibrationHold(){
+  calibrationHoldStartMs=null;calibrationHoldFraction=0;calibrationMotionPx=null;
+  updateCalibrationHoldUi();
+}
+function updateCalibrationHoldUi(){
+  const bar=$('calibrationHoldBar'),fill=$('calibrationHoldFill'),summary=$('calibrationDetectSummary');
+  const fresh=calibrationDetect&&Date.now()-calibrationDetectAt<=CALIBRATION_DETECT_STALE_MS;
+  const showBar=fresh&&calibrationAutoCapture&&calibrationHoldFraction>0;
+  bar.hidden=!showBar;fill.style.width=`${Math.round(calibrationHoldFraction*100)}%`;
+  if(!calibrationSession){summary.textContent='';summary.className='detect-summary';return;}
+  if(calibrationDetectUnsupported){summary.textContent='Live overlay unavailable';summary.className='detect-summary';return;}
+  if(!fresh){summary.textContent=calibrationCaptureBusy?'Capturing raw pair…':'Waiting for live detection';summary.className='detect-summary';return;}
+  const d=calibrationDetect,minReq=d.minimum_shared_corners||12;
+  if(d.ready_to_capture){
+    const moving=calibrationMotionPx!==null&&calibrationMotionPx>CALIBRATION_STEADY_MAX_PX;
+    if(moving){summary.textContent=`Shared ${d.common_corners}/${minReq} · moving ${calibrationMotionPx.toFixed(1)} px`;summary.className='detect-summary warn';}
+    else if(calibrationAutoCapture&&calibrationHoldFraction>0){summary.textContent=`Shared ${d.common_corners}/${minReq} · hold ${Math.round(calibrationHoldFraction*100)}%${calibrationMotionPx===null?'':` · Δ ${calibrationMotionPx.toFixed(1)} px`}`;summary.className='detect-summary ready';}
+    else{summary.textContent=`Shared ${d.common_corners}/${minReq} · ready to capture`;summary.className='detect-summary ready';}
+  }else{
+    const reason=d.duplicate?'duplicate pose · move board':d.reasons?.[0]||'show board to both cameras';
+    summary.textContent=`Shared ${d.common_corners}/${minReq} · ${reason}`;summary.className='detect-summary warn';
+  }
+}
+function stopCalibrationDetect(){
+  ++calibrationDetectToken;clearTimeout(calibrationDetectTimer);calibrationDetectTimer=null;calibrationDetectInFlight=false;resetCalibrationHold();
+}
+function syncCalibrationDetect(){
+  if(!calibrationDetectActive()){stopCalibrationDetect();drawCalibrationOverlay();return;}
+  if(calibrationDetectTimer!==null||calibrationDetectInFlight)return;
+  pollCalibrationDetect(++calibrationDetectToken);
+}
+async function pollCalibrationDetect(token){
+  calibrationDetectTimer=null;
+  if(token!==calibrationDetectToken||!calibrationDetectActive())return;
+  calibrationDetectInFlight=true;
+  const started=Date.now(),sessionId=calibrationSession.session_id;
+  let nextDelay=CALIBRATION_DETECT_INTERVAL_MS;
+  try{
+    const envelope=await (await api(`/api/v1/calibration/detect?session=${encodeURIComponent(sessionId)}`)).json();
+    if(token!==calibrationDetectToken||!calibrationDetectActive()||calibrationSession?.session_id!==sessionId)return;
+    if(envelope.status==='ok'&&envelope.result){
+      const next=envelope.result;
+      const motion=calibrationCornerMotionPx(calibrationDetect,next);
+      calibrationPrevDetect=calibrationDetect;calibrationDetect=next;calibrationDetectAt=Date.now();
+      if(motion!==null)calibrationMotionPx=motion;
+      const now=Date.now();
+      if(next.ready_to_capture&&motion!==null&&motion<=CALIBRATION_STEADY_MAX_PX&&now>=calibrationCooldownUntil){
+        const sampleMs=Number.isFinite(next.capture_time_ns)?next.capture_time_ns/1e6:now;
+        if(calibrationHoldStartMs===null)calibrationHoldStartMs=sampleMs;
+        const elapsed=Math.max(0,sampleMs-calibrationHoldStartMs);
+        calibrationHoldFraction=Math.min(1,elapsed/CALIBRATION_HOLD_MS);
+      }else if(!next.ready_to_capture||(motion!==null&&motion>CALIBRATION_STEADY_MAX_PX)||now<calibrationCooldownUntil){
+        calibrationHoldStartMs=null;calibrationHoldFraction=0;
+      }
+      updateCalibrationHoldUi();drawCalibrationOverlay();
+      if(calibrationAutoCapture&&calibrationHoldFraction>=1&&!calibrationCaptureBusy&&now>=calibrationCooldownUntil){
+        calibrationDetectInFlight=false;resetCalibrationHold();runCalibrationCapture('auto');return;
+      }
+    }
+  }catch(error){
+    if(token!==calibrationDetectToken)return;
+    if(error.status===404||error.status===501){
+      calibrationDetectUnsupported=true;setCalibrationAutoCapture(false);updateCalibrationHoldUi();drawCalibrationOverlay();return;
+    }
+    if(error.status===400){stopCalibrationDetect();updateCalibrationHoldUi();drawCalibrationOverlay();return;}
+    nextDelay=1000;
+  }finally{
+    if(token===calibrationDetectToken)calibrationDetectInFlight=false;
+  }
+  if(token===calibrationDetectToken&&calibrationDetectActive()){
+    calibrationDetectTimer=setTimeout(()=>pollCalibrationDetect(token),Math.max(25,nextDelay-(Date.now()-started)));
+  }
+}
+function drawCalibrationOverlay(){
+  const canvas=$('calibrationOverlay');if(!canvas)return;
+  const ctx=canvas.getContext('2d');if(!ctx)return;
+  const source=lastCalibrationSource||encoding?.source||$('calibrationPreviewSide').value;
+  const isStereo=source==='raw_stereo'||source==='rectified_stereo'||source==='rectified_stereo_rgb';
+  const rightOnly=!isStereo&&source.startsWith('right_');
+  const sensorW=Number(calibrationDetect?.width)||Number(lastHealth?.image_width)||728;
+  const sensorH=Number(calibrationDetect?.height)||Number(lastHealth?.image_height)||544;
+  const width=isStereo?sensorW*2:sensorW,height=sensorH;
+  if(canvas.width!==width)canvas.width=width;
+  if(canvas.height!==height)canvas.height=height;
+  ctx.clearRect(0,0,width,height);
+  if(!calibrationSession)return;
+  const fresh=calibrationDetect&&Date.now()-calibrationDetectAt<=CALIBRATION_DETECT_STALE_MS;
+  const detect=fresh?calibrationDetect:null;
+  const spec=calibrationCornerSpec(calibrationSession),counts=calibrationCornerCounts(calibrationSession);
+  const bw=sensorW*spec.width_fraction,bh=sensorH*spec.height_fraction;
+  const okColor='#5fc08a',warnColor='#e0a84a',monoColor='#7fa8d4';
+  ctx.font='600 12px ui-monospace, Consolas, monospace';
+  if(isStereo){
+    ctx.strokeStyle='rgba(255,255,255,0.28)';ctx.lineWidth=1;
+    ctx.beginPath();ctx.moveTo(sensorW+0.5,0);ctx.lineTo(sensorW+0.5,height);ctx.stroke();
+  }
+  const eyes=isStereo?[['left',0,'L'],['right',sensorW,'R']]:rightOnly?[['right',0,'R']]:[['left',0,'L']];
+  for(const [side,offsetX,tag] of eyes){
+    const accList=side==='left'?counts.left:counts.right;
+    const liveList=detect?.metrics?.[side]?.corner_counts;
+    for(let index=0;index<4;index++){
+      const isRightCol=index===1||index===3,isBottomRow=index>=2;
+      const x0=isRightCol?offsetX+sensorW-bw:offsetX,y0=isBottomRow?sensorH-bh:0;
+      const acc=accList[index],done=acc>=spec.target_corners,activeHit=(liveList?.[index]||0)>0;
+      ctx.fillStyle=done?'rgba(95,192,138,0.12)':activeHit?'rgba(224,168,74,0.24)':'rgba(224,168,74,0.08)';
+      ctx.fillRect(x0,y0,bw,bh);
+      ctx.strokeStyle=done?okColor:warnColor;ctx.lineWidth=activeHit&&!done?2.5:1.5;
+      ctx.strokeRect(x0+0.75,y0+0.75,bw-1.5,bh-1.5);
+      const label=`${CALIBRATION_CORNER_LABELS[index]} ${acc}/${spec.target_corners}`;
+      const textW=ctx.measureText(label).width+8,labelX=isRightCol?x0+bw-textW-4:x0+4,labelY=isBottomRow?y0+bh-20:y0+4;
+      ctx.fillStyle='rgba(12,14,18,0.82)';ctx.fillRect(labelX,labelY,textW,16);
+      ctx.fillStyle=done?okColor:warnColor;ctx.fillText(label,labelX+4,labelY+12);
+    }
+    if(isStereo){
+      ctx.fillStyle='rgba(12,14,18,0.82)';ctx.fillRect(offsetX+sensorW/2-11,4,22,16);
+      ctx.fillStyle='#e6e8eb';ctx.fillText(tag,offsetX+sensorW/2-4,16);
+    }
+  }
+  if(!detect)return;
+  const common=new Set(Array.isArray(detect.common_ids)?detect.common_ids:[]);
+  const steady=calibrationMotionPx===null||calibrationMotionPx<=CALIBRATION_STEADY_MAX_PX;
+  const good=detect.ready_to_capture===true&&steady;
+  const cornerColor=detect.ready_to_capture?okColor:warnColor;
+  for(const [side,offsetX] of eyes){
+    const raw=side==='left'?detect.left_corners:detect.right_corners;
+    if(!Array.isArray(raw)||!raw.length)continue;
+    const pts=raw.map(entry=>[offsetX+entry[1],entry[2]]);
+    if(pts.length>=3){
+      const hull=calibrationConvexHull(pts);
+      ctx.beginPath();hull.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));ctx.closePath();
+      ctx.strokeStyle=good?'rgba(95,192,138,0.72)':'rgba(224,168,74,0.62)';ctx.lineWidth=1.5;ctx.stroke();
+    }
+    for(const entry of raw){
+      const id=entry[0],cx=offsetX+entry[1],cy=entry[2],shared=common.has(id);
+      ctx.strokeStyle=shared?cornerColor:monoColor;ctx.lineWidth=shared?1.8:1.2;
+      ctx.beginPath();ctx.arc(cx,cy,shared?4:3,0,Math.PI*2);ctx.stroke();
+      if(shared){
+        ctx.beginPath();ctx.moveTo(cx-6,cy);ctx.lineTo(cx+6,cy);ctx.moveTo(cx,cy-6);ctx.lineTo(cx,cy+6);ctx.stroke();
+      }
+    }
+  }
+  const minReq=detect.minimum_shared_corners||12;
+  const statusText=detect.ready_to_capture
+    ?(!steady?`SHARED ${detect.common_corners}/${minReq} · MOVING ${calibrationMotionPx.toFixed(1)} PX`:calibrationAutoCapture&&calibrationHoldFraction>0?`SHARED ${detect.common_corners}/${minReq} · HOLD ${Math.round(calibrationHoldFraction*100)}%`:`SHARED ${detect.common_corners}/${minReq} · READY`)
+    :(detect.duplicate?`SHARED ${detect.common_corners}/${minReq} · DUPLICATE POSE`:`SHARED ${detect.common_corners}/${minReq} · NEED ${minReq}`);
+  // Place in the open bottom centre of the primary eye (between BL and BR boxes).
+  const tw=ctx.measureText(statusText).width+16,tx=Math.max(4,sensorW/2-tw/2);
+  ctx.fillStyle='rgba(12,14,18,0.84)';ctx.fillRect(tx,height-24,tw,18);
+  ctx.fillStyle=good?okColor:warnColor;ctx.fillText(statusText,tx+8,height-11);
+}
+
 function renderCalibration(status){
   calibrationSession=status;
   $('calibrationWorkspace').hidden=false;
+  $('calibrationTargetGuide').hidden=true;
+  if(status.target){
+    const t=status.target,pairs=status.thresholds?.minimum_pairs||status.required_pairs||$('calibrationMinimumPairs').value;
+    $('calibrationBoardSummary').textContent=`Board ${t.squares_x} × ${t.squares_y} · square ${(t.square_m*1000).toFixed(1).replace(/\.0$/,'')} mm · marker ${(t.marker_m*1000).toFixed(1).replace(/\.0$/,'')} mm · ${t.dictionary} · ${pairs} pairs`;
+  }
+  const minCov=calibrationThreshold(status,'minimum_coverage','calibrationMinimumCoverage');
   $('calibrationAccepted').textContent=`${status.accepted_pairs} / ${status.required_pairs}`;
   $('calibrationRejected').textContent=String(status.rejected_pairs);
   $('calibrationCoverage').textContent=`${Math.round(100*(status.coverage?.score||0))}%`;
+  const corners=calibrationCornerCounts(status);
+  $('calibrationOuterCorners').textContent=`${corners.met} / 8`;
+  $('calibrationOuterCorners').className=corners.met===8?'state-ok':'';
+  const maxL=status.coverage?.max_radius_left,maxR=status.coverage?.max_radius_right;
+  $('calibrationMaxRadius').textContent=Number.isFinite(maxL)&&Number.isFinite(maxR)&&(maxL>0||maxR>0)?`${Math.round(maxL*100)}% │ ${Math.round(maxR*100)}%`:'—';
+  const bandCounts=status.coverage?.size_band_counts;
+  $('calibrationBands').textContent=bandCounts?`near ${bandCounts.near||0} · mid ${bandCounts.mid||0} · far ${bandCounts.far||0}`:(status.coverage?.size_bands?.join(' · ')||'—');
+  for(const [side,list] of [['left',corners.left],['right',corners.right]]){
+    list.forEach((count,index)=>{
+      const cell=document.querySelector(`[data-corner-cell="${side}-${index}"]`);if(!cell)return;
+      cell.textContent=`${count}/${corners.target}`;cell.className=count>=corners.target?'corner-ok':'corner-pending';
+    });
+  }
+  const hint=calibrationNextPoseHint(status,minCov);
+  $('calibrationNextHint').textContent=hint.text;$('calibrationNextHint').classList.toggle('ready',hint.ready);
   $('calibrationGuidance').textContent=status.message||'Continue collecting varied target poses.';
-  $('calibrationCaptureState').textContent=status.captures?.length?`Last pair: ${status.captures.at(-1).accepted?'accepted':'retake'} · ${status.captures.at(-1).common_corners} shared corners`:'';
+  const solveError=$('calibrationSolveError');
+  if(status.last_error?.message){
+    solveError.hidden=false;
+    solveError.textContent=`${status.last_error.operation==='solve'?'Solve failed: ':status.last_error.operation==='capture'?'Capture failed: ':''}${status.last_error.message}`;
+  }else{solveError.hidden=true;solveError.textContent='';}
+  const newest=status.capture_summaries?.at(-1)||status.captures?.at(-1);
+  $('calibrationCaptureState').textContent=newest?`Last pair: ${newest.accepted?'accepted':'retake'} · ${newest.common_corners} shared corners${!newest.accepted&&newest.reasons?.length?' · '+newest.reasons[0]:''}`:'';
   const occupied=calibrationCoverageCells(status);
-  [...$('calibrationCoverageGrid').children].forEach((cell,index)=>cell.classList.toggle('covered',occupied.has(index)));
+  const counts=Array.isArray(status.coverage?.cell_counts)&&status.coverage.cell_counts.length===9
+    ?status.coverage.cell_counts.map(v=>Math.max(0,Math.trunc(Number(v)||0)))
+    :new Array(9).fill(0);
+  if(!Array.isArray(status.coverage?.cell_counts)){
+    for(const item of status.captures||[]){const metric=item.accepted&&item.quality?.left;if(metric&&Number.isFinite(metric.center_x)&&Number.isFinite(metric.center_y))counts[Math.min(2,Math.max(0,Math.floor(metric.center_y*3)))*3+Math.min(2,Math.max(0,Math.floor(metric.center_x*3)))]++;}
+  }
+  [...$('calibrationCoverageGrid').children].forEach((cell,index)=>{cell.classList.toggle('covered',occupied.has(index));cell.style.setProperty('--n',String(Math.min(6,counts[index]||(occupied.has(index)?1:0))));cell.textContent=counts[index]?String(counts[index]):'';});
+  renderCaptureLog(status);
   const activeStep=calibrationStep(status.state);
   document.querySelectorAll('[data-calibration-step]').forEach(step=>step.classList.toggle('active',step.dataset.calibrationStep===activeStep));
-  $('calibrationSolve').disabled=status.state!=='ready';
-  $('calibrationCapture').disabled=status.state==='solving'||status.state==='active';
-  $('calibrationPair').hidden=!status.captures?.length;
-  if(status.captures?.length){
+  $('calibrationSolve').disabled=!calibrationCanSolve(status,minCov);
+  $('calibrationCapture').disabled=calibrationCaptureBusy||status.state==='solving'||status.state==='activating'||status.state==='active';
+  setCalibrationAutoCapture(calibrationAutoCapture);
+  const hasCaptures=(status.capture_history_total||0)>0||(status.captures?.length||0)>0;
+  $('calibrationPair').hidden=!hasCaptures;
+  if(hasCaptures){
     const version=Date.now();
     $('calibrationLeftPreview').src=`/api/v1/calibration/preview/left?session=${status.session_id}&v=${version}`;
     $('calibrationRightPreview').src=`/api/v1/calibration/preview/right?session=${status.session_id}&v=${version}`;
@@ -1077,8 +1514,8 @@ function renderCalibration(status){
     const result=status.validation,passed=result.status==='pass';
     $('calibrationResults').hidden=false;
     $('calibrationResultTitle').textContent=passed?'Calibration passed':'Calibration needs another capture set';
-    $('calibrationResultBadge').textContent=passed?'PASS':'RETAKE';
-    $('calibrationResultBadge').className=`pill ${passed?'online':'offline'}`;
+    $('calibrationResultBadge').textContent=passed?'Pass':'Retake';
+    $('calibrationResultBadge').className=`state state-${passed?'ok':'bad'}`;
     $('calibrationRms').textContent=`${result.left_rms_px.toFixed(3)} / ${result.right_rms_px.toFixed(3)} px`;
     $('calibrationStereoRms').textContent=`${result.stereo_rms_px.toFixed(3)} px`;
     $('calibrationEpipolar').textContent=`${result.rectified_vertical_error_p95_px.toFixed(3)} px`;
@@ -1088,16 +1525,65 @@ function renderCalibration(status){
     $('calibrationViews').textContent=`${result.training_pairs} train · ${result.holdout_pairs} holdout`;
     $('calibrationOutliers').textContent=`${result.outlier_capture_ids.length} robust outlier${result.outlier_capture_ids.length===1?'':'s'}`;
     $('calibrationAccuracyNote').textContent=result.accuracy_note;
+    renderCalibrationLimits(status,result);
     $('calibrationActivate').disabled=!passed||status.state==='active';
-  }
+  }else{$('calibrationResults').hidden=true;}
   if(status.state==='active')$('calibrationActivationState').textContent=`Active preset ${status.bundle_id?.slice(0,16)}…`;
+  updateCalibrationSourceHint();
+  updateCalibrationHoldUi();
+  drawCalibrationOverlay();
+  syncCalibrationDetect();
 }
+
+function renderCaptureLog(status){
+  const items=Array.isArray(status.capture_summaries)?status.capture_summaries:(status.captures||[]);
+  const body=$('calibrationCaptureLog');body.replaceChildren();
+  if(!items.length){const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=4;cell.textContent='No captures yet';row.append(cell);body.append(row);return;}
+  items.slice(-40).reverse().forEach((item,offset)=>{
+    const row=document.createElement('tr'),metric=item.quality?.left;
+    const cx=item.center_x??metric?.center_x,cy=item.center_y??metric?.center_y;
+    const maxL=item.max_radius_left??metric?.max_radius_fraction,maxR=item.max_radius_right??item.quality?.right?.max_radius_fraction;
+    const detail=!item.accepted&&item.reasons?.length?item.reasons[0]
+      :Number.isFinite(cx)&&Number.isFinite(cy)?`${Math.round(100*cx)}%, ${Math.round(100*cy)}%${Number.isFinite(maxL)&&maxL>0?` · R ${Math.round(maxL*100)}%/${Math.round((maxR||0)*100)}%`:''}`:'—';
+    const values=[String(item.index??(items.length-offset)),item.accepted?'Accepted':'Retake',item.common_corners??'—',detail];
+    values.forEach((text,index)=>{const cell=document.createElement('td');cell.textContent=String(text);if(index===1)cell.className=item.accepted?'state-ok':'state-warn';row.append(cell);});
+    body.append(row);
+  });
+}
+function calibrationThreshold(status,key,inputId,scale=1){
+  const value=Number(status.thresholds?.[key]);
+  return Number.isFinite(value)?value*scale:Number($(inputId).value);
+}
+function renderCalibrationLimits(status,result){
+  const rms=calibrationThreshold(status,'maximum_rms_px','calibrationMaximumRms'),epipolar=calibrationThreshold(status,'maximum_epipolar_p95_px','calibrationMaximumEpipolar');
+  const tolerance=calibrationThreshold(status,'baseline_tolerance_m','calibrationBaselineTolerance',1000);
+  const verdict=(id,pass)=>{$(id).textContent=pass===null?'—':pass?'Pass':'Fail';$(id).className=pass===null?'':pass?'state-ok':'state-bad';};
+  const finite=value=>typeof value==='number'&&Number.isFinite(value);
+  $('calibrationRmsLimit').textContent=`≤ ${rms} px`;verdict('calibrationRmsResult',finite(result.left_rms_px)&&finite(result.right_rms_px)?Math.max(result.left_rms_px,result.right_rms_px)<=rms:null);
+  $('calibrationStereoRmsLimit').textContent=`≤ ${rms} px`;verdict('calibrationStereoRmsResult',finite(result.stereo_rms_px)?result.stereo_rms_px<=rms:null);
+  $('calibrationEpipolarLimit').textContent=`≤ ${epipolar} px`;verdict('calibrationEpipolarResult',finite(result.rectified_vertical_error_p95_px)?result.rectified_vertical_error_p95_px<=epipolar:null);
+  $('calibrationBaselineLimit').textContent=`± ${tolerance} mm`;verdict('calibrationBaselineResult',finite(result.baseline_absolute_error_m)?1000*result.baseline_absolute_error_m<=tolerance:null);
+  const audit=result.lens_domain_audit;
+  if(audit?.left&&audit?.right){
+    const ok=audit.left.passed===true&&audit.right.passed===true;
+    $('calibrationLensDomain').textContent=result.distortion_model?`${result.distortion_model} · L/R`:'Left / right';
+    verdict('calibrationLensDomainResult',ok);
+  }else{$('calibrationLensDomain').textContent='—';verdict('calibrationLensDomainResult',null);}
+}
+function renderBoardSummary(){
+  $('calibrationBoardSummary').textContent=`Board ${$('charucoSquaresX').value} × ${$('charucoSquaresY').value} · square ${$('charucoSquareMm').value} mm · marker ${$('charucoMarkerMm').value} mm · ${$('charucoDictionary').value} · baseline ${$('calibrationBaseline').value} mm · ${$('calibrationMinimumPairs').value} pairs`;
+}
+$('calibrationSetupForm').addEventListener('input',renderBoardSummary);
+renderBoardSummary();
 
 $('calibrationSetupForm').addEventListener('submit',async event=>{
   event.preventDefault();$('calibrationSetupError').textContent='';$('calibrationSetupState').textContent='Creating session…';
   try{
     const status=await calibrationOperation('/api/v1/calibration/session',calibrationConfiguration());
-    localStorage.setItem(CALIBRATION_SESSION_KEY,status.session_id);renderCalibration(status);
+    localStorage.setItem(CALIBRATION_SESSION_KEY,status.session_id);
+    calibrationDetectUnsupported=false;calibrationDetect=null;calibrationPrevDetect=null;calibrationDetectAt=0;
+    $('calibrationActivationState').textContent='';$('calibrationError').textContent='';
+    calibrationAutoCapture=true;renderCalibration(status);
     $('calibrationSetupState').textContent='Session created · raw synchronized capture is ready';
   }catch(error){$('calibrationSetupState').textContent='';$('calibrationSetupError').textContent=error.message;}
 });
@@ -1105,7 +1591,7 @@ $('calibrationSetupForm').addEventListener('submit',async event=>{
 async function applyCalibrationPreview(){
   if(!encoding)await refreshEncoding();
   if(!encoding)throw new Error('Streaming configuration is unavailable');
-  if(encodingFormDirty)throw new Error('Apply or discard pending Advanced preview encoder changes first.');
+  if(encodingFormDirty)throw new Error('Apply or discard pending Preview encoder changes in System first.');
   if(!calibrationOriginalSource){calibrationOriginalSource=encoding.source;$('calibrationRestorePreview').disabled=false;}
   const source=$('calibrationPreviewSide').value;
   const requested={...encoding,schema_version:1,source};
@@ -1128,18 +1614,66 @@ $('calibrationRestorePreview').onclick=async()=>{
     showEncodingConfig(encoding);restartStreams();
   }catch(error){$('calibrationError').textContent=error.message;}
 };
-$('calibrationCapture').onclick=async()=>{
-  if(!calibrationSession)return;
-  $('calibrationError').textContent='';$('calibrationCapture').disabled=true;$('calibrationCaptureState').textContent='Capturing both raw ISP frames and checking target quality…';
-  try{renderCalibration(await calibrationOperation('/api/v1/calibration/capture',{session_id:calibrationSession.session_id}));}
-  catch(error){$('calibrationError').textContent=error.message;}
-  finally{$('calibrationCapture').disabled=calibrationSession?.state==='solving'||calibrationSession?.state==='active';}
-};
+$('calibrationAutoToggle').onclick=()=>setCalibrationAutoCapture(!calibrationAutoCapture);
+
+async function runCalibrationCapture(trigger='manual'){
+  if(!calibrationSession||calibrationCaptureBusy)return;
+  calibrationCaptureBusy=true;stopCalibrationDetect();
+  $('calibrationError').textContent='';$('calibrationCapture').disabled=true;
+  $('calibrationCaptureState').textContent=trigger==='auto'?'Auto-capturing synchronized raw ISP pair…':'Capturing both raw ISP frames and checking target quality…';
+  updateCalibrationHoldUi();
+  try{
+    const status=await calibrationOperation('/api/v1/calibration/capture',{session_id:calibrationSession.session_id});
+    const newest=status.capture_summaries?.at(-1)||status.captures?.at(-1);
+    if(newest)playCalibrationChime(Boolean(newest.accepted));
+    calibrationCooldownUntil=Date.now()+CALIBRATION_COOLDOWN_MS;
+    const minCov=calibrationThreshold(status,'minimum_coverage','calibrationMinimumCoverage');
+    const wasAuto=calibrationAutoCapture;
+    if(wasAuto&&calibrationTargetsMet(status,minCov))calibrationAutoCapture=false;
+    calibrationCaptureBusy=false;
+    renderCalibration(status);
+    if(wasAuto&&!calibrationAutoCapture)$('calibrationCaptureState').textContent='All targets met · auto-capture paused · ready to solve';
+  }catch(error){
+    calibrationCaptureBusy=false;calibrationCooldownUntil=Date.now()+CALIBRATION_COOLDOWN_MS;
+    $('calibrationError').textContent=error.message;
+    if(calibrationAutoCapture)setCalibrationAutoCapture(false);
+    $('calibrationCapture').disabled=!calibrationSession||calibrationSession.state==='solving'||calibrationSession.state==='active';
+    syncCalibrationDetect();
+  }
+}
+$('calibrationCapture').onclick=()=>runCalibrationCapture('manual');
+document.addEventListener('keydown',event=>{
+  if(event.code!=='Space'||event.repeat||selectedPage!=='calibrate'||!calibrationSession||$('calibrationCapture').disabled)return;
+  const tag=document.activeElement?.tagName;
+  if(['INPUT','SELECT','TEXTAREA','BUTTON','A','SUMMARY'].includes(tag))return;
+  event.preventDefault();runCalibrationCapture('manual');
+});
+
+async function refreshCalibrationSession(){
+  if(!calibrationSession?.session_id)return;
+  try{
+    const envelope=await (await api(`/api/v1/calibration?session=${encodeURIComponent(calibrationSession.session_id)}`)).json();
+    if(envelope.status==='ok'&&envelope.result)renderCalibration(envelope.result);
+  }catch(_){}
+}
 $('calibrationSolve').onclick=async()=>{
-  if(!calibrationSession)return;
-  $('calibrationError').textContent='';$('calibrationSolve').disabled=true;$('calibrationCaptureState').textContent='Solving robust intrinsics and stereo geometry; this can take a minute…';
-  try{renderCalibration(await calibrationOperation('/api/v1/calibration/solve',{session_id:calibrationSession.session_id}));}
-  catch(error){$('calibrationError').textContent=error.message;}
+  if(!calibrationSession||calibrationCaptureBusy)return;
+  calibrationCaptureBusy=true;stopCalibrationDetect();
+  $('calibrationError').textContent='';$('calibrationSolveError').hidden=true;$('calibrationSolveError').textContent='';
+  $('calibrationSolve').disabled=true;$('calibrationCapture').disabled=true;
+  $('calibrationCaptureState').textContent='Solving robust intrinsics and stereo geometry; this can take a minute…';
+  try{
+    const status=await calibrationOperation('/api/v1/calibration/solve',{session_id:calibrationSession.session_id});
+    calibrationCaptureBusy=false;renderCalibration(status);
+  }catch(error){
+    calibrationCaptureBusy=false;$('calibrationCaptureState').textContent='';
+    $('calibrationSolveError').hidden=false;$('calibrationSolveError').textContent=`Solve failed: ${error.message}`;
+    await refreshCalibrationSession();
+    const minCov=calibrationThreshold(calibrationSession,'minimum_coverage','calibrationMinimumCoverage');
+    $('calibrationSolve').disabled=!calibrationCanSolve(calibrationSession,minCov);
+    $('calibrationCapture').disabled=!calibrationSession||calibrationSession.state==='solving'||calibrationSession.state==='active';
+    syncCalibrationDetect();
+  }
 };
 $('calibrationActivate').onclick=async()=>{
   if(!calibrationSession)return;
@@ -1170,6 +1704,7 @@ async function refreshDiagnostics(){
     supportReport=payload.result;
     $('diagnosticJson').textContent=JSON.stringify(supportReport,null,2);
     $('installedVersions').textContent=Object.entries(supportReport.versions||{}).map(([name,version])=>`${name}: ${version}`).join('\n')||'Installed versions unavailable; inspect dpkg-query.';
+    renderDeviceVersion();
     $('upgradeNotice').textContent=supportReport.upgrade?.notice||'Release availability has not been checked.';
     $('upgradeCommand').textContent=supportReport.upgrade?.command||'Approved installation reference is unavailable; inspect the release guide.';
     $('downloadDiagnostics').disabled=false;
@@ -1181,6 +1716,11 @@ async function refreshDiagnostics(){
   }
 }
 $('refreshDiagnostics').addEventListener('click',refreshDiagnostics);
+function renderDeviceVersion(){
+  const versions=Object.entries(supportReport?.versions||{});
+  const primary=versions.find(([name])=>/^nuvo-depth$/.test(name))||versions.find(([name])=>/nuvo/.test(name))||versions[0];
+  $('deviceVersion').textContent=primary?String(primary[1]):'—';$('deviceVersion').title=primary?`${primary[0]} ${primary[1]}`:'';
+}
 $('downloadDiagnostics').addEventListener('click',()=>{
   if(!supportReport)return;
   const url=URL.createObjectURL(new Blob([JSON.stringify(supportReport,null,2)+'\n'],{type:'application/json'}));
@@ -1205,8 +1745,9 @@ async function restoreSession() {
       $('calibrationRates').value=String(lastHealth.capture_target_hz||$('calibrationRates').value||60);
     }
     await restoreCalibrationSession();restartStreams();
+    if(!supportReport)refreshDiagnostics();
   } catch (error) {
-    $('connection').textContent='Not connected';$('connection').className='pill offline';
+    setConnectionState('Offline','bad');
     $('diagnosticJson').textContent=error.message;
   }
 }
@@ -1234,10 +1775,27 @@ function performanceStages(health){
   return stages.map(s=>({...s,share:total>0&&s.value!==null?100*s.value/total:null})).sort((a,b)=>(b.value??-1)-(a.value??-1));
 }
 
-// Overview owns the only performance component; navigation never reparents it.
+// The Monitor signal strip owns the only performance component.
 function placePerformanceMonitor(page){
-  $('performanceMonitor').hidden=page!=='overview';
+  $('performanceMonitor').hidden=page!=='monitor';
   if(!$('performanceMonitor').hidden)renderPerformanceMonitor();
+}
+// Signal history: one sample per successful health poll over a 60 s window.
+// soc_temperature_c, throttle_flags and cpu_frequency_mhz are optional
+// provisions; absent fields stay null and render as "not reported".
+function recordSignalSample(model,health,depthRate,now){
+  const run=health.run_uuid||'';
+  if(model.run!==run||model.samples.at(-1)?.time>now){model.samples=[];model.run=run;}
+  const number=value=>typeof value==='number'&&Number.isFinite(value)?value:null;
+  const previous=model.samples.at(-1);
+  const gapsLeft=number(health.left_sensor_sequence_gaps),gapsRight=number(health.right_sensor_sequence_gaps);
+  const comparable=previous&&gapsLeft!==null&&gapsRight!==null&&previous.gapsLeft!==null&&previous.gapsRight!==null;
+  model.samples.push({time:now,depthRate:number(depthRate),
+    exposureLeft:number(health.left_reported_exposure_us),exposureRight:number(health.right_reported_exposure_us),
+    gapsLeft,gapsRight,newGaps:comparable?Math.max(0,gapsLeft-previous.gapsLeft)+Math.max(0,gapsRight-previous.gapsRight):null,
+    skips:number(health.publication_sequence_gaps),temperature:number(health.soc_temperature_c),
+    throttle:Number.isSafeInteger(health.throttle_flags)?health.throttle_flags:null,frequency:number(health.cpu_frequency_mhz)});
+  model.samples=model.samples.filter(sample=>sample.time>=now-60000).slice(-120);
 }
 function renderPerformanceMonitor(){
   const monitor=$('performanceMonitor');if(monitor.hidden)return;
@@ -1246,37 +1804,111 @@ function renderPerformanceMonitor(){
   setMeasurement('performanceLatest',total===null?null:total.toFixed(1),'ms');
   const p95=sampledP95(performanceModel.samples);setMeasurement('performanceP95',p95===null?null:p95.toFixed(1),'ms');
   setMeasurement('performanceDelta',delta===null?null:Math.abs(delta).toFixed(1),'ms');
-  $('performanceDeltaLabel').textContent=delta===null?'Budget difference':delta>0?'Over budget':'Compute headroom';
-  const status=$('performanceBudgetStatus');status.className='chip '+(delta===null?'chip-neutral':delta>0?'chip-amber':'chip-green');
+  $('performanceDeltaLabel').textContent=delta===null?'Budget difference':delta>0?'Over budget':'Headroom';
+  const status=$('performanceBudgetStatus');status.className='state'+(delta===null?'':delta>0?' state-warn':' state-ok');
   status.textContent=performanceModel.stale?(performanceModel.samples.length?'Disconnected · last known history':'Disconnected'):total===null?'Waiting for samples':delta>0?`Compute over budget · ${(total/budget).toFixed(1)}×`:'Compute within budget';
   $('performanceBudgetNote').textContent=`${budget.toFixed(budget%1?1:0)} ms compute budget · ${analysisTarget} fps analysis target`;
-  const rows=$('performanceStages');rows.replaceChildren();
-  if(latest){const stages=performanceStages(latest);stages.forEach((stage,index)=>{const row=document.createElement('tr');if(index===0&&stage.value!==null)row.className='largest-stage';[stage.name,stage.value===null?'—':stage.value.toFixed(1)+' ms',stage.share===null?'—':stage.share.toFixed(1)+'%'].forEach(text=>{const cell=document.createElement('td');cell.textContent=text;row.append(cell);});rows.append(row);});$('performanceBottleneck').textContent=stages[0].value===null?'Waiting for stage timings':`${stages[0].name} is the largest measured cost.`;}
-  else {const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=3;cell.textContent='Waiting for timings';row.append(cell);rows.append(row);$('performanceBottleneck').textContent='Waiting for stage timings';}
-  drawPerformanceChart();
+  renderStageBar(latest);
+  renderSignalValues();
+  drawSignals();
 }
-function drawPerformanceChart(){
+function renderStageBar(latest){
+  const bar=$('performanceStages');bar.replaceChildren();
+  const stages=latest?performanceStages(latest):[];
+  const measured=stages.filter(stage=>stage.value!==null&&stage.share!==null&&stage.share>0);
+  if(!measured.length){$('performanceBottleneck').textContent='Waiting for stage timings';bar.setAttribute('aria-label','Stage timings unavailable');return;}
+  for(const stage of measured){
+    const segment=document.createElement('span');segment.style.flex=`${stage.share} 1 0`;
+    segment.title=`${stage.name} · ${stage.value.toFixed(1)} ms · ${stage.share.toFixed(0)}%`;
+    segment.textContent=stage.share>=12?`${STAGE_SHORT[stage.name]||stage.name} ${stage.value.toFixed(0)}`:'';bar.append(segment);
+  }
+  bar.setAttribute('aria-label',measured.map(stage=>`${stage.name} ${stage.value.toFixed(1)} ms`).join(', '));
+  $('performanceBottleneck').textContent=`${stages[0].name} is the largest cost · ${stages[0].value.toFixed(1)} ms, ${stages[0].share.toFixed(0)}%`;
+}
+function renderSignalValues(){
+  const samples=signalModel.samples,last=samples.at(-1);
+  if(last&&last.exposureLeft!==null&&last.exposureRight!==null){
+    const value=$('exposureSignal'),unit=document.createElement('span');unit.className='metric-unit';unit.textContent=' µs';
+    value.textContent=`${last.exposureLeft.toFixed(0)} │ ${last.exposureRight.toFixed(0)}`;value.append(unit);
+  }
+  else $('exposureSignal').textContent='—';
+  if(last&&last.gapsLeft!==null){
+    const added=samples.reduce((sum,sample)=>sum+(sample.newGaps??0),0);
+    $('gapSensor').textContent=`${last.gapsLeft} │ ${last.gapsRight}`;$('gapSensor').title=`${added} new in the last 60 s`;
+    $('gapSensor').classList.toggle('state-warn',added>0);
+  } else $('gapSensor').textContent='—';
+  $('gapPublication').textContent=last?.skips==null?'—':String(last.skips);
+  const hasSoc=samples.some(sample=>sample.temperature!==null||sample.throttle!==null||sample.frequency!==null);
+  $('socSignalRow').hidden=!hasSoc;
+  if(hasSoc){
+    const temperatures=samples.filter(sample=>sample.temperature!==null);
+    $('thermalEmpty').hidden=temperatures.length>0;
+    const tempEl=$('thermalValue');
+    if(last?.temperature!=null){
+      setMeasurement('thermalValue',last.temperature.toFixed(1),'°C');
+      if(last.frequency!=null){const freq=document.createElement('span');freq.className='metric-unit';freq.textContent=` · ${Math.round(last.frequency)} MHz`;tempEl.append(freq);}
+    } else if(last?.frequency!=null){
+      setMeasurement('thermalValue',Math.round(last.frequency),'MHz');
+    } else tempEl.textContent='—';
+    tempEl.title=last?.frequency==null?'':`ARM core ${last.frequency.toFixed(0)} MHz`;
+    const throttle=last?.throttle==null?null:window.NuvoDeviceSettings.throttleState(last.throttle);
+    $('throttleValue').textContent=throttle?throttle.label:'—';
+    $('throttleValue').className=throttle?.now.length?'state-bad':throttle?.sinceBoot.length?'state-warn':'';
+  }
+}
+function formatAxis(value){return value>=100?value.toFixed(0):value>=10?value.toFixed(0):value.toFixed(1);}
+function drawTrace(svg,lines,{min=0,max=null,budget=null,bars=null,unit=''}={}){
+  const width=svg.parentElement.clientWidth;if(width<60)return;
+  const height=42,top=4,bottom=4,now=Date.now(),x=time=>(time-(now-60000))/60000*width;
+  const values=lines.flatMap(line=>line.points.map(point=>point.value)).filter(value=>value!==null);
+  if(budget!==null)values.push(budget);if(bars)values.push(...bars.map(bar=>bar.value).filter(value=>value!==null));
+  const upper=max??Math.max(min+1,...values)*1.15,y=value=>top+(height-top-bottom)*(1-(value-min)/(upper-min||1));
+  const add=(tag,attrs,text)=>{const element=document.createElementNS(SVG_NS,tag);Object.entries(attrs).forEach(([key,value])=>element.setAttribute(key,String(value)));if(text!==undefined)element.textContent=text;svg.append(element);return element;};
+  svg.replaceChildren();svg.setAttribute('viewBox',`0 0 ${width} ${height}`);
+  add('line',{x1:0,x2:width,y1:height-bottom,y2:height-bottom,class:'trace-grid'});
+  // Label the budget line when there is one; otherwise label the scale maximum.
+  if(budget!==null){const level=y(budget);add('line',{x1:0,x2:width,y1:level,y2:level,class:'trace-budget'});add('text',{x:width-2,y:level<13?level+10:level-3,'text-anchor':'end',class:'trace-axis'},`${formatAxis(budget)} ${unit}`.trim());}
+  else add('text',{x:2,y:top+7,class:'trace-axis'},`${formatAxis(upper)} ${unit}`.trim());
+  for(const bar of bars||[])if(bar.value>0){const h=Math.max(2,(height-top-bottom)*bar.value/upper);add('rect',{x:x(bar.time)-1.5,y:height-bottom-h,width:3,height:h,class:'trace-bar'});}
+  for(const line of lines){
+    const points=line.points.filter(point=>point.value!==null&&point.time>=now-60000);
+    if(points.length>1)add('path',{d:points.map((point,index)=>`${index?'L':'M'}${x(point.time).toFixed(1)} ${y(point.value).toFixed(1)}`).join(' '),class:`trace-line${line.secondary?' secondary':''}`});
+    else if(points.length===1)add('circle',{cx:x(points[0].time),cy:y(points[0].value),r:2,class:'trace-line'});
+  }
+  svg.cursor=add('line',{x1:-10,x2:-10,y1:0,y2:height,class:'trace-cursor',visibility:'hidden'});
+}
+function drawSignals(){
   if($('performanceMonitor').hidden)return;
-  const svg=$('performanceChart'),wrap=svg.parentElement,width=wrap.clientWidth;
-  if(width<100)return;
-  const height=205,left=50,right=8,top=25,bottom=33,budget=1000/analysisTarget,now=Date.now();
-  const samples=performanceModel.samples.filter(s=>s.time>=now-60000),max=Math.ceil(Math.max(budget,...samples.map(s=>s.value),1)*1.1/50)*50;
-  const x=time=>left+(time-(now-60000))/60000*(width-left-right),y=value=>top+(height-top-bottom)*(1-value/max);
-  const ns='http://www.w3.org/2000/svg',add=(tag,attrs,text)=>{const e=document.createElementNS(ns,tag);Object.entries(attrs||{}).forEach(([k,v])=>e.setAttribute(k,String(v)));if(text!==undefined)e.textContent=text;svg.append(e);return e;};
-  svg.replaceChildren();svg.setAttribute('viewBox',`0 0 ${width} ${height}`);$('performanceTooltip').hidden=true;
-  add('title',{},`${samples.length} observed compute-time samples over 60 seconds. Frame budget ${budget.toFixed(1)} milliseconds.`);
-  add('text',{x:left,y:12},'Compute (ms)');
-  [0,max/3,max*2/3,max].forEach(v=>{add('line',{x1:left,x2:width-right,y1:y(v),y2:y(v),class:'chart-grid'});add('text',{x:left-8,y:y(v)+4,'text-anchor':'end'},Math.round(v));});
-  [-60,-30,0].forEach(t=>add('text',{x:x(now+t*1000),y:height-15,'text-anchor':t===-60?'start':t===0?'end':'middle'},t===0?'Now':`${t} s`));
-  add('text',{x:left+(width-left-right)/2,y:height-1,'text-anchor':'middle'},'Last 60 seconds');
-  add('line',{x1:left,x2:width-right,y1:y(budget),y2:y(budget),class:'chart-budget'});
-  if(samples.length){add('path',{d:samples.map((s,i)=>(i?'L':'M')+x(s.time).toFixed(2)+' '+y(s.value).toFixed(2)).join(' '),class:'chart-series'});const last=samples.at(-1);add('circle',{cx:x(last.time),cy:y(last.value),r:3,class:'chart-point'});}
-  $('performanceEmpty').hidden=samples.length>0;
-  if(!samples.length)return;
-  const guide=add('line',{x1:left,x2:left,y1:top,y2:height-bottom,class:'chart-guide',visibility:'hidden'}),point=add('circle',{r:3,class:'chart-point',visibility:'hidden'});
-  const overlay=add('rect',{x:left,y:top,width:width-left-right,height:height-top-bottom,fill:'transparent'});let pinned=false;
-  const show=event=>{const bounds=svg.getBoundingClientRect(),position=Math.max(left,Math.min(width-right,(event.clientX-bounds.left)*width/bounds.width)),time=now-60000+(position-left)/(width-left-right)*60000;const sample=samples.reduce((a,b)=>Math.abs(a.time-time)<Math.abs(b.time-time)?a:b);guide.setAttribute('x1',x(sample.time));guide.setAttribute('x2',x(sample.time));guide.setAttribute('visibility','visible');point.setAttribute('cx',x(sample.time));point.setAttribute('cy',y(sample.value));point.setAttribute('visibility','visible');const tip=$('performanceTooltip');tip.textContent=`${Math.max(0,(now-sample.time)/1000).toFixed(1)} s ago · ${sample.value.toFixed(1)} ms · ${Math.abs(sample.value-budget).toFixed(1)} ms ${sample.value>budget?'over':'under'} budget`;tip.hidden=false;tip.style.left=Math.max(0,Math.min(width-tip.offsetWidth,position-90))+'px';tip.style.top=Math.max(20,y(sample.value)-40)+'px';};
-  overlay.addEventListener('pointermove',e=>{if(!pinned)show(e);});overlay.addEventListener('click',e=>{pinned=!pinned;show(e);});overlay.addEventListener('pointerleave',()=>{if(!pinned){$('performanceTooltip').hidden=true;guide.setAttribute('visibility','hidden');point.setAttribute('visibility','hidden');}});
+  const samples=signalModel.samples,series=key=>samples.map(sample=>({time:sample.time,value:sample[key]}));
+  drawTrace($('performanceChart'),[{points:performanceModel.samples}],{budget:1000/analysisTarget,unit:'ms'});
+  $('performanceEmpty').hidden=performanceModel.samples.length>0;
+  drawTrace($('depthRateTrace'),[{points:series('depthRate')}],{budget:Number(lastHealth?.capture_target_hz)||null,unit:'fps'});
+  drawTrace($('exposureTrace'),[{points:series('exposureLeft')},{points:series('exposureRight'),secondary:true}],{unit:'µs'});
+  drawTrace($('gapTrace'),[],{bars:samples.map(sample=>({time:sample.time,value:sample.newGaps})),max:Math.max(4,...samples.map(sample=>sample.newGaps??0))});
+  if(!$('socSignalRow').hidden)drawTrace($('thermalTrace'),[{points:series('temperature')}],{min:30,max:Math.max(90,...samples.map(sample=>sample.temperature??0)),unit:'°C'});
+}
+function nearest(samples,time){return samples.length?samples.reduce((a,b)=>Math.abs(a.time-time)<Math.abs(b.time-time)?a:b):null;}
+function showSignalCursor(event){
+  const trace=$('performanceChart').parentElement.getBoundingClientRect();
+  if(trace.width<60)return;
+  const fraction=(event.clientX-trace.left)/trace.width;
+  if(fraction<0||fraction>1){hideSignalCursor();return;}
+  const now=Date.now(),time=now-60000+fraction*60000;
+  for(const svg of $('signalRows').querySelectorAll('svg'))if(svg.cursor){const x=fraction*svg.parentElement.clientWidth;svg.cursor.setAttribute('x1',x);svg.cursor.setAttribute('x2',x);svg.cursor.setAttribute('visibility','visible');}
+  const compute=nearest(performanceModel.samples,time),signal=nearest(signalModel.samples,time),parts=[`−${((now-time)/1000).toFixed(0)} s`];
+  if(compute&&Math.abs(compute.time-time)<4000)parts.push(`compute ${compute.value.toFixed(1)} ms`);
+  if(signal&&Math.abs(signal.time-time)<4000){
+    if(signal.depthRate!==null)parts.push(`depth ${signal.depthRate.toFixed(1)} fps`);
+    if(signal.exposureLeft!==null)parts.push(`exposure ${signal.exposureLeft.toFixed(0)} │ ${signal.exposureRight?.toFixed(0)??'—'} µs`);
+    if(signal.newGaps!==null)parts.push(`new sensor gaps ${signal.newGaps}`);
+    if(signal.temperature!==null)parts.push(`SoC ${signal.temperature.toFixed(1)} °C${signal.frequency!==null?` · ${Math.round(signal.frequency)} MHz`:''}`);
+    else if(signal.frequency!==null)parts.push(`SoC ${Math.round(signal.frequency)} MHz`);
+  }
+  const readout=$('performanceTooltip');readout.textContent=parts.join(' · ');readout.hidden=false;
+}
+function hideSignalCursor(){
+  $('performanceTooltip').hidden=true;
+  for(const svg of $('signalRows').querySelectorAll('svg'))svg.cursor?.setAttribute('visibility','hidden');
 }
 function updateAppliedSummaries(){
   document.querySelectorAll('[data-capture-summary]').forEach(e=>e.textContent=exposure?exposure.mode==='auto'?'Auto exposure':`${Number(exposure.manual_exposure_us).toLocaleString()} µs · ${exposure.manual_analogue_gain}×`:'Loading');
@@ -1340,9 +1972,12 @@ function updateFormUi(c,edited=false){
   if(c.attempted&&!c.busy)validateSettings(c);
   c.controls.forEach(i=>fieldError(i,c.errors.get(i.id)));
   const changed=changedControls(c).length;
-  const status=$(c.status);c.form.querySelector('button[type="submit"]').disabled=!c.loaded||!changed||c.busy;$(c.reset).disabled=!c.loaded||!changed||c.busy;
+  const status=$(c.status);const submit=c.form.querySelector('button[type="submit"]');if(submit)submit.disabled=!c.loaded||!changed||c.busy;$(c.reset).disabled=!c.loaded||!changed||c.busy;
+  const changedIds=new Set(changedControls(c).map(input=>input.id));
+  c.controls.forEach(input=>input.closest('label')?.classList.toggle('dirty',changedIds.has(input.id)));
+  if(RAIL_FORMS.includes(c.form.id))updateApplyBar();
   if(changed&&!c.busy){status.textContent=changed+' pending '+(changed===1?'change':'changes');status.className='chip chip-amber';}
-  else {status.className='';if(edited||!status.textContent||/pending change|Unsaved changes|Loading device settings/.test(status.textContent))status.textContent=c.loaded?'No pending changes':'Loading device settings…';}
+  else {status.className='';if(edited||!status.textContent||/pending change|Unsaved changes|Loading device settings/.test(status.textContent))status.textContent=c.loaded?(RAIL_FORMS.includes(c.form.id)?'':'No pending changes'):'Loading device settings…';}
   toneSaveStatus(status);
   c.form.querySelectorAll('.advanced-group').forEach(group=>{
     const own=[...group.querySelectorAll('input,select')],values=[];
@@ -1353,11 +1988,6 @@ function updateFormUi(c,edited=false){
     const count=changedControls(c,group).length,errors=own.filter(i=>c.errors.has(i.id)).length;
     if(group.classList.contains('auto-advanced')&&$('exposureMode').value!=='auto')chip('Auto only','neutral');if(count)chip(count+' pending','amber');if(errors)chip(errors+' '+(errors===1?'error':'errors'),'red');
     group.querySelector('.group-reset').disabled=!count||c.busy;
-  });
-  c.form.querySelectorAll('.advanced-card').forEach(card=>{
-    const summary=card.querySelector(':scope > summary');summary.querySelector('.group-values').textContent=card.querySelectorAll('.advanced-group').length+' groups · closing preserves your changes';
-    const badges=summary.querySelector('.group-badges');badges.replaceChildren();const pending=changedControls(c,card).length,errors=[...card.querySelectorAll('input,select')].filter(i=>c.errors.has(i.id)).length;
-    [[pending,'pending','amber'],[errors,'errors','red']].filter(([count])=>count).forEach(([count,text,tone])=>{const chip=document.createElement('span');chip.className='chip chip-'+tone;chip.textContent=count+' '+text;badges.append(chip);});
   });
 }
 function initializeSettingsUi(){
@@ -1388,20 +2018,31 @@ function initializeSettingsUi(){
     c.controls.forEach(i=>i.disabled=true);updateFormUi(c);
   });
   $('performanceTarget').addEventListener('change',event=>{analysisTarget=Number(event.target.value);renderPerformanceMonitor();});
-  if('ResizeObserver' in window)new ResizeObserver(drawPerformanceChart).observe($('performanceChart').parentElement);
+  if('ResizeObserver' in window)new ResizeObserver(()=>drawSignals()).observe($('signalRows'));
+  $('signalRows').addEventListener('pointermove',showSignalCursor);
+  $('signalRows').addEventListener('pointerleave',hideSignalCursor);
+  $('applyAll').addEventListener('click',()=>{for(const id of RAIL_FORMS){const c=formControllers.get(id);if(c?.loaded&&!c.busy&&changedControls(c).length)c.form.requestSubmit();}});
+  $('applyDiscard').addEventListener('click',()=>{for(const id of RAIL_FORMS){const c=formControllers.get(id);if(c?.loaded&&!c.busy&&changedControls(c).length)$(c.reset).click();}});
+}
+// The Monitor rail applies Capture and Matcher together from one bar.
+const RAIL_FORMS=['exposureForm','algorithmForm'];
+const RAIL_FORM_NAMES={exposureForm:'Capture',algorithmForm:'Matcher'};
+function updateApplyBar(){
+  const pending=RAIL_FORMS.map(id=>{const c=formControllers.get(id);return [id,c?.loaded?changedControls(c).length:0,c?.busy];});
+  const total=pending.reduce((sum,[,count])=>sum+count,0),busy=pending.some(([,,isBusy])=>isBusy);
+  $('applyPending').textContent=busy?'Applying…':total?`${total} ${total===1?'change':'changes'} · ${pending.filter(([,count])=>count).map(([id,count])=>`${RAIL_FORM_NAMES[id]} ${count}`).join(' · ')}`:'No pending changes';
+  $('applyAll').disabled=!total||busy;$('applyDiscard').disabled=!total||busy;
+  $('applyBar').classList.toggle('pending',total>0);
 }
 initializeSettingsUi();
 let requestedGroup=null;
 try{requestedGroup=sessionStorage.getItem('nuvo-open-settings-group');sessionStorage.removeItem('nuvo-open-settings-group');}catch(_){}
-if(requestedGroup){const group=[...document.querySelectorAll('[data-group]')].find(element=>element.dataset.group===requestedGroup);if(group){group.open=true;const parent=group.closest('.advanced-card');if(parent)parent.open=true;}}
+if(requestedGroup){const group=[...document.querySelectorAll('[data-group]')].find(element=>element.dataset.group===requestedGroup);if(group)group.open=true;}
 initializeOutputControls();
 $('algorithmForm').addEventListener('input',updateDepthProfileLabel);
 $('algorithmForm').addEventListener('change',updateDepthProfileLabel);
+setInterval(updateHealthAge,1000);
 
-document.querySelectorAll('.device-section').forEach(section=>section.addEventListener('toggle',()=>{
-  if(section.id==='calibration'&&selectedPage==='device')restartStreams();
-  if(section.id==='diagnostics'){placePerformanceMonitor(selectedPage);if(section.open)refreshDiagnostics();}
-}));
 const previewTargets=new Map([[$('encodedCanvas').closest('.sample-canvas'),'viewer'],[$('calibrationCanvas').closest('.sample-canvas'),'calibration']]);
 const previewObserver=new IntersectionObserver(entries=>{
   const requested=encodedPreviewPage();
@@ -1420,4 +2061,4 @@ restoreSession();
 setInterval(()=>{if(!document.hidden)refreshHealth();},2000);
 setInterval(()=>{if(!document.hidden){refreshTransport();refreshEncoding();refreshStereo();refreshExposure();refreshCapabilities();refreshSetupStatus();}},5000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){refreshHealth();refreshTransport();refreshEncoding();refreshStereo();refreshExposure();refreshCapabilities();}});
-setInterval(()=>{if(encodedFrameAt){const age=(Date.now()-encodedFrameAt)/1000;$('encodedAge').textContent=age<1?'Updated now':`${age.toFixed(1)} s old`;$('encodedAge').classList.toggle('error',age>2);}},250);
+setInterval(()=>{if(encodedFrameAt){const age=(Date.now()-encodedFrameAt)/1000;$('encodedAge').textContent=age<1?'Updated now':`${age.toFixed(1)} s old`;$('encodedAge').classList.toggle('error',age>2);}if(calibrationDetect&&Date.now()-calibrationDetectAt>CALIBRATION_DETECT_STALE_MS){calibrationDetect=null;resetCalibrationHold();drawCalibrationOverlay();}},250);

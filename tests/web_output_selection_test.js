@@ -32,29 +32,35 @@ const beforeRecipe=JSON.stringify(depth);const recipe=D.outputApplicationRecipe(
 assert.match(recipe,/products=\("depth", "validity"\)/);assert.match(recipe,/cadence_hz=2/);assert.equal(JSON.stringify(depth),beforeRecipe);
 assert.match(D.outputApplicationRecipe(D.outputRecipe('picture')),/encoded_frames\(cadence_hz=5\)/);
 assert(!D.outputApplicationRecipe(D.outputRecipe('picture')).includes('latest_encoded(cadence_hz'),'SDK preview snapshot has no invented cadence parameter');
-const pageElements=new Map(),navigationPages=['overview','viewer','network','device'];
+const pageElements=new Map(),navigationPages=['monitor','calibrate','outputs','system'];
 const navElements=navigationPages.map(page=>({dataset:{page},classList:{toggle(){}},setAttribute(){},removeAttribute(){}}));
-function pageElement(id){if(!pageElements.has(id))pageElements.set(id,{id,open:false,classList:{toggle(){}},scrollIntoView(){}});return pageElements.get(id);}
+// Sections that exist in the console; legacy page names (overview, viewer, network, device, calibration) do not.
+const consoleSections={exposure:'SECTION',presets:'SECTION',algorithm:'SECTION',streaming:'SECTION',diagnostics:'SECTION',recovery:'SECTION'};
+function pageElement(id){if(!pageElements.has(id))pageElements.set(id,{id,tagName:consoleSections[id]||'SECTION',scrolled:0,classList:{toggle(){}},scrollIntoView(){this.scrolled++;}});return pageElements.get(id);}
 const navigation={selectedPage:'',document:{querySelectorAll:selector=>selector==='.page'?navigationPages.map(pageElement):navElements},
-  $:pageElement,placePerformanceMonitor:()=>{},restartStreams:()=>{},requestAnimationFrame:fn=>fn(),window:{scrollTo(){}},queueMicrotask:()=>{},refreshDiagnostics(){}};
+  $:id=>consoleSections[id]||navigationPages.includes(id)?pageElement(id):null,placePerformanceMonitor:()=>{},restartStreams:()=>{},requestAnimationFrame:fn=>fn(),window:{scrollTo(){}},queueMicrotask:()=>{},refreshDiagnostics(){}};
 vm.createContext(navigation);
 vm.runInContext(source.slice(source.indexOf('const LEGACY_PAGES='),source.indexOf('function navigateToPage(')),navigation);
-for(const id of ['', 'unknown', 'overview']){navigation.openPage(id);assert.equal(navigation.selectedPage,'overview','Overview is the default and explicit landing page');}
+for(const id of ['', 'unknown', 'monitor']){navigation.openPage(id);assert.equal(navigation.selectedPage,'monitor','Monitor is the default and explicit landing page');}
 for(const id of navigationPages){navigation.openPage(id);assert.equal(navigation.selectedPage,id);}
-for(const [id,parent] of Object.entries({exposure:'viewer',presets:'viewer',algorithm:'viewer',streaming:'device',calibration:'device',diagnostics:'device',recovery:'device'})){
-  navigation.openPage(id);assert.equal(navigation.selectedPage,parent);assert.equal(pageElement(id).open,true,'old links disclose the correct settings without restoring separate pages');
+for(const [id,parent] of Object.entries({overview:'monitor',viewer:'monitor',network:'outputs',device:'system',calibration:'calibrate'})){
+  navigation.openPage(id);assert.equal(navigation.selectedPage,parent,`legacy #${id} resolves to ${parent}`);
 }
-const demand={previewVisible:{viewer:true,calibration:true},pageActive:true,document:{hidden:false},viewerPaused:false,calibrationPaused:false,capabilities:{connection:{encoded_products_permitted:true,raw_products_permitted:false}},selectedPage:'overview',$:()=>({open:true})};
+for(const [id,parent] of Object.entries({exposure:'monitor',presets:'monitor',algorithm:'monitor',streaming:'system',diagnostics:'system',recovery:'system'})){
+  const before=pageElement(id).scrolled;navigation.openPage(id);assert.equal(navigation.selectedPage,parent);
+  assert.equal(pageElement(id).scrolled,before+1,'old section links scroll to the section on its new page');
+}
+const demand={previewVisible:{viewer:true,calibration:true},pageActive:true,document:{hidden:false},viewerPaused:false,calibrationPaused:false,capabilities:{connection:{encoded_products_permitted:true,raw_products_permitted:false}},selectedPage:'outputs'};
 vm.createContext(demand);
 vm.runInContext(source.slice(source.indexOf('function encodedPreviewPage('),source.indexOf('function startEncodedViewer(')),demand);
-for(const page of ['overview','network']){demand.selectedPage=page;assert.equal(demand.encodedPreviewPage(),false,'non-preview pages have no demand');}
-demand.selectedPage='viewer';assert.equal(demand.encodedPreviewPage(),true,'raw permission does not gate compressed viewing');
+for(const page of ['outputs','system']){demand.selectedPage=page;assert.equal(demand.encodedPreviewPage(),false,'non-preview pages have no demand');}
+demand.selectedPage='monitor';assert.equal(demand.encodedPreviewPage(),true,'raw permission does not gate compressed viewing');
 demand.viewerPaused=true;assert.equal(demand.encodedPreviewPage(),false);demand.viewerPaused=false;
-demand.previewVisible.viewer=false;assert.equal(demand.encodedPreviewPage(),false,'offscreen Live rectangle releases demand');demand.previewVisible.viewer=true;
+demand.previewVisible.viewer=false;assert.equal(demand.encodedPreviewPage(),false,'offscreen Monitor viewport releases demand');demand.previewVisible.viewer=true;
 demand.document.hidden=true;assert.equal(demand.encodedPreviewPage(),false);demand.document.hidden=false;
-demand.selectedPage='device';assert.equal(demand.encodedPreviewPage(),true);demand.calibrationPaused=true;assert.equal(demand.encodedPreviewPage(),false);demand.calibrationPaused=false;
-demand.$=()=>({open:false});assert.equal(demand.encodedPreviewPage(),false,'collapsed calibration has no demand');
-demand.selectedPage='viewer';demand.pageActive=false;assert.equal(demand.encodedPreviewPage(),false,'closed page cannot reconnect');
+demand.selectedPage='calibrate';assert.equal(demand.encodedPreviewPage(),true);demand.calibrationPaused=true;assert.equal(demand.encodedPreviewPage(),false);demand.calibrationPaused=false;
+demand.previewVisible.calibration=false;assert.equal(demand.encodedPreviewPage(),false,'offscreen calibration preview has no demand');demand.previewVisible.calibration=true;
+demand.selectedPage='monitor';demand.pageActive=false;assert.equal(demand.encodedPreviewPage(),false,'closed page cannot reconnect');
 assert(!source.includes('/api/v1/frame/latest')&&!source.includes("'/api/v1/stream'"),'production browser has no raw subscription endpoint');
 assert(!source.includes('nuvo-output-selection'),'old browser product preferences cannot reactivate raw demand');
 const transportInventory={listener:{port:7443},paths:{

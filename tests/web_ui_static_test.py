@@ -40,21 +40,31 @@ class InterfaceParser(HTMLParser):
 def main() -> None:
     html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
     script = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    css = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
     parser = InterfaceParser()
     parser.feed(html)
     duplicates = [identifier for identifier, count in Counter(parser.ids).items() if count > 1]
     assert not duplicates, f"duplicate element IDs: {duplicates}"
     assert parser.pages == parser.navigation, f"page/navigation mismatch: {parser.pages ^ parser.navigation}"
     assert parser.navigation_order == [
-        "overview", "viewer", "network", "device",
+        "monitor", "calibrate", "outputs", "system",
     ], f"unexpected operator navigation order: {parser.navigation_order}"
-    overview = html[html.index('<section id="overview"'):html.index('<section id="viewer"')]
-    assert '<section id="overview" class="page active">' in overview
-    for identifier in ("setupState", "cameraState", "frameRate", "processingTime", "calibrationBanner",
-                       "overviewCaptureState", "overviewDepthState", "performanceMonitor"):
-        assert f'id="{identifier}"' in overview, f"Overview must own {identifier}"
-    assert '<canvas' not in overview, "Overview must not restore duplicated camera previews"
-    assert 'id="overview" class="device-section"' not in html
+    monitor = html[html.index('<section id="monitor"'):html.index('<section id="calibrate"')]
+    assert '<section id="monitor" class="page active"' in monitor
+    for identifier in ("setupStrip", "setupState", "encodedCanvas", "frameRate", "performanceMonitor",
+                       "inspector", "exposureForm", "algorithmForm", "applyBar", "applyAll"):
+        assert f'id="{identifier}"' in monitor, f"Monitor must own {identifier}"
+    assert 'id="overview"' not in html, "the Overview page was removed; its content lives in the header and Monitor"
+    header = html[html.index('<header>'):html.index('</header>')]
+    for identifier in ("connection", "calibrationState", "calibrationHash", "deviceName", "deviceLink", "deviceVersion"):
+        assert f'id="{identifier}"' in header, f"header identity must include {identifier}"
+    assert html.count('data-view-source=') == 5 and 'device-wide' in monitor
+    assert 'class="scope-rule"' in monitor, "device-wide settings are separated from This view by placement"
+    for identifier in ("thermalValue", "throttleValue", "socSignalRow", "exposureTrace", "gapTrace", "depthRateTrace"):
+        assert f'id="{identifier}"' in monitor, f"signal strip must include {identifier}"
+    assert 'class="icon"' not in html and 'icon-definitions' not in html, "headings and rows carry no decorative icons"
+    assert 'border-radius: 999px' not in css and 'backdrop-filter' not in css and 'box-shadow: 0 0 10px' not in css
+    assert re.search(r"--radius:\s*2px", css), "one 2 px radius token"
     literal_refs = set(re.findall(r"\$\('([^']+)'\)", script))
     missing = literal_refs - set(parser.ids)
     assert not missing, f"JavaScript refers to missing IDs: {sorted(missing)}"
@@ -74,7 +84,6 @@ def main() -> None:
     for identifier in ("exposureReset", "exposureTiming", "manualExposureMs",
                        "autoMinExposureMs", "autoMaxExposureMs"):
         assert identifier in parser.ids
-    assert "Advanced capture controls" in html
     assert "Auto exposure limits" in html and "Auto response" in html
     assert "White balance" in html
     assert "exposure_safe_max_us" in script
@@ -85,7 +94,7 @@ def main() -> None:
     assert set(re.findall(r'<option value="([^"]+)"(?: hidden)?>', encoded_choices.group(1))) == {
         "left_rectified", "right_rectified", "disparity", "depth", "left_color", "right_color",
         "left_mono", "right_mono", "left_rgb", "right_rgb", "left_rectified_rgb",
-        "right_rectified_rgb", "rectified_stereo", "rectified_stereo_rgb",
+        "right_rectified_rgb", "rectified_stereo", "rectified_stereo_rgb", "raw_stereo",
     }, "encoded source selector advertises unsupported encoder inputs"
     assert '<optgroup label="Measurements shown as pictures">' in encoded_choices.group(1)
     assert '<option value="left_rgb" hidden>' in encoded_choices.group(1)
@@ -124,13 +133,18 @@ def main() -> None:
     assert 'not sensor Bayer RAW' in html
     assert '−1 disables' not in html
     assert 'OpenCV SGBM already applies its own 3 × 3 median' in html
-    # The overview's calibration alert leads directly to the corrective action.
-    assert 'data-open="calibration"' in html
-    assert 'class="cards status-strip"' in html
-    assert re.search(r'<details class="setup-guide">\s*<summary>Setup guide</summary>', html)
+    # The header calibration status leads directly to the corrective page.
+    assert 'data-page="calibrate"' in html
+    assert 'id="calibrationCaptureLog"' in html and 'id="calibrationRmsLimit"' in html
+    for identifier in ("calibrationOverlay", "calibrationHoldBar", "calibrationAutoToggle",
+                       "calibrationNextHint", "calibrationSolveError", "calibrationCornerTable",
+                       "calibrationLensDomain", "calibrationChime"):
+        assert f'id="{identifier}"' in html, f"Calibrate must own {identifier}"
+    assert '<option value="raw_stereo">' in html
+    assert 'Start with the default Balanced profile' in html
+    assert html.count('<details class="calibration-board">') == 1, "board and threshold fields use one disclosure"
     assert 'From camera to useful depth.' not in html
-    for identifier in ("encodingReset", "algorithmReset", "deviceResolution",
-                       "overviewCaptureState", "overviewDepthState"):
+    for identifier in ("encodingReset", "algorithmReset", "outputSpecTable"):
         assert identifier in parser.ids
     for weight in (400, 500, 600):
         assert (ROOT / "web/assets/fonts" / f"hanken-grotesk-{weight}.ttf").is_file()

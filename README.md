@@ -54,9 +54,10 @@ Or [order Vision One from NuvoHardware](https://nuvohardware.com/).
 - **Installation and maintenance:** terminal setup, protected Wi-Fi setup
   hotspot, system services, signed Debian packages, and GitHub release builds.
 
-The console uses a sidebar with **Overview**, **Live view**,
-**Outputs**, and **Device**. Overview shows device health, calibration and
-performance without starting a product stream. Browser views use compressed
+The console has four header tabs: **Monitor**, **Calibrate**, **Outputs** and
+**System**. The header shows device identity, link, calibration status and
+connection state; Monitor combines the preview, a settings rail and a signal
+strip. Browser views use compressed
 pictures and identify their codec, source and actual camera connection. Preview
 rectangles remain visible when paused or disconnected. Outputs configures
 application recipes for raw images, numeric depth with validity, encoded images,

@@ -65,9 +65,9 @@ coordinates, and a missing required capability produces an installation error.
 
 ## Browser workflow
 
-Open **Device → Calibration**. The permanent preview panel requests encoded
-frames only while this section is open, visible and unpaused. Closing the
-section or selecting **Pause preview** releases its demand; another encoded
+Open the **Calibrate** tab. The permanent preview panel requests encoded
+frames only while this page is open, the preview is visible and unpaused.
+Leaving the page or selecting **Pause preview** releases its demand; another encoded
 consumer can keep the shared encoder active.
 
 ### 1. Target and profile

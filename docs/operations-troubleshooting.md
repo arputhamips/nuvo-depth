@@ -20,11 +20,12 @@ A healthy live response has `status: running`, an advancing
 `capture_sequence`, 728 × 544 image and depth dimensions,
 `rectification_backend: egl_gl_dmabuf`, the selected OpenCV stereo backend,
 zero trigger/requeue errors, and matched left/right reported exposure values.
-**Device → Diagnostics** copies the same credential-free JSON.
+**System → Diagnostics** copies the same credential-free JSON.
 
 ## No browser image
 
-1. Check **Overview** health, then open **Live view** and confirm fresh frames.
+1. Check the header connection and calibration status, then open **Monitor**
+   and confirm fresh frames.
 2. Check the viewer's codec, source, connection and **Receiving** label, then
    resume a paused preview. Outputs only prepares application recipes and does
    not start browser raw/numeric streams.

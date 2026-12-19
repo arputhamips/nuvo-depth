@@ -32,3 +32,27 @@ assert.throws(()=>context.calibrationProfileId({profile_id:'../other'}),/active 
 const html=fs.readFileSync(path.join(__dirname,'../web/index.html'),'utf8');
 assert.match(html, /id="calibrationPresetId"[^>]*readonly/);
 assert.match(source,/preset_id:calibrationProfileId\(lastHealth\)/);
+// Guided calibration helpers: 4+4 outer-corner boxes, steadiness motion, hints, retryable solve.
+const plain = value => JSON.parse(JSON.stringify(value));
+assert.deepEqual(plain(context.calibrationCornerSpec({})), {width_fraction:0.18,height_fraction:0.19,target_corners:8});
+assert.deepEqual(plain(context.calibrationCornerSpec({coverage:{corner_box:{width_fraction:0.2,height_fraction:0.22,target_corners:10}}})),
+  {width_fraction:0.2,height_fraction:0.22,target_corners:10});
+const partial={state:'collecting',accepted_pairs:10,required_pairs:30,coverage:{score:0.4,occupied_cell_indices:[4],size_bands:['mid'],corner_counts_left:[8,2,8,8],corner_counts_right:[8,4,8,8],corner_box:{width_fraction:0.18,height_fraction:0.19,target_corners:8}}};
+assert.deepEqual(plain(context.calibrationCornerCounts(partial)),{left:[8,2,8,8],right:[8,4,8,8],target:8,met:6});
+assert.equal(context.calibrationTargetsMet(partial,0.65),false);
+assert.equal(context.calibrationCanSolve(partial,0.65),false);
+assert.match(context.calibrationNextPoseHint(partial,0.65).text,/top-right \(TR\).*L 2\/8.*R 4\/8/);
+const allCorners={state:'failed',accepted_pairs:30,required_pairs:30,coverage:{score:0.8,occupied_cell_indices:[0,1,2,3,4,5,6,7,8],size_bands:['mid','far'],corner_counts_left:[8,9,8,10],corner_counts_right:[9,8,8,8]}};
+assert.equal(context.calibrationCanSolve(allCorners,0.65),true,'Solve remains retryable from failed state when counts qualify');
+assert.match(context.calibrationNextPoseHint(allCorners,0.65).text,/move closer for a near pose/);
+const complete={...allCorners,state:'ready',coverage:{...allCorners.coverage,size_bands:['near','mid','far']}};
+assert.equal(context.calibrationTargetsMet(complete,0.65),true);
+assert.equal(context.calibrationNextPoseHint(complete,0.65).ready,true);
+const frameA={capture_sequence:10,left_corners:[[0,100,100],[1,200,100],[2,100,200]],right_corners:[[0,90,100],[1,190,100]]};
+const frameB={capture_sequence:11,left_corners:[[0,100.5,100],[1,200.5,100],[2,100.5,200]],right_corners:[[0,90.5,100],[1,190.5,100]]};
+const frameMoved={capture_sequence:12,left_corners:[[0,105,100],[1,205,100],[2,105,200]],right_corners:[[0,95,100],[1,195,100]]};
+assert.equal(context.calibrationCornerMotionPx(frameA,frameA),null,'identical sequence does not fake zero motion');
+assert(Math.abs(context.calibrationCornerMotionPx(frameA,frameB)-0.5)<1e-6);
+assert(context.calibrationCornerMotionPx(frameB,frameMoved)>4.0);
+assert.equal(context.calibrationConvexHull([[0,0],[10,0],[10,10],[0,10],[5,5]]).length,4);
+console.log('Guided calibration overlay and auto-capture helper contract OK');

@@ -249,9 +249,9 @@ configuration. Handshakes also report requested cadence and `exact` or
 Browser views are compressed-only, including migration of old locally saved
 raw selections. Permanent preview panels show waiting/paused/disconnected state.
 Outputs prepares application recipes for numeric/raw products, encoded frames,
-or both; it creates no browser data demand. Only visible Live view or an open
-calibration preview requests encoded pictures. Pausing, leaving the preview,
-hiding the tab, scrolling the panel out of view, collapsing calibration or
+or both; it creates no browser data demand. Only a visible Monitor or Calibrate
+preview requests encoded pictures. Pausing, leaving the preview,
+hiding the tab, scrolling the panel out of view or
 closing the page releases its demand.
 The shared encoder can remain active for independent application consumers.
 Saving an encoder configuration does not create a consumer. JPEG with both

@@ -60,3 +60,8 @@ for(const keyframe_interval of [1,30,600])assert.equal(D.validate('encoding',{..
 for(const keyframe_interval of [0,1.5,601])assert(D.validate('encoding',{...configs.encoding,codec:'jpeg',keyframe_interval}).has('streamKeyframes'));
 assert(D.validate('encoding',{...configs.encoding,codec:'h264',mode:'both',keyframe_interval:30}).has('streamKeyframes'));
 assert.equal(D.validate('encoding',{...configs.encoding,codec:'h264',mode:'raw',keyframe_interval:30}).size,0,'inactive H264 matches native configuration validation');
+// Health telemetry provision: Raspberry Pi get_throttled bitmask.
+assert.equal(D.throttleState(undefined),null);assert.equal(D.throttleState(-1),null);
+assert.deepEqual(D.throttleState(0),{now:[],sinceBoot:[],label:'None'});
+assert.deepEqual(D.throttleState(0x50005),{now:['under-voltage','throttled'],sinceBoot:['under-voltage','throttled'],label:'under-voltage, throttled'});
+assert.equal(D.throttleState(0x80000).label,'Earlier: soft temperature limit');

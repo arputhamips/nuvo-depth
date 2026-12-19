@@ -194,9 +194,11 @@ of joining the most recently received messages.
 `latest_encoded()` returns one compressed frame; `encoded_frames(cadence_hz=5)`
 opens a persistent encoded stream and releases its demand when closed. These
 frames contain original JPEG or H.264 bytes and capture identity metadata.
-Encoded depth is mapped
-to 8-bit intensity over 0.2–12.2 m before compression; it is unsuitable for
-numeric measurement. Device encoder settings affect all preview consumers,
+Encoded depth and disparity are mapped to 8-bit codes before compression: code 0
+is invalid and codes 8–255 are linear (depth: 12.2 m and farther to 0.2 m and
+nearer). Frame metadata declares this as `value_mapping`,
+`value_unit`, `value_at_min_code` and `value_at_max_code`. The result is
+unsuitable for numeric measurement. Device encoder settings affect all preview consumers,
 while each data subscription selects its own products and cadence. The
 gateway's uncompressed-network toggle does not disable local socket delivery.
 

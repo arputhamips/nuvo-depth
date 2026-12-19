@@ -19,11 +19,11 @@ controls. Existing identity, calibration and native capture policy are preserved
    certificate against the trusted setup material before using the console.
 3. The console connects automatically. No browser password, setup code or
    owner-password setup is required, including on previously configured units.
-4. Check **Overview** for device health and calibration, then open **Live view**.
+4. Check the header for connection and calibration status, then use **Monitor**.
    With capture enabled, confirm advancing frames, the installed
    profile's dimensions, and no red health message. Pending calibration can
    intentionally leave capture disabled while the console is available.
-5. Use **Live view** for compressed visual checks. Under **Outputs**, generate an
+5. Use **Monitor** for compressed visual checks. Under **Outputs**, generate an
    application recipe for numeric/raw data, encoded images, or both. Numeric
    depth includes validity. Product dimensions can differ; associate encoded
    pictures and numeric frames by their full capture identity.
@@ -32,45 +32,50 @@ Use the sun/moon control in the header to select light or dark appearance. The
 choice is kept in that browser; without an explicit choice the console follows
 the operating-system color preference.
 
-Overview shows camera, depth-rate, compute-time, and calibration status.
-Expand its **Setup guide** for first-use checks. Browser views are compressed
-visualizations; obtain original depth and recordings through the SDK. The
+The header always shows the device name, software version, link, calibration
+hash and readiness, and connection state (`Live`, `Stale`, `Capture down`,
+`Offline`). While setup is incomplete, Monitor shows a one-line setup strip.
+Browser views are compressed visualizations; obtain original depth and
+recordings through the SDK. The
 [complete journey](https://docs.nuvohardware.com/vision-one/guide/getting-started)
 covers installation and the SDK route; use this versioned guide for beta 9
 console navigation.
 
 ## Console navigation
 
-The desktop sidebar contains four pages. On narrow screens it becomes compact
-navigation above the page. Opening the console without a page link lands on
-Overview; existing links to Live view and individual settings still work.
+Four tabs sit in the header; on narrow screens they move to a second row.
+Opening the console without a page link lands on Monitor. Links to the former
+Overview, Live view, Device and individual settings sections still resolve.
 
 | Page | Purpose | Scope |
 | --- | --- | --- |
-| Overview | Device health, applied configuration, calibration, performance and setup guidance | Health monitoring only; starts no product stream |
-| Live view | Compressed preview in a permanent panel, pause/resume, camera/exposure controls and depth profile with advanced matcher tuning | Preview demand is local; camera, matcher and shared encoder settings affect the device |
-| Outputs | Choose numeric/raw and encoded products, rates and application connection; manage raw-data delivery permissions | Preparing a recipe starts no stream; delivery permissions are device-wide |
-| Device | Calibration, diagnostics, updates and advanced shared preview encoder settings | Device-wide |
+| Monitor | Preview with view buttons, settings rail (This view, then device capture, depth profile and matcher), signal strip | Preview rate, row guides and colour map are local; view buttons and rail settings below “Device — all clients” affect the device |
+| Calibrate | Positioning preview, calibration session, coverage, capture log, results and activation | Device-wide |
+| Outputs | Choose numeric/raw and encoded products, rates and application connection | Preparing a recipe starts no stream |
+| System | Software and updates, diagnostics, delivery permissions, shared picture quality and preview encoder | Device-wide |
 
 Profiles select a set of matcher parameters; they are not another output or
 stream. Advanced edits are reflected as Custom when they differ from a named
 profile. Applying camera, matcher or encoder settings changes the shared device;
-merely changing the viewer or drafting an output recipe does not.
+merely changing the viewer or drafting an output recipe does not. Changed rail
+rows are marked, and one apply bar at the bottom of the rail applies Capture
+and Matcher changes together; each section then reports the device
+confirmation.
 
-The Overview performance monitor's **Analysis target** compares compute time with a
-frame budget. It does not change capture, matcher or delivery rates. Collapse
-advanced controls without losing pending edits. Apply and Discard actions are
-kept with their corresponding form and scope.
+The signal strip's **Analysis target** compares compute time with a frame
+budget. It does not change capture, matcher or delivery rates. The strip also
+shows depth rate, left/right exposure, sensor sequence gaps and, when the
+runtime reports them, SoC temperature and throttling.
 
-Leaving a visible preview releases this browser's encoded demand. Overview and
-Outputs start no image stream. A hidden tab, off-screen panel, closed page, paused preview or
-collapsed calibration preview likewise requests no encoding. Other application
+Leaving a visible preview releases this browser's encoded demand. Outputs and
+System start no image stream. A hidden tab, off-screen preview, closed page or
+paused preview likewise requests no encoding. Other application
 subscribers remain independent. Performance shows the work requested by active
 consumers; it can be idle when no consumer needs depth or encoded images.
 
 ## Image pipeline status
 
-Use **Live view** for camera/depth settings and **Outputs** to choose what a
+Use **Monitor** for camera/depth settings and **Outputs** to choose what a
 consumer receives. The console uses the shared device settings and frame codec;
 it does not create a separate pipeline for each navigation page.
 
@@ -97,8 +102,8 @@ low-texture scanline failures as completely as HH. **Fast diagnostic** uses
 It can produce long horizontal streaks and gives up nominal near range below about
 0.688 m with the current provisional beta 5 seed. This is a theoretical search
 bound, not a measured usable range. Use **Wide search** only when near geometry needs disparities
-from 96 to 127; it costs more CPU. Advanced matcher controls under **Live view**
-expose the parameters and the SGBM/StereoBM switch.
+from 96 to 127; it costs more CPU. The Matcher section of the **Monitor** rail
+exposes the parameters and the SGBM/StereoBM switch.
 
 Every profile is an unqualified candidate. The retained Pi Quality/HH run
 measured 2.84 depth frames/s at a 60 Hz capture target; the configured trigger
@@ -128,8 +133,11 @@ numeric application outputs request matching only at their own cadence. Encoder 
 are ceilings and cannot increase the selected source's throughput.
 
 **Depth preview** and **Disparity preview** are 8-bit visualizations followed by
-lossy compression. The encoded depth display maps 0.2–12.2 m; it cannot recover
-the original float measurement. For measurements, request **Depth** plus
+lossy compression. Code 0 marks invalid pixels and codes 8–255 map the value
+linearly (depth: 12.2 m and farther to 0.2 m and nearer); the frame metadata
+declares this mapping. The browser colours these previews locally, draws
+invalid pixels as a hatch and shows a scale bar; it cannot recover the
+original float measurement. For measurements, request **Depth** plus
 **Validity** as uncompressed products. The browser bounds pending decode work,
 replaces waiting JPEGs with the latest frame, and retries interrupted
 WebSockets while temporarily polling. Routine skipped independent H.264 frames
@@ -392,7 +400,7 @@ Encoder, stereo, and exposure changes apply live. Transport-policy changes,
 including Wi-Fi permission, are provisional for 60 seconds and must be
 confirmed or rolled back. The same console connection remains available when
 WLAN raw products are disabled; compressed previews continue. Calibration is not part of the
-normal user flow. Trained operators use **Device → Calibration** for
+normal user flow. Trained operators use **Calibrate** for
 the separate [advanced calibration process](advanced-calibration.md). Its
 encoded view is only a positioning aid; synchronized unrectified ISP frames are
 captured and solved locally on the Pi.

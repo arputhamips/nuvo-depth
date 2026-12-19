@@ -21,11 +21,66 @@ function parseEncoded(buffer) {
 const canvasStates = new WeakMap();
 function prepareCanvas(canvas, width, height) {
   let state=canvasStates.get(canvas);
-  if(!state){state={context:canvas.getContext('2d')};canvasStates.set(canvas,state);}
+  if(!state){state={context:canvas.getContext('2d',{willReadFrequently:true})};canvasStates.set(canvas,state);}
   if(canvas.width!==width)canvas.width=width;
   if(canvas.height!==height)canvas.height=height;
   canvas.style.aspectRatio=`${width} / ${height}`;
   return state;
 }
-return Object.freeze({parseEncoded,prepareCanvas});
+// Depth and disparity previews carry 8-bit codes. Runtimes that declare
+// value_mapping reserve code 0 for invalid pixels and map 8..255 linearly.
+const VALUE_MAPPING='invalid0_linear8_255',MIN_CODE=8,MAX_CODE=255,INVALID_BELOW=4;
+function previewValueMapping(metadata){
+  if(!metadata||!['depth','disparity'].includes(metadata.source))return null;
+  if(metadata.value_mapping!==VALUE_MAPPING)return {declared:false,unit:metadata.source==='depth'?'m':'px'};
+  const low=Number(metadata.value_at_min_code),high=Number(metadata.value_at_max_code);
+  if(!Number.isFinite(low)||!Number.isFinite(high)||low===high)return {declared:false,unit:metadata.source==='depth'?'m':'px'};
+  return {declared:true,unit:metadata.value_unit==='m'?'m':'px',low,high};
+}
+// Polynomial fits of matplotlib's viridis and inferno (perceptually uniform).
+const COLOUR_FITS={
+  viridis:[[0.2777273272234177,0.005407344544966578,0.3340998053353061],[0.1050930431085774,1.404613529898575,1.384590162594685],[-0.3308618287255563,0.214847559468213,0.09509516302823659],[-4.634230498983486,-5.799100973351585,-19.33244095627987],[6.228269936347081,14.17993336680509,56.69055260068105],[4.776384997670288,-13.74514537774601,-65.35303263337234],[-5.435455855934631,4.645852612178535,26.3124352495832]],
+  inferno:[[0.0002189403691192265,0.001651004631001012,-0.01948089843709184],[0.1065134194856116,0.5639564367884091,3.932712388889277],[11.60249308247187,-3.972853965665698,-15.9423941062914],[-41.70399613139459,17.43639888205313,44.35414519872813],[77.162935699427,-33.40235894210092,-81.80730925738993],[-71.31942824499214,32.62606426397723,73.20951985803202],[25.13112622477341,-12.24266895238567,-23.07032500287172]]
+};
+const lutCache=new Map();
+function colourLut(name){
+  const key=COLOUR_FITS[name]?name:'grey';
+  if(lutCache.has(key))return lutCache.get(key);
+  const lut=new Uint8ClampedArray(256*3);
+  for(let index=0;index<256;index++){
+    const t=index/255;
+    for(let channel=0;channel<3;channel++){
+      if(key==='grey'){lut[index*3+channel]=index;continue;}
+      const c=COLOUR_FITS[key];let value=c[6][channel];
+      for(let order=5;order>=0;order--)value=c[order][channel]+t*value;
+      lut[index*3+channel]=Math.round(255*Math.min(1,Math.max(0,value)));
+    }
+  }
+  lutCache.set(key,lut);return lut;
+}
+// Position on the colour ramp (0 = minimum valid code, 1 = maximum) or -1 for invalid.
+function codePosition(code,declared){
+  if(!declared)return code/255;
+  if(code<INVALID_BELOW)return -1;
+  return Math.min(1,Math.max(0,(code-MIN_CODE)/(MAX_CODE-MIN_CODE)));
+}
+function colourise(image,name,mapping){
+  const lut=colourLut(name),data=image.data,width=image.width,declared=!!mapping?.declared;
+  for(let pixel=0,offset=0;offset<data.length;pixel++,offset+=4){
+    const position=codePosition(data[offset],declared);
+    if(position<0){
+      const x=pixel%width,y=(pixel-x)/width,shade=((x+y)>>2)&1?38:23;
+      data[offset]=shade;data[offset+1]=shade+2;data[offset+2]=shade+6;continue;
+    }
+    const entry=Math.round(position*255)*3;
+    data[offset]=lut[entry];data[offset+1]=lut[entry+1];data[offset+2]=lut[entry+2];
+  }
+  return image;
+}
+// Fraction from the bottom of the scale bar for a measurement value.
+function valueFraction(value,mapping){
+  if(!mapping?.declared)return null;
+  return (value-mapping.low)/(mapping.high-mapping.low);
+}
+return Object.freeze({parseEncoded,prepareCanvas,previewValueMapping,colourLut,codePosition,colourise,valueFraction});
 });

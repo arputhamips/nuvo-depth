@@ -17,21 +17,22 @@ const update=value=>fs.writeFileSync(local(manifest.control_file),JSON.stringify
   const open=async section=>{await page.goto(manifest.origin+'/#'+section);};
   try{
     update({state:'preview_enabled',run:2,gateway_restart:0,transport_off:false});
-    await page.goto(manifest.origin);await page.waitForFunction(()=>document.querySelector('#connection').textContent==='Connected');
+    await page.goto(manifest.origin);await page.waitForFunction(()=>document.querySelector('#connection').textContent==='Live');
     assert.match(await page.textContent('#fixtureBanner'),/TEST FIXTURE/);
     const nativeCapabilities=await get('/api/v1/capabilities');assert.equal(nativeCapabilities.paired_stream.supported,true);assert.equal(nativeCapabilities.paired_stream.protocol,'NVP1');
     for(const name of ['raw_products_permitted','encoded_products_permitted'])assert.equal(typeof nativeCapabilities.connection[name],'boolean');
     checks.push('native paired capability and separate raw/encoded permissions');
-    assert.deepEqual(await page.locator('nav [data-page]').evaluateAll(items=>items.map(item=>item.dataset.page)),['overview','viewer','network','device']);
-    assert.equal(await page.locator('.page.active').getAttribute('id'),'overview');
-    assert(await page.isVisible('#cameraState'));assert(await page.isVisible('#overview .setup-guide > summary'));
-    assert(await page.evaluate(()=>{const nav=document.querySelector('nav').getBoundingClientRect(),main=document.querySelector('.page.active').getBoundingClientRect();return nav.height>nav.width&&main.left>=nav.right-1}));
+    assert.deepEqual(await page.locator('nav [data-page]').evaluateAll(items=>items.map(item=>item.dataset.page)),['monitor','calibrate','outputs','system']);
+    assert.equal(await page.locator('.page.active').getAttribute('id'),'monitor');
+    assert(await page.isVisible('#performanceMonitor'));assert(await page.isVisible('#inspector'));
+    assert(await page.evaluate(()=>{const header=document.querySelector('header').getBoundingClientRect(),nav=document.querySelector('nav').getBoundingClientRect();return nav.top>=header.top&&nav.bottom<=header.bottom+1}));
+    await open('outputs');
     await page.waitForFunction(async()=>{const h=await(await fetch('/api/v1/health')).json();return h.raw_product_demand===0&&h.preview_demand_cadence_hz===0});
-    await page.screenshot({path:path.join(out,'real-gateway-overview.png')});
-    checks.push('Overview landing and desktop sidebar','Overview has zero native raw and preview demand');
+    await page.screenshot({path:path.join(out,'real-gateway-outputs.png')});
+    checks.push('Monitor landing and header tabs','Outputs has zero native raw and preview demand');
     const rawAttempts=[];page.on('request',request=>{if(new URL(request.url()).pathname==='/api/v1/frame/latest')rawAttempts.push(request.url())});page.on('websocket',socket=>{if(new URL(socket.url()).pathname==='/api/v1/stream')rawAttempts.push(socket.url())});
     await page.evaluate(()=>localStorage.setItem('nuvo-output-selection',JSON.stringify({enabled:true,products:['depth','validity'],cadence_hz:30,delivery:'auto',preview:true,preview_cadence_hz:30})));
-    await open('viewer');await page.reload();
+    await open('monitor');await page.reload();
     await page.waitForFunction(()=>encodedSocket?.readyState===WebSocket.OPEN&&document.querySelector('#viewerReceiving').textContent.includes('JPEG'));
     assert(await page.isVisible('#viewerPicture'));assert.equal(await page.locator('#pixelInspector').count(),0);
     await page.waitForFunction(async()=>{const h=await(await fetch('/api/v1/health')).json();return h.raw_product_demand===0&&h.preview_demand_cadence_hz>0&&h.encoding_active});
@@ -41,12 +42,12 @@ const update=value=>fs.writeFileSync(local(manifest.control_file),JSON.stringify
     await page.click('#viewerPause');await page.waitForFunction(async()=>{const h=await(await fetch('/api/v1/health')).json();return h.preview_demand_cadence_hz===0&&!h.encoding_active});
     assert(await page.isVisible('#encodedCanvas'));assert.match(await page.textContent('#encodedEmptyState'),/Paused/);
     await page.click('#viewerPause');await page.waitForFunction(()=>encodedSocket?.readyState===WebSocket.OPEN);
-    const peer=await context.newPage();await peer.goto(manifest.origin+'/#viewer');await peer.waitForFunction(()=>encodedSocket?.readyState===WebSocket.OPEN);
+    const peer=await context.newPage();await peer.goto(manifest.origin+'/#monitor');await peer.waitForFunction(()=>encodedSocket?.readyState===WebSocket.OPEN);
     await page.click('#viewerPause');await page.waitForFunction(()=>document.querySelector('#sharedEncoderActivity').textContent.includes('active'));
     assert((await get('/api/v1/health')).preview_demand_cadence_hz>0,'another encoded client remains active after this browser pauses');
     await peer.close();await page.waitForFunction(async()=>{const h=await(await fetch('/api/v1/health')).json();return h.preview_demand_cadence_hz===0&&!h.encoding_active});
     await page.click('#viewerPause');await page.waitForFunction(()=>encodedSocket?.readyState===WebSocket.OPEN);
-    await open('network');await page.waitForFunction(async()=>(await(await fetch('/api/v1/health')).json()).preview_demand_cadence_hz===0);
+    await open('outputs');await page.waitForFunction(async()=>(await(await fetch('/api/v1/health')).json()).preview_demand_cadence_hz===0);
     for(const [preset,names,rate] of [['stereo',['left_rectified','right_rectified','disparity','validity'],'1'],['camera',['left_mono'],'5'],['depth',['depth','validity'],'2']]){
       await task(preset);assert.equal(await page.inputValue('#outputCadence'),rate);assert.deepEqual(await page.locator('[name="outputProduct"]:checked').evaluateAll(items=>items.map(item=>item.value)),names);
     }
@@ -65,6 +66,7 @@ const update=value=>fs.writeFileSync(local(manifest.control_file),JSON.stringify
     assert.deepEqual(Object.keys(transportBefore.paths).sort(),['ethernet','usb_device','wifi']);
     assert(Object.values(transportBefore.paths).every(path=>path.interfaces.every(iface=>iface.addresses.every(address=>typeof address.scope_required==='boolean'))),'discovered addresses must declare whether the client needs an IPv6 scope');
     assert(Object.values(transportBefore.paths).every(path=>path.interfaces.every(iface=>iface.addresses.every(address=>!address.gateway_listening))),'loopback-only fixture must not advertise physical addresses as listening');
+    await open('system');await page.waitForFunction(async()=>(await(await fetch('/api/v1/health')).json()).preview_demand_cadence_hz===0);
     await page.waitForFunction(()=>!document.querySelector('#wifiEnabled').disabled);
     const beforeWifi=(await get('/api/v1/health')).preview_demand_cadence_hz;
     await page.locator('#wifiEnabled').setChecked(!transportBefore.wifi_enabled);await page.click('#wifiApply');
@@ -74,7 +76,7 @@ const update=value=>fs.writeFileSync(local(manifest.control_file),JSON.stringify
     assert.equal((await get('/api/v1/transport')).wifi_enabled,!transportBefore.wifi_enabled);
     assert.equal(await page.evaluate(()=>JSON.stringify(outputSettings)),selection);
     assert.deepEqual(await get('/api/v1/encoding'),encodingBefore);
-    await page.reload();await page.waitForFunction(()=>document.querySelector('#connection').textContent==='Connected');
+    await page.reload();await page.waitForFunction(()=>document.querySelector('#connection').textContent==='Live');
     await page.waitForFunction(()=>!document.querySelector('#wifiConfirm').hidden);
     assert.match(await page.textContent('#deliveryTransactionState'),/provisional|pending/i,'a provisional device policy remains visible after reload');
     await page.click('#wifiConfirm');await page.waitForFunction(()=>document.querySelector('#wifiConfirm').hidden);
@@ -99,21 +101,22 @@ const update=value=>fs.writeFileSync(local(manifest.control_file),JSON.stringify
     assert.deepEqual(await get('/api/v1/encoding'),encodingBefore);
     assert.equal(await page.evaluate(()=>JSON.stringify(outputSettings)),selection);
     checks.push('actual listener and camera-side connection are reported','wired policy preserves configured Wi-Fi permission and its separate draft');
-    await open('viewer');await page.waitForFunction(()=>encodedSocket?.readyState===WebSocket.OPEN);
+    await open('monitor');await page.waitForFunction(()=>encodedSocket?.readyState===WebSocket.OPEN);
     update({state:'preview_enabled',run:2,gateway_restart:0,transport_off:true});
     await page.waitForFunction(async()=>(await(await fetch('/api/v1/transport')).json()).preference==='off');await page.evaluate(()=>refreshCapabilities());
-    await page.waitForFunction(()=>encodedSocket===null);assert.doesNotMatch(await page.textContent('#viewerReceiving'),/^Receiving:/);assert.equal(await page.textContent('#connection'),'Connected');
+    await page.waitForFunction(()=>encodedSocket===null);assert.doesNotMatch(await page.textContent('#viewerReceiving'),/^Receiving:/);assert.equal(await page.textContent('#connection'),'Live');
     update({state:'preview_enabled',run:2,gateway_restart:0,transport_off:false});
     await page.waitForFunction(async()=>(await(await fetch('/api/v1/transport')).json()).preference!=='off');await page.evaluate(()=>refreshCapabilities());
     await page.waitForFunction(()=>encodedSocket?.readyState===WebSocket.OPEN);
     checks.push('master Off blocks preview but leaves console accessible','WLAN raw permission independent of encoder','pending transaction survives reload');
-    await open('network');
+    await open('outputs');
     const recipeSelection=await page.evaluate(()=>JSON.stringify(outputSettings));
     await page.check('[name="outputPath"][value="ethernet"]');assert(await page.isDisabled('#outputApply'),'loopback-only gateway cannot generate a physical endpoint recipe');
     assert.equal(await page.locator('#outputPathAddress option[value]:not([value=""])').count(),0);
     await page.evaluate(()=>refreshCapabilities());assert(await page.isDisabled('#outputApply'));assert.equal(await page.evaluate(()=>JSON.stringify(outputSettings)),recipeSelection);
     assert.deepEqual(await get('/api/v1/encoding'),encodingBefore);checks.push('unavailable application paths have no subscription or encoder side effects');
 
+    await open('system');
     const compact=encodingBefore.codec==='jpeg'?encodingBefore.jpeg_quality!==45:encodingBefore.bitrate_bps!==1000000;
     await page.selectOption('#pictureQuality',compact?'compact':'balanced');
     const desiredQuality=encodingBefore.codec==='jpeg'?(compact?45:70):(compact?1000000:4000000);
@@ -130,16 +133,16 @@ const update=value=>fs.writeFileSync(local(manifest.control_file),JSON.stringify
     await open('streaming');assert.match(await page.textContent('#encodingForm'),/Global pause affects every encoded client/);
     await page.uncheck('#streamEncoderEnabled');
     const savedPause=page.waitForResponse(response=>response.url().endsWith('/api/v1/encoding')&&response.request().method()==='POST');await page.locator('#encodingForm button[type="submit"]').click();assert.equal((await savedPause).status(),202);
-    assert.equal((await get('/api/v1/encoding')).mode,'raw');await open('viewer');assert(await page.isVisible('#encodedCanvas'));assert.match(await page.textContent('#encodedEmptyState'),/paused globally/);
+    assert.equal((await get('/api/v1/encoding')).mode,'raw');await open('monitor');assert(await page.isVisible('#encodedCanvas'));assert.match(await page.textContent('#encodedEmptyState'),/paused globally/);
     await open('streaming');await page.check('#streamEncoderEnabled');
     const savedResume=page.waitForResponse(response=>response.url().endsWith('/api/v1/encoding')&&response.request().method()==='POST');await page.locator('#encodingForm button[type="submit"]').click();assert.equal((await savedResume).status(),202);
-    assert.equal((await get('/api/v1/encoding')).mode,'both');await open('viewer');await page.waitForFunction(()=>document.querySelector('#viewerReceiving').textContent.includes('JPEG'));
+    assert.equal((await get('/api/v1/encoding')).mode,'both');await open('monitor');await page.waitForFunction(()=>document.querySelector('#viewerReceiving').textContent.includes('JPEG'));
     await open('calibration');await page.locator('#calibrationCanvas').scrollIntoViewIfNeeded();await page.waitForFunction(()=>document.querySelector('#calibrationCanvas').closest('.sample-canvas').classList.contains('live'));
     assert(await page.isVisible('#calibrationCanvas'));await open('streaming');await page.waitForFunction(async()=>encodedSocket===null&&(await(await fetch('/api/v1/health')).json()).preview_demand_cadence_hz===0);
     await open('calibration');await page.locator('#calibrationCanvas').scrollIntoViewIfNeeded();await page.waitForFunction(()=>encodedSocket?.readyState===WebSocket.OPEN);checks.push('offscreen open calibration releases native preview demand');
     await page.click('#calibrationPause');await page.waitForFunction(async()=>(await(await fetch('/api/v1/health')).json()).preview_demand_cadence_hz===0);
-    await page.click('#calibrationPause');await page.waitForFunction(()=>encodedSocket?.readyState===WebSocket.OPEN);await page.locator('#calibration > summary').click();await page.waitForFunction(async()=>(await(await fetch('/api/v1/health')).json()).preview_demand_cadence_hz===0);
-    checks.push('global encoder pause explicitly maps to raw and resume to both','calibration rectangle visible before session','calibration pause and collapse release native demand');
+    await page.click('#calibrationPause');await page.waitForFunction(()=>encodedSocket?.readyState===WebSocket.OPEN);await open('outputs');await page.waitForFunction(async()=>(await(await fetch('/api/v1/health')).json()).preview_demand_cadence_hz===0);
+    checks.push('global encoder pause explicitly maps to raw and resume to both','calibration rectangle visible before session','calibration pause and leaving Calibrate release native demand');
 
     await open('diagnostics');
     await page.waitForFunction(()=>!document.querySelector('#downloadDiagnostics').disabled);
@@ -154,20 +157,21 @@ const update=value=>fs.writeFileSync(local(manifest.control_file),JSON.stringify
       update({state,run:2,gateway_restart:0});
       await page.waitForFunction(label=>document.querySelector('#calibrationState').textContent===label,label);
     }
-    await open('viewer');
+    await open('monitor');
     await page.waitForFunction(()=>!document.querySelector('#depthProfileChoice').disabled);
     await page.selectOption('#depthProfileChoice','fast');
-    assert.match(await page.textContent('#depthProfileState'),/Pending matcher changes/);
+    assert.match(await page.textContent('#depthProfileState'),/Pending/);
+    assert.match(await page.textContent('#applyPending'),/Matcher/);
     await open('algorithm');
     await page.locator('#blockSize').fill('7');
     assert.equal(await page.inputValue('#depthProfileChoice'),'custom','a manual matcher edit must immediately stop claiming a named profile');
-    assert.match(await page.textContent('#depthProfileState'),/Pending matcher changes.*Custom/);
-    await open('overview');
+    assert.match(await page.textContent('#depthProfileState'),/Pending.*Custom/);
+    await open('outputs');
     await page.waitForFunction(async()=>{const h=await(await fetch('/api/v1/health')).json();return h.raw_product_demand===0&&h.preview_demand_cadence_hz===0});
     await open('algorithm');
-    assert.equal(await page.inputValue('#blockSize'),'7','Overview navigation preserves unapplied matcher edits');
-    assert.match(await page.textContent('#depthProfileState'),/Pending matcher changes.*Custom/);
-    checks.push('manual matcher edits immediately show pending Custom','Overview releases native product demand and preserves matcher drafts');
+    assert.equal(await page.inputValue('#blockSize'),'7','navigation preserves unapplied matcher edits');
+    assert.match(await page.textContent('#depthProfileState'),/Pending.*Custom/);
+    checks.push('manual matcher edits immediately show pending Custom','Outputs releases native product demand and navigation preserves matcher drafts');
     const current=await page.evaluate(async()=>{const response=await fetch('/api/v1/stereo',{credentials:'same-origin'});return {configuration:await response.json(),etag:response.headers.get('ETag')};}),configuration=current.configuration;
     configuration.uniqueness_ratio=(configuration.uniqueness_ratio+1)%20;
     const changed=await page.evaluate(async({configuration,etag})=>(await fetch('/api/v1/stereo',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-Nuvo-CSRF':csrf,'If-Match':etag},body:JSON.stringify(configuration)})).status,{configuration,etag:current.etag});
@@ -176,14 +180,14 @@ const update=value=>fs.writeFileSync(local(manifest.control_file),JSON.stringify
     await page.waitForFunction(()=>document.querySelector('#algorithmError').textContent.length>0);
     assert.equal(await page.inputValue('#blockSize'),'7');
     update({state:'preview_enabled',run:3,gateway_restart:1});
-    await page.waitForTimeout(1000);await page.reload();await page.waitForFunction(()=>document.querySelector('#connection').textContent==='Connected');
+    await page.waitForTimeout(1000);await page.reload();await page.waitForFunction(()=>document.querySelector('#connection').textContent==='Live');
     for(const width of [320,390])for(const theme of ['light','dark']){
       await page.evaluate(theme=>applyTheme(theme,false),theme);await page.setViewportSize({width,height:844});
       await open('diagnostics');await page.waitForFunction(()=>!document.querySelector('#downloadDiagnostics').disabled);
       await page.keyboard.press('Tab');assert.notEqual(await page.evaluate(()=>document.activeElement.tagName),'BODY');
-      for(const destination of ['overview','viewer','network','device']){
+      for(const destination of ['monitor','calibrate','outputs','system']){
         await page.click(`nav [data-page="${destination}"]`);
-        await page.waitForFunction(destination=>{const h=document.querySelector('#'+destination+' h1').getBoundingClientRect(),nav=document.querySelector('nav').getBoundingClientRect();return h.top>=nav.bottom-1&&h.bottom<innerHeight;},destination);
+        await page.waitForFunction(destination=>{const top=document.querySelector('#'+destination).getBoundingClientRect().top,header=document.querySelector('header').getBoundingClientRect();return top>=header.bottom-1&&top<innerHeight;},destination);
         assert(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+2),`${destination} must fit ${width}px in ${theme}`);
         await page.screenshot({path:path.join(out,`${destination}-${width}-${theme}.png`),fullPage:false});
       }
