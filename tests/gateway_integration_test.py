@@ -577,7 +577,10 @@ class GatewayIntegrationTest(unittest.TestCase):
             "--encoded-file",str(root/"encoded.nve"),"--encoding-config-file",str(cls.config_root/"encoding.json"),
             "--stereo-control-file",str(cls.config_root/"stereo.json"),
             "--exposure-control-file",str(cls.config_root/"exposure.json"),
-            "--transport-file",str(cls.config_root/"transport.json"),"--system-agent-socket",str(root/"agent.sock"),"--engineering-interface","lo"],
+            "--transport-file",str(cls.config_root/"transport.json"),
+            "--calibration-state-root",str(root/"var/lib/nuvo-depth"),
+            "--calibration-tool",str(Path(__file__).parents[1]/"tools/calibration/nuvo_calibration.py"),
+            "--system-agent-socket",str(root/"agent.sock"),"--engineering-interface","lo"],
             stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
         context=ssl.create_default_context(); context.check_hostname=False; context.verify_mode=ssl.CERT_NONE
         cls.cookies=http.cookiejar.CookieJar()
@@ -807,7 +810,7 @@ class GatewayIntegrationTest(unittest.TestCase):
         self.assertEqual(capabilities["connection"]["kind"], "loopback")
         self.assertFalse(capabilities["connection"]["budget_is_measured_capacity"])
         self.assertEqual(len(capabilities["products"]), 14)
-        expected_encoded_sources = {kind for kind, _, _ in PRODUCTS} - {"confidence", "validity"} | {"left_color", "right_color"}
+        expected_encoded_sources = {kind for kind, _, _ in PRODUCTS} - {"confidence", "validity"} | {"left_color", "right_color", "raw_stereo"}
         self.assertEqual(set(capabilities["encoded_sources"]), expected_encoded_sources)
         for source in capabilities["encoded_sources"]:
             self.agent.module.validate_encoding({**self.encoding, "source": source})
@@ -1833,6 +1836,61 @@ class GatewayIntegrationTest(unittest.TestCase):
             with self.assertRaisesRegex(ConnectionError, "400"):
                 with _FrameStream(client, "/api/v1/stream" + query):
                     self.fail("invalid subscription upgraded successfully")
+
+    def test_calibration_live_detect_endpoint_and_raw_stereo_encoding(self):
+        # Unauthenticated calls must be rejected.
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            self.open("/api/v1/calibration/detect?session=" + "a" * 32)
+        self.assertEqual(denied.exception.code, 401)
+        headers = {"Authorization": f"Bearer {self.token}"}
+        # Unknown session returns 400 with structured error.
+        with self.assertRaises(urllib.error.HTTPError) as missing:
+            self.open("/api/v1/calibration/detect?session=" + "b" * 32, headers=headers)
+        self.assertEqual(missing.exception.code, 400)
+        missing_body = json.loads(missing.exception.read().decode("utf-8"))
+        self.assertEqual(missing_body.get("code"), "session_not_found")
+        # Create a real calibration session and query live detection over SOCK_SEQPACKET.
+        calib_path = Path(__file__).parents[1] / "tools/calibration/nuvo_calibration.py"
+        spec = importlib.util.spec_from_file_location("nuvo_calib_gateway_test", calib_path)
+        calib = importlib.util.module_from_spec(spec); spec.loader.exec_module(calib)
+        state_root = Path(self.temporary.name) / "var/lib/nuvo-depth"
+        config = {
+            "schema_version": 1,
+            "identity": {"unit_id": "test-unit", "left_camera_id": "left", "right_camera_id": "right"},
+            "profile": {"preset_id": "test", "sensor_mode": "mode", "image_width": 128,
+                        "image_height": 96, "frame_rates_hz": [60], "baseline_m": 0.1},
+            "target": {"type": "charuco", "squares_x": 7, "squares_y": 5, "square_m": 0.03,
+                       "marker_m": 0.015, "dictionary": "DICT_5X5_100"},
+            "thresholds": {"minimum_pairs": 12, "minimum_shared_corners": 6, "maximum_rms_px": 1.5,
+                           "maximum_epipolar_p95_px": 1.0, "baseline_tolerance_m": 0.02, "minimum_coverage": 0.1},
+        }
+        created = calib.create_web_session(state_root, config)
+        session_id = created["session_id"]
+        previous = self.local.parameters
+        try:
+            self.local.publish(88, run=2, configuration_epoch=1, width=128, height=96)
+            with self.open(f"/api/v1/calibration/detect?session={session_id}", headers=headers) as response:
+                self.assertEqual(response.status, 200)
+                body = json.load(response)
+            self.assertEqual(body["status"], "ok")
+            result = body["result"]
+            self.assertEqual(result["session_id"], session_id)
+            self.assertEqual(result["capture_sequence"], 88)
+            self.assertEqual(result["width"], 128)
+            self.assertEqual(result["height"], 96)
+            self.assertEqual(result["common_corners"], 0)
+            self.assertFalse(result["ready_to_capture"])
+            self.assertEqual(result["left_corners"], [])
+            self.assertEqual(result["right_corners"], [])
+            # Verify raw_stereo encoding metadata passes gateway verification.
+            self.assertEqual(self.agent.module.validate_encoding({**self.encoding, "source": "raw_stereo"})["source"], "raw_stereo")
+        finally:
+            self.local.publish(*previous)
+        # Worker releases its data.sock subscription after its 2s idle window.
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline and self.local.demand() != (0, 0, 0):
+            time.sleep(.05)
+        self.assertEqual(self.local.demand(), (0, 0, 0))
 
     def test_stream_unqualified_interface_rejects_exact_subscription(self):
         # A second gateway has no engineering-interface override and cannot

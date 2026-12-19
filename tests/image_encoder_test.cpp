@@ -308,7 +308,8 @@ void test_independent_capture_sources() {
   for (const auto source : {Source::kLeftRectified, Source::kRightRectified,
       Source::kLeftColor, Source::kRightColor, Source::kLeftMono, Source::kRightMono,
       Source::kLeftRgb, Source::kRightRgb, Source::kLeftRectifiedRgb,
-      Source::kRightRectifiedRgb, Source::kRectifiedStereo, Source::kRectifiedStereoRgb}) {
+      Source::kRightRectifiedRgb, Source::kRectifiedStereo, Source::kRectifiedStereoRgb,
+      Source::kRawStereo}) {
     depthd::encoding::Configuration config;
     config.codec = depthd::encoding::Codec::kJpeg;
     config.source = source;
@@ -350,10 +351,19 @@ void test_independent_capture_sources() {
     require(encoder.submit_capture(next, reader) == depthd::encoding::SubmitResult::kCadenceLimited,
             "preview cadence copied an early capture");
     encoder.stop();
-    const bool stereo = source == Source::kRectifiedStereo || source == Source::kRectifiedStereoRgb;
+    const bool stereo = source == Source::kRectifiedStereo ||
+        source == Source::kRectifiedStereoRgb || source == Source::kRawStereo;
     require(copies == (stereo ? 2U : 1U) && encoder.stats().image_copies == copies &&
                 encoder.stats().failures == 0U,
             "preview source copied an unselected camera or failed");
+    const bool rectified = source == Source::kLeftRectified ||
+        source == Source::kRightRectified || source == Source::kLeftRectifiedRgb ||
+        source == Source::kRightRectifiedRgb || source == Source::kRectifiedStereo ||
+        source == Source::kRectifiedStereoRgb;
+    require(rectified ? factories == 1U : factories == 0U,
+            "unrectified preview source unexpectedly constructed a rectifier");
+    require(depthd::encoding::raw_only_source(source) == !rectified,
+            "raw_only_source disagreed with image rectification requirement");
     const bool right = source == Source::kRightRectified || source == Source::kRightColor ||
         source == Source::kRightMono || source == Source::kRightRgb || source == Source::kRightRectifiedRgb;
     require(copied_roles.front() == (right ? depthd::CameraRole::kLogicalRight :
@@ -801,6 +811,62 @@ int main() {
     rejected_invalid_range = true;
   }
   require(rejected_invalid_range, "invalid disparity range was accepted");
+
+  // Depth previews reserve code 0 for invalid pixels and map 12.2 m and
+  // farther to the lowest valid code, so "invalid" and "far" remain distinct
+  // after lossy compression. The metadata declares the mapping.
+  auto depth_contrast = frame();
+  for (std::size_t y = 0; y < 48U; ++y) {
+    const auto value = y < 16U ? std::numeric_limits<float>::quiet_NaN()
+                       : y < 32U ? 20.0F
+                                 : 0.1F;
+    std::fill_n(depth_contrast->depth_m.begin() + y * 64U, 64U, value);
+  }
+  config.source = depthd::encoding::Source::kDepth;
+  for (const auto codec : {depthd::encoding::Codec::kJpeg,
+                           depthd::encoding::Codec::kH264}) {
+    config.codec = codec;
+    const auto encoded =
+        depthd::encoding::make_ffmpeg_encoder(config)->encode(*depth_contrast, 1U);
+    require(encoded.value_at_minimum_code == depthd::encoding::kDepthPreviewFarM &&
+                encoded.value_at_maximum_code == depthd::encoding::kDepthPreviewNearM,
+            "depth preview did not record its value mapping");
+    const auto raw = decoded_luma_samples(encoded);
+    // H.264 carries limited-range luma (16..235); browsers expand it back to
+    // full range before drawing. JPEG previews are full range.
+    std::array<int, 3> samples{};
+    for (std::size_t index = 0; index < samples.size(); ++index) {
+      samples[index] = codec == depthd::encoding::Codec::kH264
+          ? static_cast<int>(std::lround((raw[index] - 16) * 255.0 / 219.0))
+          : raw[index];
+    }
+    const auto detail = [&](const char* message) {
+      return std::string(message) + " (decoded " + std::to_string(samples[0]) + "/" +
+             std::to_string(samples[1]) + "/" + std::to_string(samples[2]) + ")";
+    };
+    require(samples[0] < 4, detail("invalid depth did not keep the reserved code").c_str());
+    require(samples[1] >= 4 && samples[1] <= 14,
+            detail("far depth collided with the invalid code").c_str());
+    require(samples[2] > 240, detail("near depth was not mapped to the top code").c_str());
+    const auto envelope = depthd::encoding::serialize(encoded);
+    const std::string json(reinterpret_cast<const char*>(envelope.data() +
+        depthd::encoding::kEncodedHeaderBytes), u32(envelope.data() + 8U));
+    require(json.find("\"value_mapping\":\"invalid0_linear8_255\"") != std::string::npos &&
+                json.find("\"value_unit\":\"m\"") != std::string::npos &&
+                json.find("\"value_at_min_code\":12.2,") != std::string::npos &&
+                json.find("\"value_at_max_code\":0.2}") != std::string::npos,
+            "depth preview metadata does not declare its value mapping");
+  }
+  config.source = depthd::encoding::Source::kDisparity;
+  contrast->metadata.disparity.accepted_max_disparity_px = 96.0F;
+  const auto disparity_envelope = depthd::encoding::serialize(
+      depthd::encoding::make_ffmpeg_encoder(config)->encode(*contrast, 1U));
+  const std::string disparity_json(reinterpret_cast<const char*>(
+      disparity_envelope.data() + depthd::encoding::kEncodedHeaderBytes),
+      u32(disparity_envelope.data() + 8U));
+  require(disparity_json.find("\"value_unit\":\"px\"") != std::string::npos &&
+              disparity_json.find("\"value_at_max_code\":96}") != std::string::npos,
+          "disparity preview metadata must declare pixel units and range");
   config.codec = depthd::encoding::Codec::kH264;
 
   // Native disparity/depth grids may be odd even though YUV420 is not.  The
@@ -839,6 +905,25 @@ int main() {
     const auto samples = decoded_center_yuv(encoded);
     require(samples[1] > 180 && samples[2] < 150,
             "rectified BGR/RGB encoder source discarded or swapped chroma");
+  }
+
+  // Raw side-by-side monochrome preview concatenates left and right mono planes
+  // directly without invoking rectification.
+  {
+    auto raw_pair = frame();
+    raw_pair->left_mono.assign(64U * 48U, 40U);
+    raw_pair->right_mono.assign(64U * 48U, 210U);
+    depthd::encoding::Configuration raw_config = config;
+    raw_config.codec = depthd::encoding::Codec::kJpeg;
+    raw_config.source = depthd::encoding::Source::kRawStereo;
+    const auto encoded =
+        depthd::encoding::make_ffmpeg_encoder(raw_config)->encode(*raw_pair, 1U);
+    require(encoded.width == 128U && encoded.height == 48U &&
+                encoded.source == depthd::encoding::Source::kRawStereo,
+            "raw_stereo did not produce side-by-side 2xW monochrome output");
+    require(depthd::encoding::raw_only_source(depthd::encoding::Source::kRawStereo) &&
+                !depthd::encoding::requires_depth(depthd::encoding::Source::kRawStereo),
+            "raw_stereo classification flags are wrong");
   }
 
   const auto root = std::filesystem::temp_directory_path() /

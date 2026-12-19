@@ -351,7 +351,7 @@ def validate_encoding(value: dict) -> dict:
     if value["schema_version"]!=1: raise ValueError("encoding schema_version must be 1")
     if value["mode"] not in {"raw","encoded","both"}: raise ValueError("invalid encoding mode")
     if value["codec"] not in {"h264","jpeg"}: raise ValueError("invalid encoding codec")
-    if value["source"] not in {"left_rectified","right_rectified","left_color","right_color","disparity","depth","left_mono","right_mono","left_rgb","right_rgb","left_rectified_rgb","right_rectified_rgb","rectified_stereo","rectified_stereo_rgb"}: raise ValueError("invalid encoding source")
+    if value["source"] not in {"left_rectified","right_rectified","left_color","right_color","disparity","depth","left_mono","right_mono","left_rgb","right_rgb","left_rectified_rgb","right_rectified_rgb","rectified_stereo","rectified_stereo_rgb","raw_stereo"}: raise ValueError("invalid encoding source")
     for name in ("width","height","cadence_hz","bitrate_bps","jpeg_quality","keyframe_interval","threads"):
         if isinstance(value[name],bool) or not isinstance(value[name],int): raise ValueError(f"encoding {name} must be an integer")
     width,height=value["width"],value["height"]
@@ -654,7 +654,7 @@ def parse() -> argparse.Namespace:
     configure_encoding.add_argument("--if-match")
     configure_encoding.add_argument("--mode",choices=["raw","encoded","both"],required=True)
     configure_encoding.add_argument("--codec",choices=["h264","jpeg"],required=True)
-    configure_encoding.add_argument("--source",choices=["left_rectified","right_rectified","left_color","right_color","disparity","depth","left_mono","right_mono","left_rgb","right_rgb","left_rectified_rgb","right_rectified_rgb","rectified_stereo","rectified_stereo_rgb"],required=True)
+    configure_encoding.add_argument("--source",choices=["left_rectified","right_rectified","left_color","right_color","disparity","depth","left_mono","right_mono","left_rgb","right_rgb","left_rectified_rgb","right_rectified_rgb","rectified_stereo","rectified_stereo_rgb","raw_stereo"],required=True)
     configure_encoding.add_argument("--width",type=int,required=True)
     configure_encoding.add_argument("--height",type=int,required=True)
     configure_encoding.add_argument("--cadence-hz",type=int,required=True)

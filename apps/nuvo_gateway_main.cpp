@@ -41,8 +41,10 @@
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "depthd/local_frame_server.hpp"
@@ -83,6 +85,7 @@ struct Arguments {
       "/etc/nuvo-depth/exposure.json"};
   std::filesystem::path transport_file{"/etc/nuvo-depth/transport.json"};
   std::filesystem::path calibration_state_root{"/var/lib/nuvo-depth"};
+  std::filesystem::path calibration_tool{"/usr/lib/nuvo-depth/nuvo-calibration"};
   std::filesystem::path system_agent_socket{
       "/run/nuvo-system-agent.sock"};
   std::size_t maximum_sessions{16U};
@@ -132,6 +135,7 @@ extern "C" void stop(int) { stopping.store(true); }
     else if (option == "--exposure-control-file") result.exposure_control_file = value;
     else if (option == "--transport-file") result.transport_file = value;
     else if (option == "--calibration-state-root") result.calibration_state_root = value;
+    else if (option == "--calibration-tool") result.calibration_tool = value;
     else if (option == "--system-agent-socket") result.system_agent_socket = value;
     else if (option == "--maximum-sessions") result.maximum_sessions = number(value, option);
     else if (option == "--qualification-file") result.qualification_file = value;
@@ -762,7 +766,7 @@ using FrameBytes = depthd::gateway::SerializedBytes;
   const auto source = metadata.get<std::string>("source");
   constexpr std::array sources{"left_rectified", "right_rectified", "left_color", "right_color",
       "left_mono", "right_mono", "left_rgb", "right_rgb", "left_rectified_rgb", "right_rectified_rgb",
-      "rectified_stereo", "rectified_stereo_rgb", "disparity", "depth"};
+      "rectified_stereo", "rectified_stereo_rgb", "raw_stereo", "disparity", "depth"};
   const auto codec = metadata.get<std::string>("codec"), mime = metadata.get<std::string>("mime_type");
   for (const auto* field : {"capture_epoch", "capture_sequence", "configuration_epoch"}) (void)positive(field);
   if (positive("schema_version") != 1U || positive("capture_clock") != 1U ||
@@ -1978,9 +1982,248 @@ void await_clients(const std::atomic_size_t& active) noexcept {
   }
 }
 
+class CalibrationDetectWorker {
+ public:
+  struct Reply {
+    http::status status{http::status::service_unavailable};
+    std::string body;
+  };
+
+  explicit CalibrationDetectWorker(const Arguments& options) : options_(options) {}
+  ~CalibrationDetectWorker() noexcept { stop(); }
+  CalibrationDetectWorker(const CalibrationDetectWorker&) = delete;
+  CalibrationDetectWorker& operator=(const CalibrationDetectWorker&) = delete;
+
+  void stop() noexcept {
+    std::lock_guard lock(mutex_);
+    stopped_ = true;
+    cleanup_locked();
+  }
+
+  [[nodiscard]] Reply detect(const std::string& session_id) {
+    std::lock_guard lock(mutex_);
+    if (stopped_) {
+      return {http::status::service_unavailable,
+              "{\"status\":\"error\",\"error\":\"gateway stopping\"}\n"};
+    }
+    if (options_.calibration_tool.empty() ||
+        ::access(options_.calibration_tool.c_str(), X_OK) != 0) {
+      return {http::status::not_implemented,
+              "{\"status\":\"error\",\"error\":\"calibration detection tool unavailable\"}\n"};
+    }
+    const std::string request = "{\"session_id\":\"" + session_id + "\"}\n";
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      if (!ensure_started_locked()) {
+        return {http::status::service_unavailable,
+                "{\"status\":\"error\",\"error\":\"failed to start calibration detection worker\"}\n"};
+      }
+      if (!write_all_locked(request, 2000)) {
+        cleanup_locked();
+        continue;
+      }
+      std::string line;
+      const auto read_state = read_line_locked(line, 3500, 256U * 1024U);
+      if (read_state == ReadState::kEof && attempt == 0) {
+        cleanup_locked();
+        continue;
+      }
+      if (read_state != ReadState::kOk || line.empty()) {
+        cleanup_locked();
+        return {http::status::service_unavailable,
+                "{\"status\":\"error\",\"error\":\"calibration detection timed out\"}\n"};
+      }
+      if (line.back() != '\n') line.push_back('\n');
+      http::status code = http::status::service_unavailable;
+      if (line.find("\"status\":\"ok\"") != std::string::npos) {
+        code = http::status::ok;
+      } else if (line.find("\"code\":\"session_not_found\"") != std::string::npos ||
+                 line.find("\"code\":\"invalid_session\"") != std::string::npos ||
+                 line.find("\"code\":\"invalid_request\"") != std::string::npos) {
+        code = http::status::bad_request;
+      }
+      return {code, std::move(line)};
+    }
+    return {http::status::service_unavailable,
+            "{\"status\":\"error\",\"error\":\"calibration detection worker unavailable\"}\n"};
+  }
+
+ private:
+  enum class ReadState { kOk, kEof, kError };
+
+  void cleanup_locked() noexcept {
+    if (to_child_ >= 0) {
+      ::close(to_child_);
+      to_child_ = -1;
+    }
+    if (from_child_ >= 0) {
+      ::close(from_child_);
+      from_child_ = -1;
+    }
+    if (pid_ > 0) {
+      int status = 0;
+      bool reaped = false;
+      for (int step = 0; step < 20; ++step) {
+        const pid_t result = ::waitpid(pid_, &status, WNOHANG);
+        if (result == pid_ || (result < 0 && errno == ECHILD)) {
+          reaped = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+      if (!reaped) {
+        (void)::kill(pid_, SIGTERM);
+        for (int step = 0; step < 20; ++step) {
+          const pid_t result = ::waitpid(pid_, &status, WNOHANG);
+          if (result == pid_ || (result < 0 && errno == ECHILD)) {
+            reaped = true;
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+      }
+      if (!reaped) {
+        (void)::kill(pid_, SIGKILL);
+        while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {}
+      }
+      pid_ = -1;
+    }
+  }
+
+  bool ensure_started_locked() noexcept {
+    if (pid_ > 0) {
+      int status = 0;
+      const pid_t state = ::waitpid(pid_, &status, WNOHANG);
+      if (state == 0) return true;
+      pid_ = -1;
+      cleanup_locked();
+    }
+    int in_pipe[2]{-1, -1};
+    int out_pipe[2]{-1, -1};
+    if (::pipe2(in_pipe, O_CLOEXEC) != 0) return false;
+    if (::pipe2(out_pipe, O_CLOEXEC) != 0) {
+      ::close(in_pipe[0]);
+      ::close(in_pipe[1]);
+      return false;
+    }
+    std::string tool = options_.calibration_tool.string();
+    std::string subcmd = "web-detect-worker";
+    std::string state_flag = "--state-root";
+    std::string state_val = options_.calibration_state_root.string();
+    std::string sock_flag = "--data-socket";
+    std::string sock_val = options_.data_socket.string();
+    std::string idle_flag = "--idle-timeout";
+    std::string idle_val = "15";
+    std::array<char*, 9> argv{
+        tool.data(), subcmd.data(), state_flag.data(), state_val.data(),
+        sock_flag.data(), sock_val.data(), idle_flag.data(), idle_val.data(),
+        nullptr};
+    const pid_t child = ::fork();
+    if (child < 0) {
+      ::close(in_pipe[0]);
+      ::close(in_pipe[1]);
+      ::close(out_pipe[0]);
+      ::close(out_pipe[1]);
+      return false;
+    }
+    if (child == 0) {
+      (void)::dup2(in_pipe[0], STDIN_FILENO);
+      (void)::dup2(out_pipe[1], STDOUT_FILENO);
+      const int devnull = ::open("/dev/null", O_WRONLY);
+      if (devnull >= 0) {
+        (void)::dup2(devnull, STDERR_FILENO);
+        if (devnull > STDERR_FILENO) ::close(devnull);
+      }
+      ::close(in_pipe[0]);
+      ::close(in_pipe[1]);
+      ::close(out_pipe[0]);
+      ::close(out_pipe[1]);
+      const long max_fd = std::min<long>(::sysconf(_SC_OPEN_MAX), 1024L);
+      for (int fd = 3; fd < max_fd; ++fd) ::close(fd);
+      ::execv(argv[0], argv.data());
+      ::_exit(127);
+    }
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+    to_child_ = in_pipe[1];
+    from_child_ = out_pipe[0];
+    pid_ = child;
+    return true;
+  }
+
+  bool write_all_locked(const std::string& data, int timeout_ms) noexcept {
+    std::size_t sent = 0;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (sent < data.size()) {
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now()).count();
+      if (remaining <= 0) return false;
+      pollfd fd{to_child_, POLLOUT, 0};
+      const int ready = ::poll(&fd, 1, static_cast<int>(remaining));
+      if (ready < 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
+      if (ready == 0 || (fd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+      const ssize_t written = ::write(to_child_, data.data() + sent, data.size() - sent);
+      if (written <= 0) {
+        if (written < 0 && errno == EINTR) continue;
+        return false;
+      }
+      sent += static_cast<std::size_t>(written);
+    }
+    return true;
+  }
+
+  ReadState read_line_locked(std::string& output, int timeout_ms,
+                             std::size_t limit) noexcept {
+    output.clear();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::array<char, 4096> chunk{};
+    while (output.size() < limit) {
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now()).count();
+      if (remaining <= 0) return ReadState::kError;
+      pollfd fd{from_child_, POLLIN, 0};
+      const int ready = ::poll(&fd, 1, static_cast<int>(remaining));
+      if (ready < 0) {
+        if (errno == EINTR) continue;
+        return ReadState::kError;
+      }
+      if (ready == 0) return ReadState::kError;
+      const ssize_t count = ::read(
+          from_child_, chunk.data(),
+          std::min(chunk.size(), limit - output.size()));
+      if (count < 0) {
+        if (errno == EINTR) continue;
+        return ReadState::kError;
+      }
+      if (count == 0) {
+        return output.empty() ? ReadState::kEof : ReadState::kError;
+      }
+      for (ssize_t i = 0; i < count; ++i) {
+        if (chunk[static_cast<std::size_t>(i)] == '\n') {
+          return ReadState::kOk;
+        }
+        output.push_back(chunk[static_cast<std::size_t>(i)]);
+      }
+    }
+    return ReadState::kError;
+  }
+
+  const Arguments& options_;
+  std::mutex mutex_;
+  pid_t pid_{-1};
+  int to_child_{-1};
+  int from_child_{-1};
+  bool stopped_{false};
+};
+
 [[nodiscard]] Response route(const http::request<http::string_body>& request,
                              const Arguments& options, const std::string& claim,
                              Sessions& sessions, FrameSource& source,
+                             CalibrationDetectWorker& detect_worker,
                              const FrameSource::Snapshot* admitted_snapshot = nullptr,
                              const std::string& connection = "{}",
                              const std::string& inventory = "") {
@@ -2240,6 +2483,12 @@ void await_clients(const std::atomic_size_t& active) noexcept {
   }
   if (request.method() == http::verb::get) {
     if (const auto session = calibration_session_query(
+            target, "/api/v1/calibration/detect")) {
+      auto reply = detect_worker.detect(*session);
+      return text_response(reply.status, "application/json",
+                           std::move(reply.body), request.version());
+    }
+    if (const auto session = calibration_session_query(
             target, "/api/v1/calibration")) {
       try {
         auto result = system_agent(
@@ -2392,7 +2641,7 @@ void await_clients(const std::atomic_size_t& active) noexcept {
         "\"encoded_sources\":[\"left_color\",\"right_color\","
         "\"left_rectified\",\"right_rectified\",\"disparity\",\"depth\","
         "\"left_mono\",\"right_mono\",\"left_rgb\",\"right_rgb\",\"left_rectified_rgb\","
-        "\"right_rectified_rgb\",\"rectified_stereo\",\"rectified_stereo_rgb\"],"
+        "\"right_rectified_rgb\",\"rectified_stereo\",\"rectified_stereo_rgb\",\"raw_stereo\"],"
 #else
         "\"paired_stream\":{\"supported\":false},"
 #endif
@@ -2496,6 +2745,7 @@ void await_clients(const std::atomic_size_t& active) noexcept {
 void serve(tcp::socket socket, ssl::context& context, const Arguments& options,
            const std::string& claim, Sessions& sessions,
            std::atomic_size_t& active, FrameSource& source,
+           CalibrationDetectWorker& detect_worker,
            ConnectionRegistry& connections, StreamAdmission& admission,
            std::atomic_size_t& idle_http) noexcept {
   struct Done { std::atomic_size_t& value; ~Done() { --value; } } done{active};
@@ -2623,7 +2873,8 @@ void serve(tcp::socket socket, ssl::context& context, const Arguments& options,
           if (!encoded) frame = source.selected(frame, requested.products);
           auto contract = admission.admit(requested, interface, frame.bytes, encoded);
           if (!admission.charge(contract, frame.bytes->size())) throw std::runtime_error("output byte budget exhausted");
-          auto result = route(parser.get(), options, claim, sessions, source, &frame);
+          auto result = route(parser.get(), options, claim, sessions, source,
+                              detect_worker, &frame);
           result.set("X-Nuvo-Stream-Qualification", contract.label);
           response_started = true;
           http::write(stream, result);
@@ -2640,7 +2891,8 @@ void serve(tcp::socket socket, ssl::context& context, const Arguments& options,
     }
     const auto inventory = parser.get().method() == http::verb::get && websocket_path == "/api/v1/transport" &&
         valid_origin(parser.get()) && authenticated(parser.get(), claim, sessions) ? admission.inventory_json() : "";
-    auto result = route(parser.get(), options, claim, sessions, source, nullptr,
+    auto result = route(parser.get(), options, claim, sessions, source,
+                        detect_worker, nullptr,
                         admission.connection_json(interface, local_address), inventory);
     const bool reuse = parser.get().keep_alive() && request_count + 1U < 32U &&
         std::chrono::steady_clock::now() - connected_at < std::chrono::seconds(30) &&
@@ -2688,21 +2940,25 @@ int main(int argc, char** argv) {
     stopping.store(false);
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
+    std::signal(SIGPIPE, SIG_IGN);
     TransportPolicyCache transport_policy(options.transport_file);
     FrameSource source(options, transport_policy);
+    CalibrationDetectWorker detect_worker(options);
     StreamAdmission admission(options, transport_policy);
     ConnectionRegistry connections;
     struct ClientsGuard {
       FrameSource& source;
+      CalibrationDetectWorker& detect_worker;
       ConnectionRegistry& connections;
       std::atomic_size_t& active;
       ~ClientsGuard() {
         stopping.store(true);
         connections.shutdown();
         source.stop();
+        detect_worker.stop();
         await_clients(active);
       }
-    } clients_guard{source, connections, active};
+    } clients_guard{source, detect_worker, connections, active};
     std::cout << "nuvo-gateway listening on https://" << options.address << ':'
               << options.port << '\n';
     while (!stopping.load()) {
@@ -2722,8 +2978,9 @@ int main(int argc, char** argv) {
       try {
         std::thread(serve, std::move(socket), std::ref(context),
                   std::cref(options), std::cref(claim), std::ref(sessions),
-                  std::ref(active), std::ref(source), std::ref(connections),
-                  std::ref(admission), std::ref(idle_http)).detach();
+                  std::ref(active), std::ref(source), std::ref(detect_worker),
+                  std::ref(connections), std::ref(admission),
+                  std::ref(idle_http)).detach();
       } catch (...) {
         --active;
         throw;
@@ -2732,6 +2989,7 @@ int main(int argc, char** argv) {
     acceptor.close();
     connections.shutdown();
     source.stop();
+    detect_worker.stop();
     await_clients(active);
     return 0;
   } catch (const std::exception& error) {

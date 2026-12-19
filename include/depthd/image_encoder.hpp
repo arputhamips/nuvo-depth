@@ -41,6 +41,7 @@ enum class Source : std::uint8_t {
   kRightRectifiedRgb = 11,
   kRectifiedStereo = 12,
   kRectifiedStereoRgb = 13,
+  kRawStereo = 14,
 };
 
 struct Configuration {
@@ -64,6 +65,7 @@ struct Configuration {
 [[nodiscard]] bool raw_enabled(const Configuration& config) noexcept;
 [[nodiscard]] bool encoded_enabled(const Configuration& config) noexcept;
 [[nodiscard]] bool requires_depth(Source source) noexcept;
+[[nodiscard]] bool raw_only_source(Source source) noexcept;
 [[nodiscard]] std::string_view name(StreamMode value) noexcept;
 [[nodiscard]] std::string_view name(Codec value) noexcept;
 [[nodiscard]] std::string_view name(Source value) noexcept;
@@ -77,6 +79,18 @@ void validate_latest_configuration(const Configuration& config);
 [[nodiscard]] Configuration load_configuration(
     const std::filesystem::path& path,
     const Configuration& fallback = Configuration{});
+
+// Depth and disparity encoder sources map measurements to 8-bit codes before
+// compression. Code 0 is reserved for invalid (non-finite) pixels. Codes 1..7
+// are an unused guard band so lossy compression cannot turn a valid pixel into
+// an apparently invalid one. Codes 8..255 are a linear map of the measurement.
+inline constexpr std::uint8_t kPreviewInvalidCode = 0U;
+inline constexpr std::uint8_t kPreviewMinimumValidCode = 8U;
+inline constexpr std::uint8_t kPreviewMaximumValidCode = 255U;
+// Depth preview range: the far limit maps to the minimum valid code and the
+// near limit to the maximum valid code.
+inline constexpr double kDepthPreviewNearM = 0.2;
+inline constexpr double kDepthPreviewFarM = 12.2;
 
 struct EncodedFrame {
   FrameSetIdentity identity{};
@@ -97,6 +111,10 @@ struct EncodedFrame {
   double total_ms{};
   std::string mime_type;
   std::string codec_string;
+  // Measurement represented by kPreviewMinimumValidCode and
+  // kPreviewMaximumValidCode. Only meaningful for depth and disparity sources.
+  double value_at_minimum_code{};
+  double value_at_maximum_code{};
   std::vector<std::byte> bytes;
 };
 

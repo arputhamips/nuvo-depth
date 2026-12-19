@@ -78,6 +78,7 @@ namespace {
   if (value == "right_rectified_rgb") return Source::kRightRectifiedRgb;
   if (value == "rectified_stereo") return Source::kRectifiedStereo;
   if (value == "rectified_stereo_rgb") return Source::kRectifiedStereoRgb;
+  if (value == "raw_stereo") return Source::kRawStereo;
   throw std::invalid_argument(
       "encoding.source must name a supported image product");
 }
@@ -125,7 +126,16 @@ template <class Value>
          << frame.encode_ms << ",\"preparation_ms\":" << frame.preparation_ms
          << ",\"queue_ms\":" << frame.queue_ms << ",\"total_ms\":" << frame.total_ms
          << ",\"timing_scope\":\"preparation_queue_encode\""
-         << ",\"representation\":\"compressed_visualization\"}";
+         << ",\"representation\":\"compressed_visualization\"";
+  if (requires_depth(frame.source)) {
+    // Flat scalars: the gateway accepts only scalar metadata members.
+    output << std::setprecision(7) << ",\"value_mapping\":\"invalid0_linear8_255\""
+           << ",\"value_unit\":\""
+           << (frame.source == Source::kDepth ? "m" : "px")
+           << "\",\"value_at_min_code\":" << frame.value_at_minimum_code
+           << ",\"value_at_max_code\":" << frame.value_at_maximum_code;
+  }
+  output << '}';
   return output.str();
 }
 
@@ -259,6 +269,38 @@ struct SourcePlane {
       available = pixels->size();
       break;
     }
+    case Source::kRawStereo: {
+      const auto& grid = frame.metadata.left_rectified.grid;
+      if (grid.width == 0U || grid.height == 0U ||
+          grid.height > std::numeric_limits<std::size_t>::max() / grid.width) {
+        throw std::invalid_argument("selected raw stereo source grid is invalid");
+      }
+      const auto pixels = static_cast<std::size_t>(grid.width) * grid.height;
+      if (frame.left_mono.size() != pixels || frame.right_mono.size() != pixels) {
+        throw std::invalid_argument(
+            "selected raw stereo source requires both left and right mono frames");
+      }
+      result.width = grid.width * 2U;
+      result.height = grid.height;
+      result.linesize[0] = static_cast<int>(result.width);
+      result.pixel_format = AV_PIX_FMT_GRAY8;
+      result.storage.resize(pixels * 2U);
+      for (std::uint32_t row = 0; row < grid.height; ++row) {
+        auto* output =
+            result.storage.data() + static_cast<std::size_t>(row) * result.width;
+        std::memcpy(output,
+                    frame.left_mono.data() +
+                        static_cast<std::size_t>(row) * grid.width,
+                    grid.width);
+        std::memcpy(output + grid.width,
+                    frame.right_mono.data() +
+                        static_cast<std::size_t>(row) * grid.width,
+                    grid.width);
+      }
+      result.data[0] = result.storage.data();
+      available = result.storage.size();
+      break;
+    }
     case Source::kDisparity:
     case Source::kDepth: {
       const auto disparity_scale =
@@ -286,19 +328,24 @@ struct SourcePlane {
             "selected encoder source payload does not match its grid");
       }
       result.storage.resize(pixels);
+      constexpr auto near_m = static_cast<float>(kDepthPreviewNearM);
+      constexpr auto span_m =
+          static_cast<float>(kDepthPreviewFarM - kDepthPreviewNearM);
+      constexpr auto code_span = static_cast<float>(
+          kPreviewMaximumValidCode - kPreviewMinimumValidCode);
       for (std::size_t index = 0; index < pixels; ++index) {
         const auto value = values[index];
         if (!std::isfinite(value)) {
-          result.storage[index] = 0U;
+          result.storage[index] = kPreviewInvalidCode;
           continue;
         }
         const auto normalized = selected == Source::kDisparity
                                     ? std::clamp(value / disparity_scale, 0.0F,
                                                  1.0F)
-                                    : 1.0F - std::clamp((value - 0.2F) / 12.0F,
+                                    : 1.0F - std::clamp((value - near_m) / span_m,
                                                         0.0F, 1.0F);
         result.storage[index] = static_cast<std::uint8_t>(
-            std::lround(normalized * 255.0F));
+            kPreviewMinimumValidCode + std::lround(normalized * code_span));
       }
       result.data[0] = result.storage.data();
       available = result.storage.size();
@@ -344,6 +391,14 @@ class FfmpegFrameEncoder final : public FrameEncoder {
     const auto input = source_plane(frame, config_.source);
     const auto prepared = std::chrono::steady_clock::now();
     auto result = encode_plane(input, frame.metadata, stream_sequence);
+    if (config_.source == Source::kDepth) {
+      result.value_at_minimum_code = kDepthPreviewFarM;
+      result.value_at_maximum_code = kDepthPreviewNearM;
+    } else if (config_.source == Source::kDisparity) {
+      result.value_at_minimum_code = 0.0;
+      result.value_at_maximum_code =
+          frame.metadata.disparity.accepted_max_disparity_px;
+    }
     result.preparation_ms = std::chrono::duration<double, std::milli>(prepared - started).count();
     result.total_ms = result.preparation_ms + result.encode_ms;
     return result;
@@ -632,6 +687,13 @@ bool requires_depth(const Source source) noexcept {
   return source == Source::kDisparity || source == Source::kDepth;
 }
 
+bool raw_only_source(const Source source) noexcept {
+  return source == Source::kLeftColor || source == Source::kRightColor ||
+         source == Source::kLeftMono || source == Source::kRightMono ||
+         source == Source::kLeftRgb || source == Source::kRightRgb ||
+         source == Source::kRawStereo;
+}
+
 std::string_view name(const StreamMode value) noexcept {
   switch (value) {
     case StreamMode::kRawOnly: return "raw";
@@ -665,6 +727,7 @@ std::string_view name(const Source value) noexcept {
     case Source::kRightRectifiedRgb: return "right_rectified_rgb";
     case Source::kRectifiedStereo: return "rectified_stereo";
     case Source::kRectifiedStereoRgb: return "rectified_stereo_rgb";
+    case Source::kRawStereo: return "raw_stereo";
   }
   return "unknown";
 }
@@ -1116,7 +1179,9 @@ struct AsyncFrameEncoder::Impl {
            source == Source::kRectifiedStereoRgb;
   }
   static bool stereo_source(const Source source) noexcept {
-    return source == Source::kRectifiedStereo || source == Source::kRectifiedStereoRgb;
+    return source == Source::kRectifiedStereo ||
+           source == Source::kRectifiedStereoRgb ||
+           source == Source::kRawStereo;
   }
   static bool right_source(const Source source) noexcept {
     return source == Source::kRightColor || source == Source::kRightRectified ||
@@ -1126,7 +1191,7 @@ struct AsyncFrameEncoder::Impl {
   static bool rectified_source(const Source source) noexcept {
     return source == Source::kLeftRectified || source == Source::kRightRectified ||
            source == Source::kLeftRectifiedRgb || source == Source::kRightRectifiedRgb ||
-           stereo_source(source);
+           source == Source::kRectifiedStereo || source == Source::kRectifiedStereoRgb;
   }
 
   void set_demand(const double cadence) {

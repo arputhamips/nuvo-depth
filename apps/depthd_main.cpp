@@ -37,6 +37,7 @@
 #include <iostream>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -318,6 +319,103 @@ struct ExposureTelemetry {
   depthd::exposure::Stats stats;
 };
 
+struct SocTelemetry {
+  std::optional<double> soc_temperature_c;
+  std::optional<double> cpu_frequency_mhz;
+  std::optional<std::uint32_t> throttle_flags;
+};
+
+std::optional<std::string> read_sysfs_trimmed(
+    const std::filesystem::path& path) {
+  std::ifstream input(path);
+  if (!input) return std::nullopt;
+  std::string line;
+  if (!std::getline(input, line)) return std::nullopt;
+  while (!line.empty() && (line.back() == '\r' || line.back() == '\n' ||
+                           line.back() == ' ' || line.back() == '\t')) {
+    line.pop_back();
+  }
+  return line.empty() ? std::nullopt
+                      : std::optional<std::string>(std::move(line));
+}
+
+SocTelemetry sample_soc_telemetry() {
+  static auto next_sample = std::chrono::steady_clock::time_point{};
+  static SocTelemetry cached{};
+  static bool rpi_volt_checked = false;
+  static std::filesystem::path rpi_volt_alarm_path;
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next_sample) {
+    return cached;
+  }
+  next_sample = now + std::chrono::seconds(1);
+  SocTelemetry result{};
+  if (const auto raw =
+          read_sysfs_trimmed("/sys/class/thermal/thermal_zone0/temp")) {
+    try {
+      const double temp_c = std::stod(*raw) / 1000.0;
+      if (std::isfinite(temp_c) && temp_c > -50.0 && temp_c < 150.0) {
+        result.soc_temperature_c = std::round(temp_c * 10.0) / 10.0;
+      }
+    } catch (const std::exception&) {
+    }
+  }
+  if (const auto raw = read_sysfs_trimmed(
+          "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")) {
+    try {
+      const double freq_mhz = std::stod(*raw) / 1000.0;
+      if (std::isfinite(freq_mhz) && freq_mhz > 0.0 && freq_mhz < 20000.0) {
+        result.cpu_frequency_mhz = std::round(freq_mhz * 10.0) / 10.0;
+      }
+    } catch (const std::exception&) {
+    }
+  }
+  if (const auto raw = read_sysfs_trimmed(
+          "/sys/devices/platform/soc/soc:firmware/get_throttled")) {
+    try {
+      std::size_t used{};
+      const auto flags = std::stoul(*raw, &used, 16);
+      if (used == raw->size()) {
+        result.throttle_flags = static_cast<std::uint32_t>(flags);
+      }
+    } catch (const std::exception&) {
+    }
+  } else {
+    if (!rpi_volt_checked) {
+      rpi_volt_checked = true;
+      std::error_code ec;
+      const std::filesystem::path hwmon_root("/sys/class/hwmon");
+      if (std::filesystem::is_directory(hwmon_root, ec)) {
+        for (const auto& entry :
+             std::filesystem::directory_iterator(hwmon_root, ec)) {
+          if (read_sysfs_trimmed(entry.path() / "name") ==
+              std::optional<std::string>("rpi_volt")) {
+            const auto candidate = entry.path() / "in0_lcrit_alarm";
+            if (std::filesystem::is_regular_file(candidate, ec)) {
+              rpi_volt_alarm_path = candidate;
+            }
+            break;
+          }
+        }
+      }
+    }
+    if (!rpi_volt_alarm_path.empty()) {
+      if (const auto raw = read_sysfs_trimmed(rpi_volt_alarm_path)) {
+        try {
+          std::size_t used{};
+          const auto alarm = std::stoul(*raw, &used, 10);
+          if (used == raw->size()) {
+            result.throttle_flags = alarm != 0U ? 0x1U : 0U;
+          }
+        } catch (const std::exception&) {
+        }
+      }
+    }
+  }
+  cached = result;
+  return cached;
+}
+
 struct NativeActivityTelemetry {
   depthd::ipc_v2::ProductMask raw_products{};
   double raw_cadence_hz{};
@@ -543,7 +641,8 @@ std::string frame_json(const depthd::FrameSetStorage& frame,
                        const std::string_view profile_id = {},
                        const double capture_target_hz = 0.0,
                        const depthd::SchedulerStats* scheduler = nullptr,
-                       const NativeActivityTelemetry* activity = nullptr) {
+                       const NativeActivityTelemetry* activity = nullptr,
+                       const SocTelemetry* soc = nullptr) {
   const auto& metadata = frame.metadata;
   std::ostringstream output;
   output << "{\"schema_version\":1,\"status\":" << json_string(status)
@@ -785,6 +884,17 @@ std::string frame_json(const depthd::FrameSetStorage& frame,
            << ",\"encode_failures\":" << activity->encoding.failures;
 #endif
   }
+  if (soc != nullptr) {
+    if (soc->soc_temperature_c) {
+      output << ",\"soc_temperature_c\":" << *soc->soc_temperature_c;
+    }
+    if (soc->cpu_frequency_mhz) {
+      output << ",\"cpu_frequency_mhz\":" << *soc->cpu_frequency_mhz;
+    }
+    if (soc->throttle_flags) {
+      output << ",\"throttle_flags\":" << *soc->throttle_flags;
+    }
+  }
   output << '}';
   return output.str();
 }
@@ -892,10 +1002,12 @@ void write_status(const std::filesystem::path& path,
   }
   std::filesystem::create_directories(path.parent_path());
   const auto temporary = path.string() + ".tmp";
+  const auto soc = sample_soc_telemetry();
   const auto document =
       frame_json(frame, state, published_frames, publication_sequence_gaps,
                  exposure, capture, capture_runtime, left_camera_id,
-                 right_camera_id, profile_id, capture_target_hz, scheduler, activity) +
+                 right_camera_id, profile_id, capture_target_hz, scheduler,
+                 activity, &soc) +
       "\n";
   write_bytes(temporary, document.data(), document.size());
   std::filesystem::rename(temporary, path);
@@ -1376,8 +1488,7 @@ int run_native_daemon(const PipelineArguments& arguments) {
         const auto demand = local_frames.demand();
         products = demand.products & allowed_products;
         raw_cadence = demand.cadence_hz;
-        preview_cadence =
-            arguments.uncalibrated_raw_only ? 0.0 : demand.preview_cadence_hz;
+        preview_cadence = demand.preview_cadence_hz;
 #endif
         // Explicit diagnostic outputs count as consumers. Normal production
         // has no such demand and performs no product work while unsubscribed.
@@ -1426,12 +1537,15 @@ int run_native_daemon(const PipelineArguments& arguments) {
         bool preview_due = false;
 #if defined(DEPTHD_WITH_IMAGE_ENCODER)
         const auto encoding = image_encoder.configuration();
-        if (!depthd::encoding::encoded_enabled(encoding) ||
-            arguments.uncalibrated_raw_only) {
+        const bool preview_allowed =
+            depthd::encoding::encoded_enabled(encoding) &&
+            (!arguments.uncalibrated_raw_only ||
+             depthd::encoding::raw_only_source(encoding.source));
+        if (!preview_allowed) {
           preview_cadence = 0.0;
         }
         image_encoder.set_demand(preview_cadence);
-        preview_due = preview_cadence > 0.0 && !arguments.uncalibrated_raw_only;
+        preview_due = preview_cadence > 0.0 && preview_allowed;
 #if defined(DEPTHD_WITH_LOCAL_FRAME_SERVER)
         if (preview_due && !arguments.diagnostic_raw_snapshots &&
             arguments.trace_directory.empty()) {
@@ -1485,8 +1599,14 @@ int run_native_daemon(const PipelineArguments& arguments) {
             preview_metadata.frame = context->identity;
             preview_metadata.calibration = calibration.identity;
             preview_metadata.calibration_authority = calibration.authority;
-            preview_metadata.left_rectified.grid = calibration.image_view.grid;
-            preview_metadata.right_rectified.grid = calibration.image_view.grid;
+            const auto preview_grid =
+                arguments.uncalibrated_raw_only
+                    ? depthd::make_reference_grid(
+                          loaded.effective.capture.width,
+                          loaded.effective.capture.height)
+                    : calibration.image_view.grid;
+            preview_metadata.left_rectified.grid = preview_grid;
+            preview_metadata.right_rectified.grid = preview_grid;
             (void)image_encoder.submit_capture(preview_metadata,
                 [&](const depthd::CameraRole role, const bool color,
                     const std::span<std::uint8_t> destination) {

@@ -62,6 +62,10 @@ class SystemAgentTest(unittest.TestCase):
             response=module.execute({"operation":"calibration.status","session_id":"a"*32})
             result=response["result"]
             self.assertEqual(result["captures"],[captures[-1]])
+            self.assertLessEqual(len(result["capture_summaries"]),40)
+            self.assertGreater(len(result["capture_summaries"]),0)
+            self.assertEqual(result["capture_summaries"][-1]["index"],400)
+            self.assertEqual(result["capture_summaries"][-1]["capture_id"],captures[-1]["capture_id"])
             self.assertEqual(result["capture_history_total"],400)
             self.assertEqual(result["capture_history_included"],1)
             self.assertTrue(result["capture_history_truncated"])
@@ -158,6 +162,9 @@ class SystemAgentTest(unittest.TestCase):
         self.assertIn("veryfast",command)
         self.assertFalse(run.call_args.kwargs.get("shell",False))
         color=dict(value,source="left_color")
+        raw_stereo=dict(value,source="raw_stereo")
+        module.execute({"operation":"encoding.update","expected_revision":'"'+"a"*64+'"',"configuration":raw_stereo})
+        self.assertIn("raw_stereo",run.call_args.args[0])
         module.execute({"operation":"encoding.update","expected_revision":'"'+"a"*64+'"',"configuration":color})
         self.assertIn("left_color",run.call_args.args[0])
 

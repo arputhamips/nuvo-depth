@@ -26,7 +26,7 @@ LockPersonality=yes
 # getifaddrs uses netlink to identify the actual receiving network interface.
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 ReadOnlyPaths=/run/nuvo-depth /var/lib/nuvo-depth/identity /var/lib/nuvo-depth/calibration-sessions /etc/nuvo-depth
-MemoryMax=192M
+MemoryMax=256M
 TasksMax=96
 TimeoutStopSec=10s
 

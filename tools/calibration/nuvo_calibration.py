@@ -4,16 +4,22 @@
 from __future__ import annotations
 
 import argparse
+import array
 import base64
 from contextlib import contextmanager
 import glob
 import hashlib
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import signal
+import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -47,6 +53,10 @@ MAX_RETAINED_SESSIONS = 16
 SESSION_RETENTION_SECONDS = 7 * 24 * 60 * 60
 IDLE_SESSION_SECONDS = 24 * 60 * 60
 BUSY_SESSION_STATES = {"capturing", "solving", "activating"}
+CORNER_BOX_WIDTH_FRACTION = 0.18
+CORNER_BOX_HEIGHT_FRACTION = 0.19
+CORNER_TARGET_CORNERS = 8
+RAW_MONO_PRODUCT_MASK = (1 << 6) | (1 << 7)
 
 
 def _capture_budget(configuration: dict) -> int:
@@ -419,7 +429,22 @@ def _session_status(directory: Path) -> dict:
     path = directory / "status.json"
     if not path.is_file():
         raise ValueError("calibration session does not exist")
-    return json.loads(path.read_text(encoding="utf-8"))
+    status = json.loads(path.read_text(encoding="utf-8"))
+    config_path = directory / "configuration.json"
+    if config_path.is_file() and ("target" not in status or "thresholds" not in status):
+        try:
+            configuration = json.loads(config_path.read_text(encoding="utf-8"))
+            if "target" not in status and isinstance(configuration.get("target"), dict):
+                status["target"] = configuration["target"]
+            if "thresholds" not in status and isinstance(configuration.get("thresholds"), dict):
+                status["thresholds"] = configuration["thresholds"]
+        except (OSError, ValueError):
+            pass
+    if isinstance(status.get("captures"), list):
+        coverage = status.get("coverage")
+        if not isinstance(coverage, dict) or "corner_box" not in coverage:
+            status["coverage"] = _coverage(status["captures"])
+    return status
 
 
 def _save_session(directory: Path, status: dict) -> None:
@@ -563,8 +588,9 @@ def create_web_session(state_root: Path, configuration: object) -> dict:
         "schema_version": SCHEMA, "session_id": session_id,
         "state": "collecting", "accepted_pairs": 0, "rejected_pairs": 0,
         "required_pairs": configuration["thresholds"]["minimum_pairs"],
-        "coverage": {"score": 0.0, "occupied_cells": 0, "total_cells": 9,
-                     "size_bands": []},
+        "target": configuration["target"],
+        "thresholds": configuration["thresholds"],
+        "coverage": _coverage([]),
         "captures": [], "validation": None, "bundle_id": None,
         "active": False, "created_unix_ns": time.time_ns(),
         "capture_attempts": 0, "attempted_capture_ids": [], "storage_reserved_bytes": 0,
@@ -759,6 +785,27 @@ def _common_charuco(left_corners, left_ids, right_corners, right_ids, board):
     return objects, left, right, identifiers
 
 
+def _corner_counts(points, width: int, height: int) -> list[int]:
+    if width <= 0 or height <= 0:
+        return [0, 0, 0, 0]
+    x_left = width * CORNER_BOX_WIDTH_FRACTION
+    x_right = width * (1.0 - CORNER_BOX_WIDTH_FRACTION)
+    y_top = height * CORNER_BOX_HEIGHT_FRACTION
+    y_bottom = height * (1.0 - CORNER_BOX_HEIGHT_FRACTION)
+    tl = tr = bl = br = 0
+    for px, py in points:
+        fx, fy = float(px), float(py)
+        if fx <= x_left and fy <= y_top:
+            tl += 1
+        if fx >= x_right and fy <= y_top:
+            tr += 1
+        if fx <= x_left and fy >= y_bottom:
+            bl += 1
+        if fx >= x_right and fy >= y_bottom:
+            br += 1
+    return [tl, tr, bl, br]
+
+
 def _capture_metrics(image, corners) -> dict:
     import cv2
     import numpy as np
@@ -791,37 +838,73 @@ def _capture_metrics(image, corners) -> dict:
         "angle_deg": float(rectangle[2]),
         "max_radius_fraction": round(float(max_radius), 4),
         "outer_boxes": outer_boxes,
+        "corner_counts": _corner_counts(points, width, height),
     }
 
 
 def _coverage(captures: list[dict]) -> dict:
     accepted = [item for item in captures if item.get("accepted")]
-    cells = set()
-    bands = set()
+    cell_counts = [0] * 9
+    band_counts = {"near": 0, "mid": 0, "far": 0}
     outer_left = set()
     outer_right = set()
+    corner_counts_left = [0, 0, 0, 0]
+    corner_counts_right = [0, 0, 0, 0]
     max_radius_left = 0.0
     max_radius_right = 0.0
     for item in accepted:
-        metric = item["quality"]["left"]
-        cells.add((min(2, int(metric["center_x"] * 3)),
-                   min(2, int(metric["center_y"] * 3))))
-        area = metric["board_area_fraction"]
-        bands.add("near" if area >= .22 else "mid" if area >= .07 else "far")
+        quality = item.get("quality") if isinstance(item.get("quality"), dict) else {}
+        metric = quality.get("left")
+        if not isinstance(metric, dict):
+            continue
+        cx, cy = metric.get("center_x"), metric.get("center_y")
+        if isinstance(cx, (int, float)) and isinstance(cy, (int, float)) and math.isfinite(cx) and math.isfinite(cy):
+            col = max(0, min(2, math.floor(cx * 3)))
+            row = max(0, min(2, math.floor(cy * 3)))
+            cell_counts[row * 3 + col] += 1
+        area = metric.get("board_area_fraction")
+        if isinstance(area, (int, float)) and math.isfinite(area):
+            band = "near" if area >= .22 else "mid" if area >= .07 else "far"
+            band_counts[band] += 1
         outer_left.update(metric.get("outer_boxes", ()))
         max_radius_left = max(max_radius_left, float(metric.get("max_radius_fraction", 0.0)))
-        right_metric = item.get("quality", {}).get("right")
+        left_corners = metric.get("corner_counts")
+        if isinstance(left_corners, list) and len(left_corners) == 4:
+            for index in range(4):
+                corner_counts_left[index] += int(left_corners[index])
+        right_metric = quality.get("right")
         if isinstance(right_metric, dict):
             outer_right.update(right_metric.get("outer_boxes", ()))
             max_radius_right = max(max_radius_right, float(right_metric.get("max_radius_fraction", 0.0)))
-    cell_score = len(cells) / 9.0
+            right_corners = right_metric.get("corner_counts")
+            if isinstance(right_corners, list) and len(right_corners) == 4:
+                for index in range(4):
+                    corner_counts_right[index] += int(right_corners[index])
+    occupied_cell_indices = [index for index, count in enumerate(cell_counts) if count > 0]
+    bands = sorted(name for name, count in band_counts.items() if count > 0)
+    cell_score = len(occupied_cell_indices) / 9.0
     distance_score = len(bands) / 3.0
     score = .75 * cell_score + .25 * distance_score
-    return {"score": round(score, 4), "occupied_cells": len(cells),
-            "total_cells": 9, "size_bands": sorted(bands),
-            "outer_boxes_left": sorted(outer_left), "outer_boxes_right": sorted(outer_right),
-            "max_radius_left": round(max_radius_left, 4),
-            "max_radius_right": round(max_radius_right, 4)}
+    return {
+        "score": round(score, 4),
+        "occupied_cells": len(occupied_cell_indices),
+        "occupied_cell_indices": occupied_cell_indices,
+        "cell_counts": cell_counts,
+        "total_cells": 9,
+        "size_bands": bands,
+        "size_band_counts": band_counts,
+        "outer_boxes_left": sorted(outer_left),
+        "outer_boxes_right": sorted(outer_right),
+        "corner_counts_left": corner_counts_left,
+        "corner_counts_right": corner_counts_right,
+        "corner_box": {
+            "width_fraction": CORNER_BOX_WIDTH_FRACTION,
+            "height_fraction": CORNER_BOX_HEIGHT_FRACTION,
+            "target_corners": CORNER_TARGET_CORNERS,
+        },
+        "max_radius_left": round(max_radius_left, 4),
+        "max_radius_right": round(max_radius_right, 4),
+    }
 
 
 def _is_duplicate_pose(existing: list[dict], metric: dict) -> bool:
@@ -1543,6 +1626,322 @@ def _activate_web_session(state_root: Path, session_id: str, *,
     return status
 
 
+def _evaluate_pair_detection(left, right, board, configuration: dict,
+                             existing_captures: list[dict]) -> dict:
+    lc, li, _, _ = _detect_charuco(left, board)
+    rc, ri, _, _ = _detect_charuco(right, board)
+    common = _common_charuco(lc, li, rc, ri, board)
+    common_ids = [int(cid) for cid in common[3]] if common is not None else []
+    common_count = len(common_ids)
+    left_metric = _capture_metrics(left, lc) if lc is not None else None
+    right_metric = _capture_metrics(right, rc) if rc is not None else None
+    minimum_shared = int(configuration["thresholds"]["minimum_shared_corners"])
+    quality_reasons: list[str] = []
+    reasons: list[str] = []
+    duplicate = False
+    if common_count < minimum_shared:
+        reasons.append("not enough ChArUco corners are visible in both cameras")
+    if left_metric is not None and right_metric is not None:
+        for side, metric in (("left", left_metric), ("right", right_metric)):
+            if metric["sharpness"] < 40.0:
+                quality_reasons.append(f"{side} target is blurred")
+            if metric["clipped_fraction"] > .08 or not 15.0 <= metric["mean_luma"] <= 240.0:
+                quality_reasons.append(f"{side} target exposure is unsuitable")
+            if not .012 <= metric["board_area_fraction"] <= .82:
+                quality_reasons.append(f"{side} target size is unsuitable")
+        reasons.extend(quality_reasons)
+        duplicate = _is_duplicate_pose(existing_captures, left_metric)
+        if duplicate:
+            reasons.append("pose is too similar to an accepted capture")
+    elif not reasons:
+        reasons.append("ChArUco target was not detected in both cameras")
+    quality_ok = left_metric is not None and right_metric is not None and not quality_reasons
+    ready_to_capture = common_count >= minimum_shared and quality_ok and not duplicate
+
+    def _serialize_corners(corners, identifiers) -> list[list]:
+        if corners is None or identifiers is None:
+            return []
+        pts = corners.reshape(-1, 2)
+        ids = identifiers.reshape(-1)
+        return [[int(cid), round(float(pt[0]), 1), round(float(pt[1]), 1)]
+                for cid, pt in zip(ids, pts)]
+
+    return {
+        "common_corners": common_count,
+        "minimum_shared_corners": minimum_shared,
+        "quality_ok": quality_ok,
+        "duplicate": duplicate,
+        "ready_to_capture": ready_to_capture,
+        "reasons": reasons,
+        "left_corners": _serialize_corners(lc, li),
+        "right_corners": _serialize_corners(rc, ri),
+        "common_ids": common_ids,
+        "metrics": {"left": left_metric, "right": right_metric},
+    }
+
+
+class _LocalRawMonoReader:
+    """Read-only SOCK_SEQPACKET client for raw left_mono + right_mono pairs."""
+
+    def __init__(self, data_socket: Path, cadence_mhz: int = 5000):
+        self._data_socket = Path(data_socket)
+        self._cadence_mhz = cadence_mhz
+        self._sock: socket.socket | None = None
+
+    def is_connected(self) -> bool:
+        return self._sock is not None
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def _connect(self) -> None:
+        self.close()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            sock.settimeout(1.5)
+            sock.connect(str(self._data_socket))
+            sock.send(b"NVS2" + struct.pack(">IIII", RAW_MONO_PRODUCT_MASK, self._cadence_mhz, 0, 0))
+            ack = sock.recv(16)
+            if ack != b"NVA2":
+                raise RuntimeError("local frame server rejected raw mono subscription")
+            self._sock = sock
+        except Exception:
+            sock.close()
+            raise
+
+    def read_pair(self, wait_ms: int = 400):
+        import numpy as np
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                if self._sock is None:
+                    self._connect()
+                assert self._sock is not None
+                self._sock.send(
+                    b"NVW2"
+                    + struct.pack(">III", RAW_MONO_PRODUCT_MASK, min(max(wait_ms, 1), 500), 0)
+                    + bytes(32)
+                )
+                cmsg_space = socket.CMSG_SPACE(array.array("i", [0]).itemsize * 4)
+                message, ancillary, _, _ = self._sock.recvmsg(64, cmsg_space)
+                fds: list[int] = []
+                for level, kind, data in ancillary:
+                    if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                        received = array.array("i")
+                        received.frombytes(data[: len(data) - (len(data) % received.itemsize)])
+                        fds.extend(received)
+                try:
+                    if not message:
+                        raise ConnectionResetError("local frame server closed connection")
+                    if message[:4] == b"NVN2":
+                        return None
+                    if message[:4] != b"NVR2" or len(message) < 48 or not fds:
+                        raise RuntimeError("local frame server returned unexpected packet")
+                    wire_bytes = struct.unpack_from(">Q", message, 8)[0]
+                    if wire_bytes < 32 or wire_bytes > 32 * 1024 * 1024:
+                        raise RuntimeError("local frame payload size is out of bounds")
+                    with mmap.mmap(fds[0], wire_bytes, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ) as mapping:
+                        view = memoryview(mapping)
+                        try:
+                            if view[:4].tobytes() != b"NUV1":
+                                raise RuntimeError("local frame wire magic mismatch")
+                            _, _, _, _, _, meta_len, payload_len, seq = struct.unpack_from(">4sHHHHIQQ", view, 0)
+                            payload_offset = 32 + meta_len
+                            if payload_offset + payload_len > wire_bytes:
+                                raise RuntimeError("local frame header exceeds sealed buffer")
+                            metadata = json.loads(bytes(view[32:payload_offset]).decode("utf-8"))
+                            products = {
+                                item.get("kind"): item
+                                for item in metadata.get("products", [])
+                                if isinstance(item, dict)
+                            }
+                            left_desc = products.get("left_mono")
+                            right_desc = products.get("right_mono")
+                            if not left_desc or not right_desc:
+                                raise RuntimeError("raw mono pair missing from frame")
+                            if left_desc.get("format") != "gray8" or right_desc.get("format") != "gray8":
+                                raise RuntimeError("raw mono pair format is not gray8")
+                            lw, lh = int(left_desc["width"]), int(left_desc["height"])
+                            rw, rh = int(right_desc["width"]), int(right_desc["height"])
+                            if (lw, lh) != (rw, rh) or lw <= 0 or lh <= 0:
+                                raise RuntimeError("raw mono pair dimensions are mismatched")
+                            lo, ll = int(left_desc["offset"]), int(left_desc["length"])
+                            ro, rl = int(right_desc["offset"]), int(right_desc["length"])
+                            if ll < lw * lh or rl < rw * rh or lo + ll > payload_len or ro + rl > payload_len:
+                                raise RuntimeError("raw mono product offsets exceed payload")
+                            left = np.frombuffer(
+                                view[payload_offset + lo : payload_offset + lo + lw * lh],
+                                dtype=np.uint8,
+                            ).reshape(lh, lw).copy()
+                            right = np.frombuffer(
+                                view[payload_offset + ro : payload_offset + ro + rw * rh],
+                                dtype=np.uint8,
+                            ).reshape(rh, rw).copy()
+                            return (
+                                int(metadata.get("capture_sequence", seq)),
+                                int(metadata.get("capture_time_ns", 0)),
+                                left,
+                                right,
+                            )
+                        finally:
+                            view.release()
+                finally:
+                    for descriptor in fds:
+                        try:
+                            os.close(descriptor)
+                        except OSError:
+                            pass
+            except (OSError, RuntimeError, ValueError) as error:
+                last_error = error
+                self.close()
+                if attempt == 0:
+                    continue
+                raise last_error
+        raise RuntimeError(str(last_error) if last_error else "local frame unavailable")
+
+
+def run_web_detect_worker(state_root: Path, data_socket: Path,
+                          idle_timeout: float = 15.0) -> None:
+    """Persistent read-only ChArUco detector for live browser calibration overlay."""
+    stopping = False
+
+    def _stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    reader = _LocalRawMonoReader(data_socket)
+    config_cache: dict[str, tuple[int, dict, object]] = {}
+    status_cache: dict[str, tuple[int, list[dict]]] = {}
+    socket_idle_seconds = min(2.0, max(0.5, idle_timeout))
+    last_activity = time.monotonic()
+
+    def _respond(payload: dict) -> bool:
+        try:
+            sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+            return True
+        except BrokenPipeError:
+            return False
+
+    try:
+        while not stopping:
+            now = time.monotonic()
+            remaining_worker = idle_timeout - (now - last_activity)
+            if remaining_worker <= 0:
+                break
+            if reader.is_connected():
+                remaining_socket = socket_idle_seconds - (now - last_activity)
+                if remaining_socket <= 0:
+                    reader.close()
+                    wait = remaining_worker
+                else:
+                    wait = min(remaining_worker, remaining_socket)
+            else:
+                wait = remaining_worker
+            try:
+                ready, _, _ = select.select([sys.stdin], [], [], max(0.05, wait))
+            except (InterruptedError, ValueError):
+                break
+            if not ready:
+                continue
+            line = sys.stdin.readline()
+            if not line:
+                break
+            last_activity = time.monotonic()
+            try:
+                request = json.loads(line)
+            except ValueError:
+                if not _respond({"status": "error", "code": "invalid_request",
+                                 "error": "invalid detection request"}):
+                    break
+                continue
+            session_id = request.get("session_id") if isinstance(request, dict) else None
+            if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
+                if not _respond({"status": "error", "code": "invalid_session",
+                                 "error": "unsafe calibration session identifier"}):
+                    break
+                continue
+            directory = _session_path(state_root, session_id)
+            config_path = directory / "configuration.json"
+            status_path = directory / "status.json"
+            if not config_path.is_file() or not status_path.is_file():
+                if not _respond({"status": "error", "code": "session_not_found",
+                                 "error": "calibration session does not exist"}):
+                    break
+                continue
+            try:
+                cfg_mtime = config_path.stat().st_mtime_ns
+                cached_cfg = config_cache.get(session_id)
+                if cached_cfg is None or cached_cfg[0] != cfg_mtime:
+                    configuration = json.loads(config_path.read_text(encoding="utf-8"))
+                    board = _charuco_board(configuration)
+                    if len(config_cache) >= 8:
+                        config_cache.clear()
+                    config_cache[session_id] = (cfg_mtime, configuration, board)
+                else:
+                    _, configuration, board = cached_cfg
+                status_mtime = status_path.stat().st_mtime_ns
+                cached_status = status_cache.get(session_id)
+                if cached_status is None or cached_status[0] != status_mtime:
+                    raw_status = json.loads(status_path.read_text(encoding="utf-8"))
+                    captures = raw_status.get("captures", [])
+                    if not isinstance(captures, list):
+                        captures = []
+                    if len(status_cache) >= 8:
+                        status_cache.clear()
+                    status_cache[session_id] = (status_mtime, captures)
+                else:
+                    _, captures = cached_status
+            except (OSError, ValueError, RuntimeError) as error:
+                if not _respond({"status": "error", "code": "session_error",
+                                 "error": str(error)}):
+                    break
+                continue
+            try:
+                pair = reader.read_pair(wait_ms=400)
+            except (OSError, RuntimeError, ValueError) as error:
+                if not _respond({"status": "error", "code": "daemon_unavailable",
+                                 "error": str(error)}):
+                    break
+                continue
+            if pair is None:
+                if not _respond({"status": "error", "code": "no_frame",
+                                 "error": "no synchronized camera pair available"}):
+                    break
+                continue
+            capture_sequence, capture_time_ns, left, right = pair
+            try:
+                evaluated = _evaluate_pair_detection(left, right, board, configuration, captures)
+            except Exception as error:
+                if not _respond({"status": "error", "code": "detect_failed",
+                                 "error": str(error)}):
+                    break
+                continue
+            payload = {
+                "status": "ok",
+                "result": {
+                    "schema_version": SCHEMA,
+                    "session_id": session_id,
+                    "capture_sequence": capture_sequence,
+                    "capture_time_ns": capture_time_ns,
+                    "width": int(left.shape[1]),
+                    "height": int(left.shape[0]),
+                    **evaluated,
+                },
+            }
+            if not _respond(payload):
+                break
+    finally:
+        reader.close()
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description="Nuvo stereo calibration workflow")
     commands = root.add_subparsers(dest="command", required=True)
@@ -1592,40 +1991,53 @@ def parser() -> argparse.ArgumentParser:
     web_rollback = commands.add_parser("web-rollback", help="roll back the active user calibration")
     web_rollback.add_argument("--state-root", default="/var/lib/nuvo-depth")
     web_rollback.add_argument("--restart-depth-service", action="store_true")
+    web_detect = commands.add_parser("web-detect-worker", help="run read-only live ChArUco detection worker")
+    web_detect.add_argument("--state-root", default="/var/lib/nuvo-depth")
+    web_detect.add_argument("--data-socket", default="/run/nuvo-depth/data.sock")
+    web_detect.add_argument("--idle-timeout", type=float, default=15.0)
     return root
 
 
 def main() -> None:
     args = parser().parse_args()
-    if args.command == "solve": print(solve(args))
-    elif args.command == "matrix": print(solve_matrix(args))
-    elif args.command == "validate": print(validate_bundle(Path(args.bundle), trusted_keys=Path(args.factory_trust) if args.factory_trust else None)["bundle_id"])
-    elif args.command == "provisioning-status": print(json.dumps(provisioning_status(Path(args.state_root), Path(args.factory_trust))))
-    elif args.command == "activate": print(CalibrationStore(Path(args.state_root), Path(args.factory_trust)).activate(Path(args.bundle), args.namespace))
-    elif args.command == "rollback": print(CalibrationStore(Path(args.state_root), Path(args.factory_trust)).rollback(args.namespace))
-    elif args.command == "recover": print(json.dumps({"recovered": CalibrationStore(
-        Path(args.state_root), Path(args.factory_trust)).recover_before_start()}))
-    elif args.command == "web-cleanup": print(json.dumps({"removed_sessions": cleanup_web_sessions(Path(args.state_root))}))
-    elif args.command == "web-create": print(json.dumps(create_web_session(
-        Path(args.state_root), json.loads(args.configuration_json)), separators=(",", ":")))
-    elif args.command == "web-status": print(json.dumps(read_web_status(
-        Path(args.state_root), args.session), separators=(",", ":")))
-    elif args.command == "web-capture": print(json.dumps(analyze_web_capture(
-        Path(args.state_root), args.session, args.capture, args.wait_seconds,
-        Path(args.request_root) if args.request_root else None), separators=(",", ":")))
-    elif args.command == "web-solve": print(json.dumps(solve_web_session(
-        Path(args.state_root), args.session), separators=(",", ":")))
-    elif args.command == "web-activate": print(json.dumps(activate_web_session(
-        Path(args.state_root), args.session, restart_depth=args.restart_depth_service),
-        separators=(",", ":")))
-    elif args.command == "web-rollback":
-        if args.restart_depth_service and Path(args.state_root) == Path('/var/lib/nuvo-depth'):
-            from nuvo_calibration_control import rollback
-            selected = rollback(Path('/'), 'user', lock_timeout=5)['bundle_id']
-        else:
-            selected = CalibrationStore(Path(args.state_root)).rollback(
-                "user",restart=restart_depth_service if args.restart_depth_service else None)
-        print(json.dumps({'active_bundle_id':selected,'state':'rolled_back'},separators=(',',':')))
+    if args.command == "web-detect-worker":
+        run_web_detect_worker(Path(args.state_root), Path(args.data_socket), args.idle_timeout)
+        return
+    try:
+        if args.command == "solve": print(solve(args))
+        elif args.command == "matrix": print(solve_matrix(args))
+        elif args.command == "validate": print(validate_bundle(Path(args.bundle), trusted_keys=Path(args.factory_trust) if args.factory_trust else None)["bundle_id"])
+        elif args.command == "provisioning-status": print(json.dumps(provisioning_status(Path(args.state_root), Path(args.factory_trust))))
+        elif args.command == "activate": print(CalibrationStore(Path(args.state_root), Path(args.factory_trust)).activate(Path(args.bundle), args.namespace))
+        elif args.command == "rollback": print(CalibrationStore(Path(args.state_root), Path(args.factory_trust)).rollback(args.namespace))
+        elif args.command == "recover": print(json.dumps({"recovered": CalibrationStore(
+            Path(args.state_root), Path(args.factory_trust)).recover_before_start()}))
+        elif args.command == "web-cleanup": print(json.dumps({"removed_sessions": cleanup_web_sessions(Path(args.state_root))}))
+        elif args.command == "web-create": print(json.dumps(create_web_session(
+            Path(args.state_root), json.loads(args.configuration_json)), separators=(",", ":")))
+        elif args.command == "web-status": print(json.dumps(read_web_status(
+            Path(args.state_root), args.session), separators=(",", ":")))
+        elif args.command == "web-capture": print(json.dumps(analyze_web_capture(
+            Path(args.state_root), args.session, args.capture, args.wait_seconds,
+            Path(args.request_root) if args.request_root else None), separators=(",", ":")))
+        elif args.command == "web-solve": print(json.dumps(solve_web_session(
+            Path(args.state_root), args.session), separators=(",", ":")))
+        elif args.command == "web-activate": print(json.dumps(activate_web_session(
+            Path(args.state_root), args.session, restart_depth=args.restart_depth_service),
+            separators=(",", ":")))
+        elif args.command == "web-rollback":
+            if args.restart_depth_service and Path(args.state_root) == Path('/var/lib/nuvo-depth'):
+                from nuvo_calibration_control import rollback
+                selected = rollback(Path('/'), 'user', lock_timeout=5)['bundle_id']
+            else:
+                selected = CalibrationStore(Path(args.state_root)).rollback(
+                    "user",restart=restart_depth_service if args.restart_depth_service else None)
+            print(json.dumps({'active_bundle_id':selected,'state':'rolled_back'},separators=(',',':')))
+    except (ValueError, RuntimeError) as error:
+        if args.command.startswith("web-"):
+            print(str(error), file=sys.stderr)
+            raise SystemExit(1) from None
+        raise
 
 
 if __name__ == "__main__": main()

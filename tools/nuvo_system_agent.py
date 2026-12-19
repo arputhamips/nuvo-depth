@@ -71,7 +71,7 @@ def execute(request: dict) -> dict:
         if not isinstance(value,dict): raise ValueError("encoding configuration must be an object")
         allowed={"schema_version","mode","codec","source","width","height","cadence_hz","bitrate_bps","jpeg_quality","keyframe_interval","threads","low_latency","preset"}
         if set(value)!=allowed: raise ValueError("encoding configuration fields are incomplete or unknown")
-        if value.get("schema_version")!=1 or value.get("mode") not in {"raw","encoded","both"} or value.get("codec") not in {"h264","jpeg"} or value.get("source") not in {"left_rectified","right_rectified","left_color","right_color","disparity","depth","left_mono","right_mono","left_rgb","right_rgb","left_rectified_rgb","right_rectified_rgb","rectified_stereo","rectified_stereo_rgb"} or value.get("preset") not in {"ultrafast","superfast","veryfast","faster","fast"}:
+        if value.get("schema_version")!=1 or value.get("mode") not in {"raw","encoded","both"} or value.get("codec") not in {"h264","jpeg"} or value.get("source") not in {"left_rectified","right_rectified","left_color","right_color","disparity","depth","left_mono","right_mono","left_rgb","right_rgb","left_rectified_rgb","right_rectified_rgb","rectified_stereo","rectified_stereo_rgb","raw_stereo"} or value.get("preset") not in {"ultrafast","superfast","veryfast","faster","fast"}:
             raise ValueError("invalid encoding configuration")
         numbers=("width","height","cadence_hz","bitrate_bps","jpeg_quality","keyframe_interval","threads")
         if any(isinstance(value.get(name),bool) or not isinstance(value.get(name),int) for name in numbers) or not isinstance(value.get("low_latency"),bool):
@@ -154,8 +154,8 @@ def execute(request: dict) -> dict:
     result=json.loads(completed.stdout)
     if operation.startswith("calibration.") and isinstance(result,dict) and isinstance(result.get("captures"),list):
         # The device store retains the full session. The live console needs the
-        # newest detection, not hundreds of repeated camera telemetry records.
-        # Keep response size independent of the number of captured images.
+        # newest detection plus compact summaries, not hundreds of repeated
+        # camera telemetry records. Keep response size within the transport bound.
         history=result["captures"]
         cells=set()
         for item in history:
@@ -166,9 +166,33 @@ def execute(request: dict) -> dict:
                     not math.isfinite(x) or not math.isfinite(y)): continue
             cells.add(max(0,min(2,math.floor(y*3)))*3+max(0,min(2,math.floor(x*3))))
         coverage={**result.get("coverage",{}),"occupied_cell_indices":sorted(cells)}
-        result={**result,"captures":history[-1:],"capture_history_total":len(history),
+        start_index=max(0,len(history)-40)
+        summaries=[]
+        for index,item in enumerate(history[start_index:],start=start_index+1):
+            quality=item.get("quality") if isinstance(item.get("quality"),dict) else {}
+            left_q=quality.get("left") if isinstance(quality.get("left"),dict) else None
+            right_q=quality.get("right") if isinstance(quality.get("right"),dict) else None
+            lx=left_q.get("center_x") if left_q else None
+            ly=left_q.get("center_y") if left_q else None
+            summaries.append({
+                "index":index,
+                "capture_id":str(item.get("capture_id","")),
+                "accepted":bool(item.get("accepted",False)),
+                "common_corners":int(item.get("common_corners",0)),
+                "reasons":list(item.get("reasons",[])),
+                "center_x":round(float(lx),4) if isinstance(lx,(int,float)) and math.isfinite(lx) else None,
+                "center_y":round(float(ly),4) if isinstance(ly,(int,float)) and math.isfinite(ly) else None,
+                "corner_counts_left":list(left_q.get("corner_counts",[0,0,0,0])) if left_q else [0,0,0,0],
+                "corner_counts_right":list(right_q.get("corner_counts",[0,0,0,0])) if right_q else [0,0,0,0],
+                "max_radius_left":round(float(left_q.get("max_radius_fraction",0.0)),4) if left_q else 0.0,
+                "max_radius_right":round(float(right_q.get("max_radius_fraction",0.0)),4) if right_q else 0.0,
+            })
+        result={**result,"captures":history[-1:],"capture_summaries":summaries,
+                "capture_history_total":len(history),
                 "capture_history_included":min(len(history),1),
                 "capture_history_truncated":len(history)>1,"coverage":coverage}
+        while summaries and len(json.dumps({"status":"ok","result":result},sort_keys=True,separators=(",",":")).encode())>MAXIMUM_RESPONSE-2048:
+            summaries.pop(0)
     return {"status":"ok","result":result}
 
 

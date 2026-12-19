@@ -221,6 +221,143 @@ class SessionTest(unittest.TestCase):
         self.assertEqual((store.calibrations / "user/active").resolve().name, previous)
         self.assertEqual(json.loads((store.transactions / "calibration-pending.json").read_text())["state"], "aborted")
 
+    def test_session_status_enrichment_corner_counts_and_clean_cli_errors(self):
+        import subprocess
+        import sys
+        import numpy as np
+        self.assertEqual(self.status["target"]["squares_x"], 7)
+        self.assertEqual(self.status["thresholds"]["minimum_pairs"], 12)
+        coverage = self.status["coverage"]
+        self.assertEqual(coverage["corner_counts_left"], [0, 0, 0, 0])
+        self.assertEqual(coverage["corner_counts_right"], [0, 0, 0, 0])
+        self.assertEqual(coverage["corner_box"]["target_corners"], 8)
+        self.assertEqual(coverage["cell_counts"], [0] * 9)
+        self.assertEqual(coverage["size_band_counts"], {"near": 0, "mid": 0, "far": 0})
+        # Verify corner_counts classifies TL, TR, BL, BR on a 728x544 grid.
+        image = np.full((544, 728), 120, np.uint8)
+        corners = np.array([
+            [[10.0, 10.0]],    # TL
+            [[100.0, 50.0]],   # TL
+            [[700.0, 20.0]],   # TR
+            [[20.0, 500.0]],   # BL
+            [[710.0, 520.0]],  # BR
+            [[364.0, 272.0]],  # center (not in any corner box)
+        ], dtype=np.float32)
+        metrics = CALIBRATION._capture_metrics(image, corners)
+        self.assertEqual(metrics["corner_counts"], [2, 1, 1, 1])
+        cov = CALIBRATION._coverage([{
+            "accepted": True,
+            "quality": {"left": metrics, "right": {**metrics, "corner_counts": [1, 2, 0, 3]}},
+        }])
+        self.assertEqual(cov["corner_counts_left"], [2, 1, 1, 1])
+        self.assertEqual(cov["corner_counts_right"], [1, 2, 0, 3])
+        self.assertEqual(cov["occupied_cell_indices"], [4])
+        self.assertEqual(cov["cell_counts"][4], 1)
+        # Verify web-solve reports clean plain-text stderr error with no traceback.
+        completed = subprocess.run(
+            [sys.executable, str(ROOT / "tools/calibration/nuvo_calibration.py"),
+             "web-solve", "--state-root", str(self.root), "--session", self.session],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(completed.returncode, 1)
+        self.assertNotIn("Traceback", completed.stderr)
+        self.assertIn("not enough", completed.stderr.lower())
+
+    def test_web_detect_worker_detects_synthetic_charuco_pair(self):
+        import array
+        import fcntl
+        import socket
+        import struct
+        import subprocess
+        import sys
+        import threading
+        import cv2
+        import numpy as np
+        board = CALIBRATION._charuco_board(self.config)
+        rendered = CALIBRATION._draw_charuco_board(board, (480, 340), margin_size=16)
+        # Map pure 0/255 synthetic pixels into non-clipped camera grayscale [40..215].
+        rendered = (rendered.astype(np.float32) * (175.0 / 255.0) + 40.0).astype(np.uint8)
+        canvas = np.full((544, 728), 215, np.uint8)
+        canvas[102:442, 124:604] = rendered
+        sock_path = self.root / "data.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        listener.bind(str(sock_path))
+        listener.listen(2)
+        listener.settimeout(3.0)
+        raw_bytes = canvas.tobytes()
+        payload = raw_bytes + raw_bytes
+        metadata = json.dumps({
+            "schema_version": 1, "capture_sequence": 42, "capture_time_ns": 987654321,
+            "products": [
+                {"kind": "left_mono", "format": "gray8", "offset": 0, "length": len(raw_bytes), "width": 728, "height": 544},
+                {"kind": "right_mono", "format": "gray8", "offset": len(raw_bytes), "length": len(raw_bytes), "width": 728, "height": 544},
+            ],
+        }).encode("utf-8")
+        wire = struct.pack(">4sHHHHIQQ", b"NUV1", 1, 0, 5, 0, len(metadata), len(payload), 42) + metadata + payload
+
+        def serve_one():
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                return
+            with conn:
+                conn.settimeout(3.0)
+                sub = conn.recv(64)
+                if sub[:4] == b"NVS2":
+                    conn.send(b"NVA2")
+                wait_pkt = conn.recv(64)
+                if wait_pkt[:4] == b"NVW2":
+                    fd = os.memfd_create("detect-test", os.MFD_ALLOW_SEALING)
+                    try:
+                        os.write(fd, wire)
+                        fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
+                                    fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+                        cursor = bytes((1,)) + bytes(15) + struct.pack(">QQ", 1, 42)
+                        conn.sendmsg([b"NVR2" + bytes(4) + struct.pack(">Q", len(wire)) + cursor],
+                                     [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+                    finally:
+                        os.close(fd)
+
+        server = threading.Thread(target=serve_one, daemon=True)
+        server.start()
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "tools/calibration/nuvo_calibration.py"),
+                 "web-detect-worker", "--state-root", str(self.root),
+                 "--data-socket", str(sock_path), "--idle-timeout", "5"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+                proc.stdin.write(json.dumps({"session_id": self.session}) + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                proc.stdin.close()
+                stderr_text = proc.stderr.read()
+                proc.stdout.close()
+                proc.stderr.close()
+                proc.wait(timeout=5)
+                self.assertEqual(proc.returncode, 0, stderr_text)
+            finally:
+                if proc.poll() is None:
+                    proc.kill(); proc.wait(timeout=2)
+            reply = json.loads(line)
+            self.assertEqual(reply["status"], "ok", reply)
+            result = reply["result"]
+            self.assertEqual(result["capture_sequence"], 42)
+            self.assertEqual(result["width"], 728)
+            self.assertEqual(result["height"], 544)
+            self.assertGreaterEqual(result["common_corners"], 20)
+            self.assertTrue(result["quality_ok"])
+            self.assertFalse(result["duplicate"])
+            self.assertTrue(result["ready_to_capture"])
+            self.assertEqual(len(result["left_corners"]), len(result["right_corners"]))
+            self.assertEqual(len(result["common_ids"]), result["common_corners"])
+            self.assertEqual(len(result["metrics"]["left"]["corner_counts"]), 4)
+        finally:
+            server.join(timeout=3)
+            listener.close()
+
 
 if __name__ == "__main__":
     unittest.main()
