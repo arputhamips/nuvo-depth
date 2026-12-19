@@ -142,6 +142,8 @@ def main() -> None:
         assert f'id="{identifier}"' in html, f"Calibrate must own {identifier}"
     assert '<option value="raw_stereo">' in html
     assert 'Start with the default Balanced profile' in html
+    assert '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,' in html
+    assert parser.controls["calibrationSensorMode"]["pattern"] == r"[A-Za-z0-9][A-Za-z0-9._\-]{0,127}"
     assert html.count('<details class="calibration-board">') == 1, "board and threshold fields use one disclosure"
     assert 'From camera to useful depth.' not in html
     for identifier in ("encodingReset", "algorithmReset", "outputSpecTable"):
@@ -165,6 +167,8 @@ def main() -> None:
         subprocess.run([node,str(ROOT/"tests/web_calibration_status_test.js")],check=True)
         for asset in ("app.js","device-settings.js","frame-codec.js"):
             subprocess.run([node,"--check",str(ROOT/"web"/asset)],check=True)
+        patterns=[control["pattern"] for control in parser.controls.values() if "pattern" in control]
+        subprocess.run([node,"-e","let v=true;try{new RegExp('','v')}catch{v=false};for(const p of JSON.parse(process.argv[1]))new RegExp('^(?:'+p+')$',v?'v':'u')",json.dumps(patterns)],check=True)
     print(f"UI contract OK: {len(parser.pages)} pages, {len(parser.ids)} unique IDs")
 
 

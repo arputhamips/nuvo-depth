@@ -142,11 +142,13 @@ server.on('upgrade',(request,socket)=>{socket.on('error',()=>{});socket.end('HTT
   if(process.argv.includes('--serve-only')){console.log(JSON.stringify({fixture:true,origin:`http://127.0.0.1:${server.address().port}/`,mode:'synthetic polling only'}));return;}
   const executable=process.env.BROWSER_EXECUTABLE||(process.platform==='win32'?'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe':undefined);
   const browser=await chromium.launch({headless:true,...(executable?{executablePath:executable}:{})});
-  let context,page;const errors=[],checks=[];
+  let context,page;const errors=[],consoleIssues=[],faviconRequests=[],checks=[];
   try{
     context=await browser.newContext({acceptDownloads:true,viewport:{width:1440,height:1050}});
     await context.tracing.start({screenshots:true,snapshots:true,sources:true});page=await context.newPage();
-    page.on('pageerror',error=>errors.push(error.stack||error.message));const url=`http://127.0.0.1:${server.address().port}/`;
+    page.on('pageerror',error=>errors.push(error.stack||error.message));
+    page.on('console',msg=>{const text=msg.text();if(msg.type()==='error'&&(/Pattern attribute|Invalid regular expression|favicon\.ico/i.test(text)))consoleIssues.push(text);});
+    page.on('request',req=>{if(new URL(req.url()).pathname==='/favicon.ico')faviconRequests.push(req.url());});const url=`http://127.0.0.1:${server.address().port}/`;
     const active=()=>page.locator('.page.active').getAttribute('id');
     await page.goto(url);
     for(const id of ['exposureForm','algorithmForm','encodingForm'])assert.equal(await page.locator(`#${id} button[type="submit"]`).count(),1,`${id} must retain its submit control after HTML parser repair`);
@@ -348,7 +350,10 @@ server.on('upgrade',(request,socket)=>{socket.on('error',()=>{});socket.end('HTT
     await page.reload();await page.waitForFunction(()=>document.querySelector('#calibrationState').textContent==='Status unavailable/error');
     await page.goto(url+'#calibration');assert.match(await page.textContent('#calibrationReadinessMessage'),/another device/);assert.match(await page.textContent('#calibrationReadinessAction'),/original compatible bundle/);
     assert.equal(await page.locator('details.calibration-board').getAttribute('open'),null);
-    checks.push('pending calibration','accepted calibration with unavailable camera','specific readiness recovery','board and threshold fields collapsed');
+    assert.equal(await page.locator('#calibrationSensorMode').evaluate(el=>el.checkValidity()),true,'calibrationSensorMode pattern is valid under HTML5 /v regex mode');
+    assert.deepEqual(faviconRequests,[],'inline SVG favicon prevents /favicon.ico 404 requests');
+    assert.deepEqual(consoleIssues,[],'no HTML pattern regex or favicon console errors');
+    checks.push('pending calibration','accepted calibration with unavailable camera','specific readiness recovery','board and threshold fields collapsed','inline favicon and valid /v sensor-mode pattern');
     assert.deepEqual(errors,[]);fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({fixture:true,network_policy:'synthetic path inventory for UI only; real gateway/Pi suites cover discovery and admission',checks,pageErrors:errors},null,2));
     console.log(`Browser unified-console and first-use journeys: ${checks.length} fixture checks passed; no page errors.`);
   }catch(error){

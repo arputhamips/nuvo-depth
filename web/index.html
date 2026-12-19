@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#111316">
   <title>Nuvo Depth</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2024%2024'%3E%3Ccircle%20cx='12'%20cy='12'%20r='10'%20fill='%23111316'%20stroke='%23e6e8eb'%20stroke-width='2'/%3E%3Cpath%20d='M12%202a10%2010%200%200%200%200%2020Z'%20fill='%23e6e8eb'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -318,7 +319,7 @@
             <label>Maximum holdout epipolar p95<input id="calibrationMaximumEpipolar" type="number" min="0.05" max="5" step="0.01" value="0.5" required data-unit="px"></label>
             <label>Baseline tolerance<input id="calibrationBaselineTolerance" type="number" min="0.1" max="100" step="0.1" value="2" required data-unit="mm"></label>
             <label>Minimum coverage score<input id="calibrationMinimumCoverage" type="number" min="0.1" max="1" step="0.05" value="0.65" required></label>
-            <label>Sensor mode<input id="calibrationSensorMode" value="imx296-728x544" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" required></label>
+            <label>Sensor mode<input id="calibrationSensorMode" value="imx296-728x544" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" required></label>
             <label>Image width<input id="calibrationWidth" type="number" min="64" max="8192" value="728" required data-unit="px"></label>
             <label>Image height<input id="calibrationHeight" type="number" min="64" max="8192" value="544" required data-unit="px"></label>
             <label>Qualified frame rates <small>Comma-separated; same readout only</small><input id="calibrationRates" value="60" required></label>
