@@ -6,11 +6,20 @@ It builds without OpenCV, libcamera, FFmpeg, ROS or appliance installation.
 The stable C decoder ABI remains unchanged.
 
 ```bash
-sudo apt install cmake ninja-build g++ nlohmann-json3-dev libboost-system-dev libssl-dev libc-ares-dev
+sudo apt install cmake ninja-build g++ python3 nlohmann-json3-dev libboost-dev libssl-dev libc-ares-dev
 cmake -S sdk/cpp -B build/cpp-client -G Ninja -DNUVO_CLIENT_BUILD_TESTS=ON
 cmake --build build/cpp-client -j2
 ctest --test-dir build/cpp-client --output-on-failure
 cmake --install build/cpp-client --prefix /your/prefix
+```
+
+A minimal standalone consumer example is in `sdk/cpp/examples/` (not copied
+into exported vendor snapshots):
+
+```bash
+cmake -S sdk/cpp/examples -B build/cpp-quickstart -DCMAKE_PREFIX_PATH=/your/prefix
+cmake --build build/cpp-quickstart -j2
+./build/cpp-quickstart --frames 5
 ```
 
 Use `-DNUVO_CLIENT_WITH_HTTPS=OFF` to omit Boost/OpenSSL/c-ares. This option does not

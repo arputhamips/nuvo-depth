@@ -774,6 +774,14 @@ def _capture_metrics(image, corners) -> dict:
     center = np.mean(points, axis=0)
     rectangle = cv2.minAreaRect(points.astype(np.float32))
     clipped = float(np.mean((region <= 3) | (region >= 252))) if region.size else 1.0
+    half_w, half_h = width * 0.5, height * 0.5
+    max_radius = max(math.hypot((float(px) - half_w) / half_w,
+                                (float(py) - half_h) / half_h) / math.sqrt(2.0)
+                     for px, py in points) if len(points) else 0.0
+    outer_boxes = sorted({
+        min(2, max(0, int(py * 3 / height))) * 3 + min(2, max(0, int(px * 3 / width)))
+        for px, py in points
+    } - {4})
     return {
         "sharpness": float(cv2.Laplacian(region, cv2.CV_64F).var()) if region.size else 0.0,
         "mean_luma": float(np.mean(region)) if region.size else 0.0,
@@ -781,6 +789,8 @@ def _capture_metrics(image, corners) -> dict:
         "board_area_fraction": area_fraction,
         "center_x": float(center[0] / width), "center_y": float(center[1] / height),
         "angle_deg": float(rectangle[2]),
+        "max_radius_fraction": round(float(max_radius), 4),
+        "outer_boxes": outer_boxes,
     }
 
 
@@ -788,17 +798,30 @@ def _coverage(captures: list[dict]) -> dict:
     accepted = [item for item in captures if item.get("accepted")]
     cells = set()
     bands = set()
+    outer_left = set()
+    outer_right = set()
+    max_radius_left = 0.0
+    max_radius_right = 0.0
     for item in accepted:
         metric = item["quality"]["left"]
         cells.add((min(2, int(metric["center_x"] * 3)),
                    min(2, int(metric["center_y"] * 3))))
         area = metric["board_area_fraction"]
         bands.add("near" if area >= .22 else "mid" if area >= .07 else "far")
+        outer_left.update(metric.get("outer_boxes", ()))
+        max_radius_left = max(max_radius_left, float(metric.get("max_radius_fraction", 0.0)))
+        right_metric = item.get("quality", {}).get("right")
+        if isinstance(right_metric, dict):
+            outer_right.update(right_metric.get("outer_boxes", ()))
+            max_radius_right = max(max_radius_right, float(right_metric.get("max_radius_fraction", 0.0)))
     cell_score = len(cells) / 9.0
     distance_score = len(bands) / 3.0
     score = .75 * cell_score + .25 * distance_score
     return {"score": round(score, 4), "occupied_cells": len(cells),
-            "total_cells": 9, "size_bands": sorted(bands)}
+            "total_cells": 9, "size_bands": sorted(bands),
+            "outer_boxes_left": sorted(outer_left), "outer_boxes_right": sorted(outer_right),
+            "max_radius_left": round(max_radius_left, 4),
+            "max_radius_right": round(max_radius_right, 4)}
 
 
 def _is_duplicate_pose(existing: list[dict], metric: dict) -> bool:
@@ -1504,7 +1527,7 @@ def _activate_web_session(state_root: Path, session_id: str, *,
         raise ValueError("only a passing calibration can be activated")
     if restart_depth and state_root == Path('/var/lib/nuvo-depth'):
         from nuvo_calibration_control import import_bundle
-        bundle_id = import_bundle(Path('/'),directory/'bundle')['bundle_id']
+        bundle_id = import_bundle(Path('/'), directory/'bundle', lock_timeout=5)['bundle_id']
     else:
         bundle_id = CalibrationStore(state_root).activate(
             directory / "bundle", "user",
@@ -1598,7 +1621,7 @@ def main() -> None:
     elif args.command == "web-rollback":
         if args.restart_depth_service and Path(args.state_root) == Path('/var/lib/nuvo-depth'):
             from nuvo_calibration_control import rollback
-            selected = rollback(Path('/'),'user')['bundle_id']
+            selected = rollback(Path('/'), 'user', lock_timeout=5)['bundle_id']
         else:
             selected = CalibrationStore(Path(args.state_root)).rollback(
                 "user",restart=restart_depth_service if args.restart_depth_service else None)

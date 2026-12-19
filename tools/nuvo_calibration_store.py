@@ -447,10 +447,11 @@ class CalibrationStore:
         return bundle_id
 
     def rollback(self, namespace: str = "user", *,
-                 restart: Callable[[str | None], None] | None = None) -> str | None:
+                 restart: Callable[[str | None], None] | None = None,
+                 lock_timeout: float | None = None) -> str | None:
         if namespace not in {"user", "factory"}:
             raise ValueError("calibration namespace must be user or factory")
-        with exclusive_lock(self.root / ".calibration.lock"):
+        with exclusive_lock(self.root / ".calibration.lock", timeout=lock_timeout):
             if self._recover_pending(restart) and restart is not None:
                 raise RuntimeError("interrupted calibration transaction restored; retry the requested change")
             if (restart is not None and namespace == "user" and

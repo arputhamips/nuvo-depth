@@ -81,9 +81,63 @@ class MinimalCliTest(unittest.TestCase):
 
     def test_help_exposes_only_terminal_configuration_and_raw_output(self):
         result = subprocess.check_output([sys.executable, str(ROOT/'tools/nuvo_minimal_cli.py'), '--help'], text=True)
-        self.assertIn('configure', result); self.assertIn('depth', result)
+        self.assertIn('configure', result); self.assertIn('depth', result); self.assertIn('calibrate', result)
         for excluded in ('wifi', 'transport', 'encoding', 'identity', 'usb'):
             self.assertNotIn(excluded, result)
+
+    def test_calibrate_missing_binary_prints_install_guidance(self):
+        args = argparse.Namespace(operation='status', session='a'*32, json=False, calibration_binary=None)
+        with self.assertRaisesRegex(ValueError, 'nuvo-depth-calibration'):
+            cli.calibrate_dispatch(args, self.root)
+
+    def test_calibrate_create_capture_format_and_injection_guard(self):
+        (self.root/'var/lib/nuvo-depth/identity').mkdir(parents=True)
+        (self.root/'var/lib/nuvo-depth/identity/device.uuid').write_text('unit-123\n')
+        (self.root/'usr/share/nuvo-depth/calibration').mkdir(parents=True)
+        shutil.copyfile(ROOT/'config/calibration/nuvo_depth_100mm/profile.json',
+                        self.root/'usr/share/nuvo-depth/calibration/profile.json')
+        fake_tool = self.root/'nuvo-calibration'
+        fake_tool.write_text('#!/bin/sh\n')
+        fake_tool.chmod(0o755)
+        cfg = {'product': {'profile_id': 'balanced_728x544_10'},
+               'rig': {'sensor': 'imx296'},
+               'capture': {'width': 728, 'height': 544, 'target_hz': 10.0,
+                           'left_camera_index': 1, 'right_camera_index': 0}}
+        fake_status = {
+            'session_id': 'a'*32, 'accepted_pairs': 12, 'required_pairs': 30,
+            'coverage': {'occupied_cells': 5, 'total_cells': 9, 'size_bands': ['far', 'mid'],
+                         'outer_boxes_left': [0, 2, 6, 8], 'outer_boxes_right': [0, 2, 8],
+                         'max_radius_left': 0.85, 'max_radius_right': 0.87},
+            'captures': [{'accepted': True, 'common_corners': 64,
+                          'quality': {'left': {'sharpness': 210.4}}, 'reasons': []}],
+        }
+        calls = []
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(fake_status), '')
+        with mock.patch('nuvo_calibration_control.configuration', return_value=cfg):
+            create_args = argparse.Namespace(
+                operation='create', baseline_m=0.1002, squares_x=13, squares_y=9,
+                square_mm=34.0, marker_mm=25.0, dictionary='DICT_5X5_100',
+                minimum_pairs=30, minimum_shared_corners=20, maximum_rms_px=0.5,
+                maximum_epipolar_p95_px=0.5, baseline_tolerance_mm=2.0,
+                minimum_coverage=0.65, json=False, calibration_binary=str(fake_tool),
+            )
+            with mock.patch.object(cli.os, 'access', return_value=True):
+                result = cli.calibrate_dispatch(create_args, self.root, run=fake_run)
+        self.assertEqual(result['session_id'], 'a'*32)
+        payload = json.loads(calls[0][calls[0].index('--configuration-json') + 1])
+        self.assertEqual(payload['identity']['unit_id'], 'unit-123')
+        # Swapped CSI (1, 0) swaps left/right camera IDs cleanly.
+        self.assertTrue(payload['identity']['left_camera_id'].endswith('i2c@88000/imx296@1a'))
+        self.assertTrue(payload['identity']['right_camera_id'].endswith('i2c@80000/imx296@1a'))
+        line = cli.format_capture_line(fake_status)
+        self.assertIn('ACCEPT 12/30', line)
+        self.assertIn('outer=4/3of8', line)
+        self.assertIn('maxR=87%', line)
+        bad_args = argparse.Namespace(operation='status', session='../escape', json=False, calibration_binary=str(fake_tool))
+        with mock.patch.object(cli.os, 'access', return_value=True), self.assertRaises(ValueError):
+            cli.calibrate_dispatch(bad_args, self.root, run=fake_run)
 
 
 if __name__ == '__main__': unittest.main()

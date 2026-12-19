@@ -24,7 +24,16 @@ class QualificationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/"accuracy.csv"
             path.write_text("target_m,measured_m,valid\n1,1.01,1\n2,2.01,1\n3,3,0\n")
-            self.assertEqual(module.analyze(path,.02,.02,.6)["status"],"pass")
+            passed=module.analyze(path,.02,.02,.6)
+            self.assertEqual(passed["status"],"pass")
+            self.assertAlmostEqual(passed["median_abs_error_m"],.01)
             self.assertEqual(module.analyze(path,.02,.02,.9)["status"],"fail")
+            empty_valid=Path(directory)/"empty_valid.csv"
+            empty_valid.write_text("target_m,measured_m,valid\n1,1.0,0\n")
+            failed=module.analyze(empty_valid,.02,.02,.0)
+            self.assertEqual(failed["status"],"fail")
+            self.assertIsNone(failed["bias_m"])
+            self.assertIsNone(failed["rmse_m"])
+            self.assertIsNone(failed["median_abs_error_m"])
 
 if __name__=="__main__": unittest.main()

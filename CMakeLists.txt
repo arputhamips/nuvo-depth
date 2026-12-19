@@ -701,7 +701,7 @@ install(FILES deployment/systemd/nuvo-depth.tmpfiles.conf
   DESTINATION "lib/tmpfiles.d" RENAME nuvo-depth.conf
 )
 install(FILES deployment/avahi/nuvo-depth.service
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/avahi/services"
+  DESTINATION "${CMAKE_INSTALL_FULL_SYSCONFDIR}/avahi/services"
 )
 install(FILES
   docs/user-guide.md

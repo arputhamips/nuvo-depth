@@ -336,6 +336,7 @@ struct NativeActivityTelemetry {
   bool matcher_active{};
   bool depth_conversion_active{};
   bool encoding_active{};
+  bool uncalibrated_raw_only{};
   depthd::CpuDmabufMappingStats mappings;
 #if defined(DEPTHD_WITH_IMAGE_ENCODER)
   depthd::encoding::Stats encoding;
@@ -760,7 +761,8 @@ std::string frame_json(const depthd::FrameSetStorage& frame,
            << ",\"rectification_active\":" << (activity->rectification_active ? "true" : "false")
            << ",\"matcher_active\":" << (activity->matcher_active ? "true" : "false")
            << ",\"depth_conversion_active\":" << (activity->depth_conversion_active ? "true" : "false")
-           << ",\"encoding_active\":" << (activity->encoding_active ? "true" : "false");
+           << ",\"encoding_active\":" << (activity->encoding_active ? "true" : "false")
+           << ",\"uncalibrated_raw_only\":" << (activity->uncalibrated_raw_only ? "true" : "false");
 #if defined(DEPTHD_WITH_IMAGE_ENCODER)
     output << ",\"encoding_configuration_generation\":" << activity->encoding.configuration_generation
            << ",\"encoding_requested_revision\":" << json_string(activity->encoding.requested_revision)
@@ -1632,6 +1634,7 @@ int run_native_daemon(const PipelineArguments& arguments) {
       status_frame.metadata.right_rectified.grid = calibration.image_view.grid;
       status_frame.metadata.depth.grid = calibration.matching_view.grid;
       auto activity = latest_capture->activity;
+      activity.uncalibrated_raw_only = arguments.uncalibrated_raw_only;
       activity.matched_frames = matched_published;
       activity.matcher_statistics = matched_statistics;
       activity.matcher_statistics_capture_sequence = matched_statistics_sequence;
@@ -1709,6 +1712,7 @@ int run_native_daemon(const PipelineArguments& arguments) {
     final_status.metadata.right_rectified.grid = calibration.image_view.grid;
     final_status.metadata.depth.grid = calibration.matching_view.grid;
     auto activity = final_capture->activity;
+    activity.uncalibrated_raw_only = arguments.uncalibrated_raw_only;
     activity.matched_frames = matched_published;
     activity.matcher_statistics = matched_statistics;
     activity.matcher_statistics_capture_sequence = matched_statistics_sequence;

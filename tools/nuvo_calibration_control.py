@@ -465,13 +465,14 @@ def import_bundle(root, source, dry_run=False, run=subprocess.run, *,
                 'verified_capture_sequences':sequences,'readiness':readiness(root,run)}
 
 
-def rollback(root, namespace=None, run=subprocess.run):
+def rollback(root, namespace=None, run=subprocess.run, *, lock_timeout=None):
     root = Path(root)
     if namespace is None:
         namespace = 'factory' if (root/STATE/'calibrations/factory/active').is_symlink() else 'user'
     policy = CapturePolicy(root)
     store = CalibrationStore(root/STATE, root/'etc/nuvo-depth/factory-trust.json', policy)
-    selected = store.rollback(namespace, restart=lambda expected: restart_and_verify(root,policy,expected,run))
+    selected = store.rollback(namespace, restart=lambda expected: restart_and_verify(root,policy,expected,run),
+                              lock_timeout=lock_timeout)
     return {'rolled_back':True,'bundle_id':selected,'readiness':readiness(root,run)}
 
 
@@ -479,7 +480,7 @@ def preview_policy(root, enable, before, run=subprocess.run):
     target = copy.deepcopy(before)
     override_bytes = _override_bytes_from_snapshot(before)
     command = [arg for arg in service_configuration(root, run, policy_override_bytes=override_bytes)['command']
-               if arg != '--allow-provisional-depth']
+               if arg not in ('--allow-provisional-depth', '--uncalibrated-raw-only')]
     if enable:
         command.append('--allow-provisional-depth')
     content = '[Service]\nExecStart=\nExecStart=' + shlex.join(command) + '\n'

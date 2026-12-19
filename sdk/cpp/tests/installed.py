@@ -8,3 +8,7 @@ with tempfile.TemporaryDirectory() as directory:
     subprocess.run(['cmake','-S',str(source),'-B',str(root/'build'),'-DCMAKE_PREFIX_PATH='+str(prefix)],check=True)
     subprocess.run(['cmake','--build',str(root/'build')],check=True)
     subprocess.run([str(root/'build/consumer')],check=True)
+    examples=pathlib.Path(__file__).resolve().parents[1]/'examples'
+    if (examples/'CMakeLists.txt').is_file():
+        subprocess.run(['cmake','-S',str(examples),'-B',str(root/'example-build'),'-DCMAKE_PREFIX_PATH='+str(prefix)],check=True)
+        subprocess.run(['cmake','--build',str(root/'example-build')],check=True)

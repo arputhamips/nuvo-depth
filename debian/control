@@ -42,7 +42,7 @@ Description: Nuvo Depth native capture and processing core
 
 Package: nuvo-depth-platform-pi5
 Architecture: arm64
-Depends: nuvo-depth-core (= ${binary:Version}), raspi-config, iw, rfkill,
+Depends: nuvo-depth-core (= ${binary:Version}), raspi-config, raspi-utils-dt, iw, rfkill,
  libcamera-ipa (>= 0.7.2), rpicam-apps-core (>= 1.14.0), ${misc:Depends}
 Description: Raspberry Pi 5 platform integration for Nuvo Depth
  Contains the libcamera/GPIO capture backend and opt-in platform preparation

@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import struct
 import subprocess
 import sys
@@ -20,6 +21,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'lib/nuvo-depth'
 import nuvoctl as admin
 
 SERVICE = 'nuvo-depthd-native.service'
+CALIBRATION_BINARY = '/usr/lib/nuvo-depth/nuvo-calibration'
+SESSION_ID = re.compile(r'^[a-f0-9]{32}$')
+CAPTURE_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
 HEADER = struct.Struct('>4sHHHHIQQ')
 CONFLICTS = ('nuvo-depth', 'nuvo-depth-core', 'nuvo-depth-platform-pi5', 'nuvo-depth-tools', 'nuvo-depthd', 'nuvo-depth-factory')
 
@@ -159,6 +163,210 @@ def context_files(names, created):
         for output in files: output.close()
 
 
+def _calibration_tool_path(root: Path, override: str | None = None) -> str:
+    candidate = Path(override) if override else (root / CALIBRATION_BINARY.lstrip('/'))
+    if not candidate.is_file() or not os.access(candidate, os.X_OK):
+        raise ValueError(
+            f'Missing {candidate}; install the matching nuvo-depth-calibration package '
+            '(sudo apt install ./nuvo-depth-calibration_<version>_all.deb)'
+        )
+    return str(candidate)
+
+
+def _run_calibration(tool: str, arguments: list[str], *, timeout: int = 300, run=subprocess.run) -> dict:
+    result = run([tool, *arguments], capture_output=True, text=True, timeout=timeout, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or 'nuvo-calibration command failed')
+    return json.loads(result.stdout)
+
+
+def _validate_session_id(session_id: str) -> str:
+    if not SESSION_ID.fullmatch(session_id):
+        raise ValueError('unsafe calibration session id')
+    return session_id
+
+
+def _build_calibration_config(root: Path, args, run=subprocess.run) -> dict:
+    import nuvo_calibration_control as calibration_control
+    unit_path = root / 'var/lib/nuvo-depth/identity/device.uuid'
+    unit_id = unit_path.read_text(encoding='utf-8').strip()
+    if not unit_id:
+        raise ValueError('device UUID file is empty; initialize device state first')
+    cfg = calibration_control.configuration(root, run)
+    mapping = (cfg['capture']['left_camera_index'], cfg['capture']['right_camera_index'])
+    if mapping not in ((0, 1), (1, 0)):
+        raise ValueError('configured camera mapping must be (0, 1) or (1, 0)')
+    contract = json.loads((root / 'usr/share/nuvo-depth/calibration/profile.json').read_text(encoding='utf-8'))
+    left_id, right_id = (
+        (contract['left_camera_id'], contract['right_camera_id'])
+        if mapping == (0, 1)
+        else (contract['right_camera_id'], contract['left_camera_id'])
+    )
+    width = int(cfg['capture']['width'])
+    height = int(cfg['capture']['height'])
+    sensor = cfg['rig']['sensor']
+    sensor_mode = str(cfg['capture'].get('sensor_mode') or f'{sensor}_{width}x{height}')
+    return {
+        'schema_version': 1,
+        'identity': {
+            'unit_id': unit_id,
+            'left_camera_id': left_id,
+            'right_camera_id': right_id,
+        },
+        'profile': {
+            'preset_id': cfg['product']['profile_id'],
+            'sensor_mode': sensor_mode,
+            'image_width': width,
+            'image_height': height,
+            'frame_rates_hz': [float(cfg['capture']['target_hz'])],
+            'baseline_m': float(args.baseline_m),
+        },
+        'target': {
+            'type': 'charuco',
+            'squares_x': int(args.squares_x),
+            'squares_y': int(args.squares_y),
+            'square_m': float(args.square_mm) / 1000.0,
+            'marker_m': float(args.marker_mm) / 1000.0,
+            'dictionary': args.dictionary,
+        },
+        'thresholds': {
+            'minimum_pairs': int(args.minimum_pairs),
+            'minimum_shared_corners': int(args.minimum_shared_corners),
+            'maximum_rms_px': float(args.maximum_rms_px),
+            'maximum_epipolar_p95_px': float(args.maximum_epipolar_p95_px),
+            'baseline_tolerance_m': float(args.baseline_tolerance_mm) / 1000.0,
+            'minimum_coverage': float(args.minimum_coverage),
+        },
+    }
+
+
+def format_capture_line(status: dict) -> str:
+    cov = status.get('coverage') or {}
+    captures = status.get('captures') or []
+    last = captures[-1] if captures else {}
+    verdict = 'ACCEPT' if last.get('accepted') else 'RETAKE'
+    corners = last.get('common_corners', 0)
+    left_q = (last.get('quality') or {}).get('left') or {}
+    sharp = left_q.get('sharpness')
+    sharp_text = f'{sharp:.0f}' if isinstance(sharp, (int, float)) else '-'
+    outer_l = len(cov.get('outer_boxes_left') or ())
+    outer_r = len(cov.get('outer_boxes_right') or ())
+    max_r = max(float(cov.get('max_radius_left') or 0.0), float(cov.get('max_radius_right') or 0.0)) * 100.0
+    bands = ','.join(cov.get('size_bands') or ()) or '-'
+    reasons = '; '.join(last.get('reasons') or ())
+    line = (
+        f"{verdict} {status.get('accepted_pairs', 0)}/{status.get('required_pairs', 0)} "
+        f"cells={cov.get('occupied_cells', 0)}/{cov.get('total_cells', 9)} "
+        f"bands=[{bands}] outer={outer_l}/{outer_r}of8 maxR={max_r:.0f}% "
+        f"corners={corners} sharp={sharp_text}"
+    )
+    return f'{line} | {reasons}' if reasons else line
+
+
+def calibrate_dispatch(args, root: Path, *, run=subprocess.run, input_fn=input, out=sys.stdout) -> dict:
+    mutating = args.operation in ('create', 'capture', 'solve', 'activate', 'rollback', 'run')
+    if mutating and root == Path('/') and os.geteuid() != 0:
+        raise ValueError('run calibration commands with sudo')
+    state_root = str(root / 'var/lib/nuvo-depth')
+    request_root = str(root / 'run/nuvo-depth/calibration/requests')
+    tool = _calibration_tool_path(root, getattr(args, 'calibration_binary', None))
+    if args.operation == 'create':
+        config = _build_calibration_config(root, args, run=run)
+        return _run_calibration(tool, ['web-create', '--state-root', state_root,
+                                       '--configuration-json', json.dumps(config, separators=(',', ':'))],
+                                timeout=30, run=run)
+    if args.operation == 'status':
+        session = _validate_session_id(args.session)
+        return _run_calibration(tool, ['web-status', '--state-root', state_root, '--session', session],
+                                timeout=15, run=run)
+    if args.operation == 'capture':
+        session = _validate_session_id(args.session)
+        capture_id = args.capture_id or f'cap_{time.time_ns()}'
+        if not CAPTURE_ID.fullmatch(capture_id):
+            raise ValueError('unsafe capture id')
+        return _run_calibration(tool, ['web-capture', '--state-root', state_root, '--session', session,
+                                       '--capture', capture_id, '--wait-seconds', str(args.wait_seconds),
+                                       '--request-root', request_root],
+                                timeout=max(30, int(args.wait_seconds) + 20), run=run)
+    if args.operation == 'solve':
+        session = _validate_session_id(args.session)
+        return _run_calibration(tool, ['web-solve', '--state-root', state_root, '--session', session],
+                                timeout=420, run=run)
+    if args.operation == 'activate':
+        session = _validate_session_id(args.session)
+        cmd = ['web-activate', '--state-root', state_root, '--session', session]
+        if not args.no_restart:
+            cmd.append('--restart-depth-service')
+        return _run_calibration(tool, cmd, timeout=300, run=run)
+    if args.operation == 'rollback':
+        cmd = ['web-rollback', '--state-root', state_root]
+        if not args.no_restart:
+            cmd.append('--restart-depth-service')
+        return _run_calibration(tool, cmd, timeout=300, run=run)
+    if args.operation == 'run':
+        import nuvo_calibration_control as calibration_control
+        ready = calibration_control.readiness(root, run)
+        if ready.get('camera_service', {}).get('status') != 'running':
+            raise RuntimeError(
+                'depthd is not running; start it first (for an uncalibrated unit, run '
+                'depthd --uncalibrated-raw-only --run or enable preview briefly before capturing)'
+            )
+        config = _build_calibration_config(root, args, run=run)
+        status = _run_calibration(tool, ['web-create', '--state-root', state_root,
+                                         '--configuration-json', json.dumps(config, separators=(',', ':'))],
+                                  timeout=30, run=run)
+        session = _validate_session_id(status['session_id'])
+        print(f'Created calibration session {session}. Press Enter to capture, "s" to solve, "q" to quit.',
+              file=out, flush=True)
+        index = 1
+        while True:
+            answer = input_fn('> ').strip().lower()
+            if answer == 'q':
+                return status
+            if answer == 's':
+                break
+            if answer != '':
+                print('Enter=capture, s=solve, q=quit', file=out, flush=True)
+                continue
+            capture_id = f'cap_{index:03d}'
+            index += 1
+            status = _run_calibration(tool, ['web-capture', '--state-root', state_root, '--session', session,
+                                             '--capture', capture_id, '--wait-seconds', str(args.wait_seconds),
+                                             '--request-root', request_root],
+                                      timeout=max(30, int(args.wait_seconds) + 20), run=run)
+            print(format_capture_line(status), file=out, flush=True)
+        print(f'Solving session {session} (may take several minutes on Pi 5)...', file=out, flush=True)
+        status = _run_calibration(tool, ['web-solve', '--state-root', state_root, '--session', session],
+                                  timeout=420, run=run)
+        validation = status.get('validation') or {}
+        print(json.dumps({'state': status.get('state'), 'bundle_id': status.get('bundle_id'),
+                          'validation': validation}, sort_keys=True, indent=2), file=out, flush=True)
+        if status.get('state') != 'passed':
+            return status
+        confirm = input_fn('Activate this calibration bundle and restart depthd? [y/N]: ').strip().lower()
+        if confirm in ('y', 'yes'):
+            status = _run_calibration(tool, ['web-activate', '--state-root', state_root, '--session', session,
+                                             '--restart-depth-service'], timeout=300, run=run)
+            print(f"Activated bundle {status.get('bundle_id')}.", file=out, flush=True)
+        return status
+    raise ValueError(f'unknown calibrate operation: {args.operation}')
+
+
+def _add_calibration_target_args(parser):
+    parser.add_argument('--baseline-m', type=float, required=True, help='Measured physical baseline in metres')
+    parser.add_argument('--squares-x', type=int, default=13)
+    parser.add_argument('--squares-y', type=int, default=9)
+    parser.add_argument('--square-mm', type=float, default=34.0)
+    parser.add_argument('--marker-mm', type=float, default=25.0)
+    parser.add_argument('--dictionary', default='DICT_5X5_100')
+    parser.add_argument('--minimum-pairs', type=int, default=30)
+    parser.add_argument('--minimum-shared-corners', type=int, default=20)
+    parser.add_argument('--maximum-rms-px', type=float, default=0.50)
+    parser.add_argument('--maximum-epipolar-p95-px', type=float, default=0.50)
+    parser.add_argument('--baseline-tolerance-mm', type=float, default=2.0)
+    parser.add_argument('--minimum-coverage', type=float, default=0.65)
+
+
 def cli_parser():
     parser = argparse.ArgumentParser(prog='nuvoctl', description=__doc__)
     parser.add_argument('--root', type=Path, default=Path('/'), help=argparse.SUPPRESS)
@@ -169,6 +377,34 @@ def cli_parser():
     nuvo_ros_environment.add_command(commands)
     import nuvo_calibration_control
     nuvo_calibration_control.add_commands(commands)
+    calibrate = commands.add_parser(
+        'calibrate',
+        help='Headless ChArUco calibration session workflow (requires nuvo-depth-calibration)',
+    ).add_subparsers(dest='operation', required=True)
+    for op in ('create', 'run'):
+        sub = calibrate.add_parser(op)
+        _add_calibration_target_args(sub)
+        if op == 'run':
+            sub.add_argument('--wait-seconds', type=float, default=8.0)
+        sub.add_argument('--json', action='store_true')
+        sub.add_argument('--calibration-binary', help=argparse.SUPPRESS)
+    for op in ('status', 'solve', 'activate'):
+        sub = calibrate.add_parser(op)
+        sub.add_argument('--session', required=True)
+        if op == 'activate':
+            sub.add_argument('--no-restart', action='store_true')
+        sub.add_argument('--json', action='store_true')
+        sub.add_argument('--calibration-binary', help=argparse.SUPPRESS)
+    cap = calibrate.add_parser('capture')
+    cap.add_argument('--session', required=True)
+    cap.add_argument('--capture-id')
+    cap.add_argument('--wait-seconds', type=float, default=8.0)
+    cap.add_argument('--json', action='store_true')
+    cap.add_argument('--calibration-binary', help=argparse.SUPPRESS)
+    rb = calibrate.add_parser('rollback')
+    rb.add_argument('--no-restart', action='store_true')
+    rb.add_argument('--json', action='store_true')
+    rb.add_argument('--calibration-binary', help=argparse.SUPPRESS)
     commands.add_parser('configure', help='Guided exposure and stereo configuration')
     config = commands.add_parser('config').add_subparsers(dest='operation', required=True)
     config.add_parser('show')
@@ -203,6 +439,14 @@ def main(argv=None):
         print(json.dumps(nuvo_ros_environment.environment(root), sort_keys=True, indent=2))
         return
     if args.command == 'depth': return depth_output(args)
+    if args.command == 'calibrate':
+        result = calibrate_dispatch(args, root)
+        if args.operation == 'capture' and not args.json:
+            print(format_capture_line(result))
+            return
+        if args.operation != 'run' or args.json:
+            print(json.dumps(result, sort_keys=True, indent=2, allow_nan=False))
+        return
     if args.command in ('start', 'stop', 'restart'):
         subprocess.run(['systemctl', args.command, SERVICE], check=True)
         return
@@ -224,8 +468,10 @@ def install_preflight(root: Path, run=subprocess.run, *, kernel=None, allow_unte
         raise ValueError('minimal capture requires a Raspberry Pi 5')
     values = dict(line.split('=', 1) for line in (root/'etc/os-release').read_text().splitlines() if '=' in line)
     codename = values.get('VERSION_CODENAME', '').strip('"') or 'unknown'
-    if codename != 'trixie' and not allow_untested_platform:
-        raise ValueError('use Raspberry Pi OS Lite 64-bit Trixie (or pass --allow-untested-platform)')
+    if codename != 'trixie':
+        if not allow_untested_platform:
+            raise ValueError('use Raspberry Pi OS Lite 64-bit Trixie (or pass --allow-untested-platform)')
+        print(f'WARNING: OS codename {codename!r} is outside the qualified cohort (--allow-untested-platform)', file=sys.stderr)
     arch = run(['dpkg', '--print-architecture'], check=True, capture_output=True, text=True).stdout.strip()
     if arch != 'arm64': raise ValueError('arm64 userspace is required')
     conflicts = []
@@ -277,14 +523,16 @@ def install_main(argv=None):
             if manifest.get('profile') != 'minimal': raise ValueError('select a minimal bundle')
             cohort = manifest['platform']
         state = install_preflight(Path('/'), allow_untested_platform=args.allow_untested_platform)
-        if state['kernel'] not in cohort['kernels'] and not args.allow_untested_platform:
-            raise ValueError('kernel is outside the artifact qualified cohort (pass --allow-untested-platform to override)')
+        if state['kernel'] not in cohort['kernels']:
+            if not args.allow_untested_platform:
+                raise ValueError('kernel is outside the artifact qualified cohort (pass --allow-untested-platform to override)')
+            print(f"WARNING: kernel {state['kernel']!r} is outside the qualified cohort (--allow-untested-platform)", file=sys.stderr)
         # Validate the managed boot changes before touching installed packages.
         preparation = admin.platform_prepare(Path('/'), False)
         old = subprocess.run(['dpkg-query', '-W', '-f=${Version}', 'nuvo-depth-minimal'], capture_output=True, text=True)
         args.existing_installation = old.returncode == 0 and bool(old.stdout.strip())
         version = subprocess.check_output(['dpkg-deb', '-f', str(packages[0]), 'Version'], text=True).strip()
-        if old.returncode == 0 and subprocess.run(['dpkg', '--compare-versions', old.stdout.strip(), 'gt', version]).returncode == 0:
+        if args.existing_installation and subprocess.run(['dpkg', '--compare-versions', old.stdout.strip(), 'gt', version]).returncode == 0:
             raise ValueError('refusing an implicit package downgrade')
         command = ['apt-get', '--no-install-recommends', '--no-remove', '--reinstall', 'install', *map(str, packages)]
         print(json.dumps({'profile': 'minimal', 'platform': state, 'packages': list(map(str, packages)), 'boot': preparation}, indent=2), flush=True)

@@ -132,13 +132,13 @@ def execute(request: dict) -> dict:
         session=calibration_session(request)
         command=CALIBRATION_TOOL+["web-activate","--state-root","/var/lib/nuvo-depth",
                                   "--session",session,"--restart-depth-service"]
-        timeout=165
+        timeout=240
     elif operation=="calibration.rollback":
         if set(request)!={"operation"}:
             raise ValueError("calibration rollback fields are unknown")
         command=CALIBRATION_TOOL+["web-rollback","--state-root","/var/lib/nuvo-depth",
                                   "--restart-depth-service"]
-        timeout=165
+        timeout=240
     else: raise ValueError("operation is not in the system-agent allowlist")
     if operation in {"encoding.update","stereo.update","exposure.update"}:
         expected=request.get("expected_revision")

@@ -219,7 +219,7 @@ class SystemAgentTest(unittest.TestCase):
             module.execute(request)
             self.assertEqual(run.call_count,1)
             self.assertIn("--restart-depth-service",run.call_args.args[0])
-            self.assertEqual(run.call_args.kwargs["timeout"],165)
+            self.assertEqual(run.call_args.kwargs["timeout"],240)
         run.return_value=mock.Mock(returncode=1,stdout="",stderr="prior selection restored")
         with self.assertRaisesRegex(RuntimeError,"prior selection restored"):
             module.execute({"operation":"calibration.activate","session_id":"a"*32})

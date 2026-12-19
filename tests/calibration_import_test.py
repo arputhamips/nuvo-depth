@@ -297,4 +297,15 @@ class ImportTest(unittest.TestCase):
         finally:
             os.umask(previous_umask)
 
+    def test_preview_policy_strips_uncalibrated_raw_only_on_disable(self):
+        override = self.root / control.POLICY_OVERRIDE
+        override.parent.mkdir(parents=True, exist_ok=True)
+        override.write_text('[Service]\nExecStart=\nExecStart=/usr/bin/depthd --run --uncalibrated-raw-only --allow-provisional-depth\n')
+        policy = control.CapturePolicy(self.root)
+        target = control.preview_policy(self.root, False, policy.snapshot(), self.native)
+        import base64
+        rendered = base64.b64decode(target['files'][str(control.POLICY_OVERRIDE)]).decode()
+        self.assertNotIn('--uncalibrated-raw-only', rendered)
+        self.assertNotIn('--allow-provisional-depth', rendered)
+
 if __name__=='__main__':unittest.main()
