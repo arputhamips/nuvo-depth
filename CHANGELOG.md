@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [v0.2.0-beta.1] - 2026-12-19
+
+### Added
+
+- Add live side-by-side raw stereo preview (`raw_stereo`) and read-only ChArUco corner detection (`/api/v1/calibration/detect`) with real-time corner overlay, 4+4 outer-corner target rectangles, and hands-free auto-capture in the browser calibration view.
+- Add read-only Raspberry Pi 5 SoC temperature, CPU frequency, and throttle telemetry to live health status and the Monitor Signals strip.
+- Add `nuvoctl calibrate` terminal workflow and allow `nuvo-depth-calibration` to run alongside `nuvo-depth-minimal` without installing the web console.
+- Package the standalone C++20 client SDK (`libnuvo-depth-client-dev`) with a runnable quickstart example and add optional `--uncalibrated-raw-only` capture mode and CSI camera-swap configuration support.
+
+### Changed
+
+- Redesign the web console into Monitor, Calibrate, Outputs, and System views with colour-mapped depth/disparity previews, metric scale bars, declared invalid-pixel hatching, compact calibration capture logs, and clean retryable solve errors.
+- Relax Raspberry Pi 5 libcamera compatibility bounds for libcamera 0.8+ and modernize `raspi-utils-dt` packaging dependencies.
+
+### Fixed
+
+- Fix wide-angle barrel distortion solving in the ChArUco calibration solver using a compact non-folded rational initializer for outlier rejection and model selection.
+- Harden native runtime IPC, local frame server session scoping, C++ SDK framing/HTTPS transport, and calibration activation/rollback timeouts.
+
 ## [v0.1.1-beta.10] - 2026-11-02
 
 ### Fixed

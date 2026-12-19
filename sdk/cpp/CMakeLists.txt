@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(nuvo_depth_client VERSION 0.1.0 LANGUAGES CXX)
+project(nuvo_depth_client VERSION 0.2.0 LANGUAGES CXX)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 option(NUVO_CLIENT_WITH_HTTPS "Build verified HTTPS/WebSocket acquisition" ON)

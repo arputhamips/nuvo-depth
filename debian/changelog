@@ -1,3 +1,15 @@
+nuvo-depth (0.2.0~beta.1) unstable; urgency=medium
+
+  * Redesign the web console with Monitor SoC telemetry, colour-mapped depth
+    previews, and guided live ChArUco calibration overlay with auto-capture.
+  * Add raw_stereo preview source and read-only live calibration detection.
+  * Add nuvoctl calibrate CLI and minimal-profile calibration compatibility.
+  * Package libnuvo-depth-client-dev C++20 SDK with quickstart example.
+  * Fix wide-angle rational calibration solver and add optional CSI swap.
+  * Harden runtime IPC, C++ client transport, and Pi 5 libcamera 0.8 support.
+
+ -- Nirmal <nml@meridian.cv>  Sat, 19 Dec 2026 15:25:00 -0600
+
 nuvo-depth (0.1.1~beta.10) unstable; urgency=medium
 
   * Reduce native startup dependencies with a lightweight configuration preflight.
