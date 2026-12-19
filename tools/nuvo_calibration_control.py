@@ -159,12 +159,18 @@ def validate_compatibility(root, bundle, namespace, run=subprocess.run, cfg=None
         raise ValueError('Calibration compatibility requires a supported hardware configuration')
     if manifest['preset_id'] != cfg['product']['profile_id']:
         raise ValueError('Calibration capture profile does not match the configured profile')
-    contract = read_json(root / 'usr/share/nuvo-depth/calibration/profile.json')
-    for key in ['left_camera_id', 'right_camera_id']:
-        if manifest[key] != contract[key]:
-            raise ValueError(f'Calibration {key} does not match the supported camera mapping')
-    if cfg['capture']['left_camera_index'] != 0 or cfg['capture']['right_camera_index'] != 1:
+    mapping = (cfg['capture']['left_camera_index'], cfg['capture']['right_camera_index'])
+    if mapping not in ((0, 1), (1, 0)):
         raise ValueError('Configured camera mapping is outside the supported calibration contract')
+    contract = read_json(root / 'usr/share/nuvo-depth/calibration/profile.json')
+    expected_ids = (
+        {'left_camera_id': contract['left_camera_id'], 'right_camera_id': contract['right_camera_id']}
+        if mapping == (0, 1)
+        else {'left_camera_id': contract['right_camera_id'], 'right_camera_id': contract['left_camera_id']}
+    )
+    for key in ['left_camera_id', 'right_camera_id']:
+        if manifest[key] != expected_ids[key]:
+            raise ValueError(f'Calibration {key} does not match the supported camera mapping')
     profile = manifest.get('profile')
     if profile:
         if (profile['image_width'], profile['image_height']) != (cfg['capture']['width'], cfg['capture']['height']):

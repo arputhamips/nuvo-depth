@@ -322,7 +322,15 @@ class Pi5LibcameraCapture final : public CaptureSource {
       }
     }
 
-    const auto bindings = bind_pi5_fixed_csi_ports(enumerate());
+    const bool default_ports =
+        options.left_camera_index == 0U && options.right_camera_index == 1U;
+    const bool swapped_ports =
+        options.left_camera_index == 1U && options.right_camera_index == 0U;
+    if (!default_ports && !swapped_ports) {
+      throw std::invalid_argument(
+          "Pi5 CSI capture supports camera indices (0, 1) or swapped (1, 0)");
+    }
+    const auto bindings = bind_pi5_fixed_csi_ports(enumerate(), swapped_ports);
     const auto& left_binding = bindings[0];
     const auto& right_binding = bindings[1];
 

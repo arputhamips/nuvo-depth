@@ -38,10 +38,11 @@ void validate(const CameraIdentity& identity);
 // Driver probe completion order can change after reboot. Apply configured
 // indices only after canonicalizing the physical camera IDs.
 void canonicalize_camera_order(std::vector<CameraIdentity>& cameras);
-// Product wiring is fixed: logical-left is the IMX296 on RP1 i2c@80000,
-// logical-right is on i2c@88000. Never infer these roles from list indices.
+// Product wiring binds physical RP1 CSI ports (never list indices):
+// default (swap_ports=false): logical-left = i2c@80000, logical-right = i2c@88000.
+// swapped (swap_ports=true):  logical-left = i2c@88000, logical-right = i2c@80000.
 [[nodiscard]] std::array<CameraBinding, 2> bind_pi5_fixed_csi_ports(
-    const std::vector<CameraIdentity>& cameras);
+    const std::vector<CameraIdentity>& cameras, bool swap_ports = false);
 void validate(const CameraBinding& binding);
 void validate_stereo_bindings(const CameraBinding& left,
                               const CameraBinding& right);

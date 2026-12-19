@@ -193,6 +193,60 @@ class SyntheticCharucoTest(unittest.TestCase):
             manifest = json.loads((captures.parent / "bundle/manifest.json").read_text())
             self.assertEqual(manifest["provenance"]["target"]["layout_version"], "opencv-4.6")
 
+    def test_wide_angle_barrel_lens_recovers_invertible_rational_model(self) -> None:
+        cv2.setNumThreads(1)
+        image_size = (728, 544)
+        k_true = np.asarray([[485., 0., 364.], [0., 485., 272.], [0., 0., 1.]])
+        # Wide-angle IMX296-like barrel curve (Pade 1/1): 5-term plumb_bob folds at corners.
+        d_true = np.asarray([[0.18, 0.0, 0.0002, 0.0004, 0.0, 0.62, 0.0, 0.0]])
+        grid = np.zeros((8 * 12, 3), np.float32)
+        grid[:, :2] = np.mgrid[0:12, 0:8].T.reshape(-1, 2) * 0.034
+        center = np.mean(grid, axis=0)
+        rng = np.random.default_rng(7)
+        objects, left_views, right_views = [], [], []
+        for cx, cy, z, rx, ry, rz in (
+            (364, 272, 0.55, 0.20, -0.15, 0.05), (364, 272, 0.78, -0.22, 0.18, -0.06),
+            (220, 170, 0.72, 0.25, 0.22, 0.08), (510, 170, 0.72, 0.25, -0.22, -0.08),
+            (220, 380, 0.72, -0.25, 0.22, -0.08), (510, 380, 0.72, -0.25, -0.22, 0.08),
+            (180, 272, 0.85, 0.05, 0.30, 0.10), (550, 272, 0.85, -0.05, -0.30, -0.10),
+            (364, 150, 0.85, 0.30, 0.05, -0.05), (364, 400, 0.85, -0.30, -0.05, 0.05),
+            (280, 220, 0.62, 0.18, 0.26, 0.12), (450, 330, 0.62, -0.18, -0.26, -0.12),
+            (260, 340, 0.95, -0.20, 0.15, 0.04), (470, 200, 0.95, 0.20, -0.15, -0.04),
+            (364, 272, 1.05, 0.12, 0.12, 0.02), (310, 250, 0.50, -0.12, 0.10, -0.04),
+        ):
+            rot, _ = cv2.Rodrigues(np.asarray([rx, ry, rz], dtype=np.float64))
+            target = np.asarray([(cx - 364.) * z / 485., (cy - 272.) * z / 485., z])
+            tvec = target - rot @ center
+            lp = cv2.projectPoints(grid, rot, tvec, k_true, d_true)[0]
+            rp = cv2.projectPoints(grid, rot, tvec + np.asarray([-0.100, 0., 0.]), k_true, d_true)[0]
+            lp = (lp + rng.normal(0.0, 0.08, lp.shape)).astype(np.float32)
+            rp = (rp + rng.normal(0.0, 0.08, rp.shape)).astype(np.float32)
+            mask = (
+                (lp[:, 0, 0] >= 8) & (lp[:, 0, 0] <= 720) & (lp[:, 0, 1] >= 8) & (lp[:, 0, 1] <= 536) &
+                (rp[:, 0, 0] >= 8) & (rp[:, 0, 0] <= 720) & (rp[:, 0, 1] >= 8) & (rp[:, 0, 1] <= 536)
+            )
+            if int(mask.sum()) >= 16:
+                objects.append(grid[mask])
+                left_views.append(lp[mask])
+                right_views.append(rp[mask])
+        _, kl, dl, _, _, _, _ = CALIBRATION._calibrate_camera(objects, left_views, image_size)
+        _, kr, dr, _, _, _, _ = CALIBRATION._calibrate_camera(objects, right_views, image_size)
+        compact_flags = (
+            cv2.CALIB_RATIONAL_MODEL | cv2.CALIB_FIX_K2 | cv2.CALIB_FIX_K3 |
+            cv2.CALIB_FIX_K5 | cv2.CALIB_FIX_K6)
+        _, ckl, cdl, _, _, _, _ = CALIBRATION._calibrate_camera(
+            objects, left_views, image_size, flags=compact_flags)
+        _, ckr, cdr, _, _, _, _ = CALIBRATION._calibrate_camera(
+            objects, right_views, image_size, flags=compact_flags)
+        geometry = CALIBRATION._joint_stereo_fit(
+            objects, left_views, right_views, kl, dl, kr, dr, image_size,
+            compact_rational_seed=(ckl, cdl, ckr, cdr))
+        self.assertEqual(geometry["model"], "rational_polynomial")
+        self.assertTrue(geometry["audit"]["left"]["passed"])
+        self.assertTrue(geometry["audit"]["right"]["passed"])
+        self.assertLess(geometry["rms"], 0.35)
+        self.assertAlmostEqual(float(np.linalg.norm(geometry["translation"])), 0.100, delta=0.002)
+
 
 if __name__ == "__main__":
     unittest.main()

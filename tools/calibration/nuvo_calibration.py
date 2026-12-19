@@ -1036,15 +1036,18 @@ def _analyze_web_capture(state_root: Path, session_id: str, capture_id: str,
     return status
 
 
-def _calibrate_camera(objects, points, image_size):
+def _calibrate_camera(objects, points, image_size, flags=0):
     import cv2
     result = cv2.calibrateCameraExtended(
         objects, points, image_size, None, None,
         # Initialize each camera with a compact model. The joint fit below
         # selects additional lens terms only with a physical sensor-domain audit.
-        flags=0,
+        flags=flags,
         criteria=(cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 200, 1e-9))
-    return result[0], result[1], result[2], result[3], result[4], result[5], result[7].reshape(-1)
+    distortion = result[2]
+    if flags & cv2.CALIB_RATIONAL_MODEL:
+        distortion = distortion.reshape(1, -1)[:, :8]
+    return result[0], result[1], distortion, result[3], result[4], result[5], result[7].reshape(-1)
 
 
 def _rectified_vertical_errors(left_points, right_points, kl, dl, kr, dr, rl, rr, pl, pr):
@@ -1118,25 +1121,36 @@ def _lens_domain_audit(k, d, rectification, projection, image_size):
             "sampled_map_minimum_jacobian_determinant": map_minimum}
 
 
-def _joint_stereo_fit(objects, left, right, kl, dl, kr, dr, image_size, previous_seed=None):
+def _joint_stereo_fit(objects, left, right, kl, dl, kr, dr, image_size,
+                      previous_seed=None, compact_rational_seed=None):
     """Select a physical model using training data only; holdouts never enter."""
     import cv2
     import numpy as np
     candidates, rejected = [], []
     count = sum(len(points) for points in objects)
-    attempts = [("plumb_bob", False, "monocular", (kl, dl, kr, dr)),
-                ("rational_polynomial", True, "monocular", (kl, dl, kr, dr))]
+    compact_rational_flags = (
+        cv2.CALIB_RATIONAL_MODEL | cv2.CALIB_FIX_K2 | cv2.CALIB_FIX_K3 |
+        cv2.CALIB_FIX_K5 | cv2.CALIB_FIX_K6)
+    attempts = [
+        ("plumb_bob", 5, 5, 0, "monocular", (kl, dl, kr, dr)),
+        ("rational_polynomial", 8, 8, cv2.CALIB_RATIONAL_MODEL, "monocular", (kl, dl, kr, dr)),
+    ]
+    if compact_rational_seed is not None:
+        attempts.append(("rational_polynomial", 8, 4, compact_rational_flags,
+                         "monocular compact rational", compact_rational_seed))
+        attempts.append(("rational_polynomial", 8, 8, cv2.CALIB_RATIONAL_MODEL,
+                         "monocular compact rational", compact_rational_seed))
     if previous_seed is not None:
-        attempts.append(("rational_polynomial", True, "previous training fit", previous_seed))
-    for model, rational, initialization, seed in attempts:
+        attempts.append(("rational_polynomial", 8, 8, cv2.CALIB_RATIONAL_MODEL,
+                         "previous training fit", previous_seed))
+    for model, size, free_params, extra_flags, initialization, seed in attempts:
         seed_kl, seed_dl, seed_kr, seed_dr = seed
-        flags = cv2.CALIB_USE_INTRINSIC_GUESS | (cv2.CALIB_RATIONAL_MODEL if rational else 0)
+        flags = cv2.CALIB_USE_INTRINSIC_GUESS | extra_flags
         fit = cv2.stereoCalibrateExtended(
             objects, left, right, seed_kl.copy(), seed_dl.copy(), seed_kr.copy(), seed_dr.copy(), image_size,
             None, None, flags=flags,
             criteria=(cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 300, 1e-9))
         rms, fit_kl, fit_dl, fit_kr, fit_dr, rotation, translation = fit[:7]
-        size = 8 if rational else 5
         fit_dl, fit_dr = fit_dl.reshape(1, -1)[:, :size], fit_dr.reshape(1, -1)[:, :size]
         rl, rr, pl, pr, *_ = cv2.stereoRectify(
             fit_kl, fit_dl, fit_kr, fit_dr, image_size, rotation, translation,
@@ -1145,11 +1159,13 @@ def _joint_stereo_fit(objects, left, right, kl, dl, kr, dr, image_size, previous
                  "right": _lens_domain_audit(fit_kr, fit_dr, rr, pr, image_size)}
         if not all(value["passed"] for value in audit.values()):
             rejected.append({"model": model, "initialization": initialization,
+                             "free_distortion_params": free_params,
                              "reason": "noninvertible lens domain", "audit": audit})
             continue
         # Common board-pose parameters cancel in this comparison. Penalize the
-        # rational model's six extra stereo lens coefficients (BIC).
-        bic = 4 * count * np.log(max(rms * rms / 2, 1e-24)) + (8 + 2 * size + 6) * np.log(4 * count)
+        # free distortion terms per camera (BIC) so simpler invertible models win
+        # unless extra lens terms materially improve training fit.
+        bic = 4 * count * np.log(max(rms * rms / 2, 1e-24)) + (8 + 2 * free_params + 6) * np.log(4 * count)
         per_view = np.asarray(fit[-1]).reshape(-1, 2)
         weights = np.asarray([len(points) for points in objects])
         camera_rms = np.sqrt(np.average(per_view ** 2, axis=0, weights=weights))
@@ -1157,13 +1173,15 @@ def _joint_stereo_fit(objects, left, right, kl, dl, kr, dr, image_size, previous
                            "kr": fit_kr, "dr": fit_dr, "rotation": rotation,
                            "translation": translation, "left_rms": float(camera_rms[0]),
                            "right_rms": float(camera_rms[1]), "audit": audit, "bic": float(bic),
-                           "initialization": initialization})
+                           "initialization": initialization, "free_distortion_params": free_params})
     if not candidates:
         raise ValueError("both lens models fold or fail inversion across the sensor; add edge poses")
     selected = min(candidates, key=lambda item: item["bic"])
     selected["selection"] = {"criterion": "training BIC among invertible sensor models",
-                             "candidates": [{"model": item["model"], "initialization": item["initialization"], "bic": item["bic"],
-                                             "stereo_rms_px": item["rms"]} for item in candidates],
+                             "candidates": [{"model": item["model"], "initialization": item["initialization"],
+                                             "free_distortion_params": item["free_distortion_params"],
+                                             "bic": item["bic"], "stereo_rms_px": item["rms"]}
+                                            for item in candidates],
                              "rejected": rejected}
     return selected
 
@@ -1275,19 +1293,36 @@ def _solve_web_session(state_root: Path, session_id: str) -> dict:
     train_objects = select(objects, train_indices)
     train_left = select(left_points, train_indices)
     train_right = select(right_points, train_indices)
+    compact_rational_flags = (
+        cv2.CALIB_RATIONAL_MODEL | cv2.CALIB_FIX_K2 | cv2.CALIB_FIX_K3 |
+        cv2.CALIB_FIX_K5 | cv2.CALIB_FIX_K6)
     left_rms, kl, dl, _, _, std_kl, left_view_error = _calibrate_camera(
         train_objects, train_left, image_size)
     right_rms, kr, dr, _, _, std_kr, right_view_error = _calibrate_camera(
         train_objects, train_right, image_size)
-    combined = np.maximum(left_view_error, right_view_error)
+    outlier_left_error, outlier_right_error = left_view_error, right_view_error
+    mono_invertible = all(_lens_domain_audit(k, d, np.eye(3), k, image_size)["passed"]
+                          for k, d in ((kl, dl), (kr, dr)))
+    compact_seed = None
+    if not mono_invertible:
+        _, ckl, cdl, _, _, c_std_kl, c_left_error = _calibrate_camera(
+            train_objects, train_left, image_size, flags=compact_rational_flags)
+        _, ckr, cdr, _, _, c_std_kr, c_right_error = _calibrate_camera(
+            train_objects, train_right, image_size, flags=compact_rational_flags)
+        if all(_lens_domain_audit(k, d, np.eye(3), k, image_size)["passed"]
+               for k, d in ((ckl, cdl), (ckr, cdr))):
+            mono_invertible = True
+            outlier_left_error, outlier_right_error = c_left_error, c_right_error
+            std_kl, std_kr = c_std_kl, c_std_kr
+            compact_seed = (ckl, cdl, ckr, cdr)
+    combined = np.maximum(outlier_left_error, outlier_right_error)
     median = float(np.median(combined))
     mad = float(np.median(np.abs(combined - median)))
     cutoff = median + max(.05, 3.5 * 1.4826 * mad)
     keep_local = [index for index, error in enumerate(combined) if error <= cutoff]
     rejected_ids = [capture_ids[train_indices[index]] for index, error in enumerate(combined)
                     if error > cutoff]
-    if not all(_lens_domain_audit(k, d, np.eye(3), k, image_size)["passed"]
-               for k, d in ((kl, dl), (kr, dr))):
+    if not mono_invertible:
         # A model that folds at the edge cannot identify image outliers there.
         # Keep those views so the wider joint model can explain them.
         keep_local = list(range(len(train_objects)))
@@ -1300,8 +1335,21 @@ def _solve_web_session(state_root: Path, session_id: str) -> dict:
             train_objects, train_left, image_size)
         right_rms, kr, dr, _, _, std_kr, right_view_error = _calibrate_camera(
             train_objects, train_right, image_size)
+        compact_seed = None
+    if compact_seed is None:
+        _, ckl, cdl, _, _, c_std_kl, _ = _calibrate_camera(
+            train_objects, train_left, image_size, flags=compact_rational_flags)
+        _, ckr, cdr, _, _, c_std_kr, _ = _calibrate_camera(
+            train_objects, train_right, image_size, flags=compact_rational_flags)
+        if all(_lens_domain_audit(k, d, np.eye(3), k, image_size)["passed"]
+               for k, d in ((ckl, cdl), (ckr, cdr))):
+            compact_seed = (ckl, cdl, ckr, cdr)
+            if not all(_lens_domain_audit(k, d, np.eye(3), k, image_size)["passed"]
+                       for k, d in ((kl, dl), (kr, dr))):
+                std_kl, std_kr = c_std_kl, c_std_kr
     geometry = _joint_stereo_fit(train_objects, train_left, train_right, kl, dl, kr, dr, image_size,
-                                _previous_training_seed(directory, configuration))
+                                _previous_training_seed(directory, configuration),
+                                compact_rational_seed=compact_seed)
     stereo_rms, left_rms, right_rms = geometry["rms"], geometry["left_rms"], geometry["right_rms"]
     kl, dl, kr, dr = (geometry[key] for key in ("kl", "dl", "kr", "dr"))
     rotation, translation = geometry["rotation"], geometry["translation"]

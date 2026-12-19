@@ -67,6 +67,11 @@ int main() {
         bindings[0].camera.stable_id != cam0.stable_id ||
         bindings[1].role != depthd::CameraRole::kLogicalRight ||
         bindings[1].camera.stable_id != cam1.stable_id) return 4;
+    const auto swapped = depthd::bind_pi5_fixed_csi_ports(cameras, true);
+    if (swapped[0].role != depthd::CameraRole::kLogicalLeft ||
+        swapped[0].camera.stable_id != cam1.stable_id ||
+        swapped[1].role != depthd::CameraRole::kLogicalRight ||
+        swapped[1].camera.stable_id != cam0.stable_id) return 9;
   }
   for (auto invalid : {std::vector<depthd::CameraIdentity>{cam0, cam0},
                        std::vector<depthd::CameraIdentity>{{"", "imx296", "front", 0U}}}) {

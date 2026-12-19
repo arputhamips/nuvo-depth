@@ -74,7 +74,7 @@ void validate(const CameraBinding& binding) {
 }
 
 std::array<CameraBinding, 2> bind_pi5_fixed_csi_ports(
-    const std::vector<CameraIdentity>& cameras) {
+    const std::vector<CameraIdentity>& cameras, const bool swap_ports) {
   const auto select = [&](const std::string_view port, const CameraRole role) {
     const CameraIdentity* selected = nullptr;
     for (const auto& camera : cameras) {
@@ -92,9 +92,11 @@ std::array<CameraBinding, 2> bind_pi5_fixed_csi_ports(
     }
     return CameraBinding{role, *selected};
   };
+  constexpr std::string_view kPort80000 = "/rp1/i2c@80000/imx296@1a";
+  constexpr std::string_view kPort88000 = "/rp1/i2c@88000/imx296@1a";
   std::array<CameraBinding, 2> bindings{
-      select("/rp1/i2c@80000/imx296@1a", CameraRole::kLogicalLeft),
-      select("/rp1/i2c@88000/imx296@1a", CameraRole::kLogicalRight)};
+      select(swap_ports ? kPort88000 : kPort80000, CameraRole::kLogicalLeft),
+      select(swap_ports ? kPort80000 : kPort88000, CameraRole::kLogicalRight)};
   validate_stereo_bindings(bindings[0], bindings[1]);
   return bindings;
 }

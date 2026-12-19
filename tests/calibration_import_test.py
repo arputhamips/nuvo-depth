@@ -208,6 +208,19 @@ class ImportTest(unittest.TestCase):
         (self.source/'front_left.yaml').write_text('corrupt')
         with self.assertRaisesRegex(ValueError,'hash mismatch'):control.import_bundle(self.root,self.source,False,self.native)
         self.assertEqual(self.restarts,0)
+    def test_swapped_csi_camera_mapping_accepts_swapped_bundle_and_rejects_unswapped(self):
+        self.cfg['capture']['left_camera_index']=1;self.cfg['capture']['right_camera_index']=0
+        with self.assertRaisesRegex(ValueError,'supported camera mapping'):
+            control.import_bundle(self.root,self.source,True,self.native)
+        contract=json.loads((self.root/'usr/share/nuvo-depth/calibration/profile.json').read_text())
+        swapped,value=bundle(self.root,left_camera_id=contract['right_camera_id'],
+                             right_camera_id=contract['left_camera_id'])
+        (swapped.parent/'active').unlink()
+        result=control.import_bundle(self.root,swapped,True,self.native)
+        self.assertEqual(result['bundle_id'],value['bundle_id'])
+        self.cfg['capture']['left_camera_index']=0;self.cfg['capture']['right_camera_index']=2
+        with self.assertRaisesRegex(ValueError,'outside the supported calibration contract'):
+            control.import_bundle(self.root,swapped,True,self.native)
     def test_linked_asset_and_duplicate_manifest_are_rejected(self):
         path=self.source/'validation.json';data=path.read_bytes();path.unlink()
         (self.root/'outside.json').write_bytes(data);path.symlink_to(self.root/'outside.json')
