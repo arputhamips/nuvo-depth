@@ -10,7 +10,7 @@ profile with greater processing cost.
 
 ## Prerequisites
 
-- Raspberry Pi 5 with stable power and active cooling.
+- Raspberry Pi 5 (4 GB+ RAM recommended; tested on 16 GB) with stable power and active cooling.
 - Raspberry Pi OS Lite 64-bit, Debian Trixie (`arm64`).
 - Supported kernel: `6.12.75+rpt-rpi-2712`.
 - [Supported OS image and Pi setup](https://docs.nuvohardware.com/vision-one/install/byo-pi).

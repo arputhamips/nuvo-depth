@@ -27,9 +27,11 @@ You can also build your own. The main components are:
 
 - **2 × InnoMaker IMX296 color global-shutter cameras:**
   [Camera product page](https://www.inno-maker.com/product/cam-imx296color/).
-- **A Raspberry Pi 5 with active cooling:** RAM suitability depends on the
-  workload. Smaller RAM boards remain unqualified for this candidate; a memory
-  limit on a larger board does not qualify a physical 1 GB or 2 GB model.
+- **A Raspberry Pi 5 with active cooling:** **4 GB or more of RAM** is
+  recommended (especially if running ROS 2 or other apps alongside stereo
+  depth). The stereo pipeline itself uses under 200 MiB of RAM at runtime;
+  current release testing has been performed on a 16 GB Pi 5, and 1 GB / 2 GB
+  boards have not been tested yet.
   [Raspberry Pi 5 product page](https://www.raspberrypi.com/products/raspberry-pi-5/).
 - **A Dupont Y-splitter** to share the hardware trigger signal between both
   cameras.
