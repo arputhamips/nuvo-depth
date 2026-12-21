@@ -1,3 +1,13 @@
+nuvo-depth (0.2.0~beta.2) unstable; urgency=medium
+
+  * Mark tools/calibration/nuvo_calibration.py executable in git and add a
+    python3 fallback in nuvo-gateway for readable .py calibration scripts.
+  * Carry forward the v0.2.0-beta.1 Dashboard UI redesign, live ChArUco
+    overlay/auto-capture, SoC telemetry, minimal calibrate CLI, and C++20 SDK
+    packaging into a clean signed ARM64 release candidate.
+
+ -- Nirmal <nml@meridian.cv>  Mon, 21 Dec 2026 18:00:00 -0600
+
 nuvo-depth (0.2.0~beta.1) unstable; urgency=medium
 
   * Redesign the web console with Monitor SoC telemetry, colour-mapped depth

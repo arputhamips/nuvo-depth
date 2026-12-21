@@ -2006,8 +2006,15 @@ class CalibrationDetectWorker {
       return {http::status::service_unavailable,
               "{\"status\":\"error\",\"error\":\"gateway stopping\"}\n"};
     }
-    if (options_.calibration_tool.empty() ||
-        ::access(options_.calibration_tool.c_str(), X_OK) != 0) {
+    const bool direct_exec =
+        !options_.calibration_tool.empty() &&
+        ::access(options_.calibration_tool.c_str(), X_OK) == 0;
+    const bool python_script =
+        !direct_exec && !options_.calibration_tool.empty() &&
+        options_.calibration_tool.extension() == ".py" &&
+        ::access(options_.calibration_tool.c_str(), R_OK) == 0 &&
+        ::access("/usr/bin/python3", X_OK) == 0;
+    if (!direct_exec && !python_script) {
       return {http::status::not_implemented,
               "{\"status\":\"error\",\"error\":\"calibration detection tool unavailable\"}\n"};
     }
@@ -2105,6 +2112,7 @@ class CalibrationDetectWorker {
       ::close(in_pipe[1]);
       return false;
     }
+    std::string python_bin = "/usr/bin/python3";
     std::string tool = options_.calibration_tool.string();
     std::string subcmd = "web-detect-worker";
     std::string state_flag = "--state-root";
@@ -2113,10 +2121,20 @@ class CalibrationDetectWorker {
     std::string sock_val = options_.data_socket.string();
     std::string idle_flag = "--idle-timeout";
     std::string idle_val = "15";
-    std::array<char*, 9> argv{
-        tool.data(), subcmd.data(), state_flag.data(), state_val.data(),
-        sock_flag.data(), sock_val.data(), idle_flag.data(), idle_val.data(),
-        nullptr};
+    const bool use_python = ::access(tool.c_str(), X_OK) != 0 &&
+                            options_.calibration_tool.extension() == ".py";
+    std::array<char*, 10> argv{};
+    std::size_t argc_index = 0U;
+    if (use_python) argv[argc_index++] = python_bin.data();
+    argv[argc_index++] = tool.data();
+    argv[argc_index++] = subcmd.data();
+    argv[argc_index++] = state_flag.data();
+    argv[argc_index++] = state_val.data();
+    argv[argc_index++] = sock_flag.data();
+    argv[argc_index++] = sock_val.data();
+    argv[argc_index++] = idle_flag.data();
+    argv[argc_index++] = idle_val.data();
+    argv[argc_index] = nullptr;
     const pid_t child = ::fork();
     if (child < 0) {
       ::close(in_pipe[0]);
