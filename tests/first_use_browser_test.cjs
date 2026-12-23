@@ -45,7 +45,7 @@ const server=http.createServer((request,response)=>{
   const url=new URL(request.url,'http://localhost');const json=(value,status=200,revision='a'.repeat(64))=>{response.writeHead(status,{'content-type':'application/json',ETag:`"${revision}"`});response.end(JSON.stringify(value));};
   if(url.pathname==='/api/v1/session')return json({csrf:'f'.repeat(64)});
   if(url.pathname==='/api/v1/setup/status')return json({result:{schema_version:1,display_name:'First-use test fixture',phase:'installed',calibration_state:'pending',engineering:!pending,calibration_readiness:readinessOverride||{state:pending?'calibration_needed':'preview_enabled',label:pending?'Calibration needed':'Preview enabled',message:pending?'Capture is waiting for calibration or explicit preview.':'Distance accuracy remains unverified.',next_action:pending?'Import calibration or deliberately enable preview.':'Continue evaluation or import accepted calibration.',accepted:false}}});
-  if(url.pathname==='/api/v1/health')return pending?json({error:'capture waiting for calibration'},503):json({...metadataBase,status:'running',profile_id:'balanced_728x544_10',left_camera_id:'cam-left-0',right_camera_id:'cam-right-1',capture_sequence:sequence,image_width:728,image_height:544,depth_width:728,depth_height:544,capture_target_hz:10,processing_ms:42,rectification_ms:6,stereo_preprocess_ms:2,stereo_match_ms:28,stereo_postprocess_ms:4,depth_published:sequence,published_frames:sequence,exposure_mode:'manual',stereo_backend:'cpu_sgbm',encoding_active:externalDemand,preview_demand_cadence_hz:externalDemand?externalDemandRate:0,
+  if(url.pathname==='/api/v1/health')return pending?json({error:'capture waiting for calibration'},503):json({...metadataBase,status:'running',profile_id:'balanced_728x544_10',left_camera_id:'cam-left-0',right_camera_id:'cam-right-1',capture_sequence:sequence,image_width:728,image_height:544,depth_width:728,depth_height:544,capture_target_hz:10,processing_ms:42,rectification_ms:6,stereo_preprocess_ms:2,stereo_match_ms:28,stereo_postprocess_ms:4,depth_published:sequence,published_frames:sequence,exposure_mode:'manual',stereo_backend:'opencv_sgbm_cpu',encoding_active:externalDemand,preview_demand_cadence_hz:externalDemand?externalDemandRate:0,
     left_reported_exposure_us:4000,right_reported_exposure_us:rightExposure,left_reported_analogue_gain:1.2,right_reported_analogue_gain:1.2,requested_exposure_us:4000,requested_analogue_gain:1.2,
     left_sensor_sequence_gaps:0,right_sensor_sequence_gaps:0,publication_sequence_gaps:12,...(telemetry?{soc_temperature_c:61.5,throttle_flags:0x50000,cpu_frequency_mhz:2400}:{})});
   if(url.pathname==='/api/v1/capabilities')return json({paired_stream:{supported:pairedSupported},products:['left_rectified','right_rectified','depth','disparity','validity','left_mono'],connection:fixtureConnection});
@@ -196,9 +196,17 @@ server.on('upgrade',(request,socket)=>{socket.on('error',()=>{});socket.end('HTT
     assert.match(await page.textContent('#thermalValue'),/61\.5.*°C.*2400 MHz/);assert(!(await page.isVisible('#thermalEmpty')));
     assert.match(await page.textContent('#throttleValue'),/Earlier: under-voltage, throttled/);
     rightExposure=4000;await page.evaluate(()=>refreshHealth());
+    await page.evaluate(()=>refreshHealth());
+    assert.match(await page.textContent('#gapPublication'),/^\d+\.\d \/s$/,'requested skips show a windowed rate, not the lifetime counter');
+    assert.match(await page.getAttribute('#gapPublication','title'),/^12 since the service started/);
+    assert.doesNotMatch(await page.textContent('#algorithmActive'),/_/,'matcher state is described in words');
+    assert.match(await page.textContent('#algorithmActive'),/^Running · OpenCV SGBM on CPU · configured SGBM/);
+    assert.equal(await page.textContent('#encodingError'),'','automatic reconnects are not reported as errors');
+    checks.push('requested skips rate with lifetime tooltip','matcher state in plain words','reconnect notice is not an error');
     checks.push('legacy saved numeric selection never creates raw browser demand','Monitor defaults to decoded JPEG','permanent large preview rectangle','actual camera connection beside preview','signal strip renders rate, stages and left/right telemetry','left/right mismatch is flagged','SoC telemetry provision renders when reported');
 
     await page.click('#viewerPause');const pausedRequests=requests.encoded;
+    assert(await page.locator('#encodedCanvas').evaluate(c=>c.closest('.sample-canvas').classList.contains('has-frame')),'paused preview keeps its last picture');
     await page.waitForTimeout(800);assert.equal(requests.encoded,pausedRequests,'local pause stops encoded fallback polling');
     assert(await page.isVisible('#encodedCanvas'));assert.match(await page.textContent('#encodedEmptyState'),/Paused/);
     externalDemand=true;await page.evaluate(()=>refreshHealth());assert.match(await page.textContent('#sharedEncoderActivity'),/active.*2 frames\/s.*other clients/);
@@ -252,8 +260,10 @@ server.on('upgrade',(request,socket)=>{socket.on('error',()=>{});socket.end('HTT
     assert.equal(await page.inputValue('#calibrationPreviewSide'),'raw_stereo','Calibrate defaults positioning view to raw_stereo');
     assert.match(await page.textContent('#calibrationBoardSummary'),/Board 7 × 5 · square 30 mm/);
     const beforePositioning=requests.configurationWrites.length,originalSource=encoding.source;await page.selectOption('#calibrationPreviewSide','right_color');assert.equal(requests.configurationWrites.length,beforePositioning);await page.click('#calibrationEnablePreview');await page.waitForFunction(()=>document.querySelector('#calibrationPreviewSideLabel').textContent.includes('right color'));assert.equal(encoding.codec,'jpeg');
+    assert.equal(await page.locator('#calibrationTargetGuide').evaluate(g=>g.classList.contains('split')),false,'single-camera pictures get no centre split');
     encoding.jpeg_quality=41;await page.evaluate(()=>refreshEncoding());await page.click('#calibrationRestorePreview');await page.waitForFunction(source=>document.querySelector('#calibrationPreviewSideLabel').textContent.includes(source.replaceAll('_',' ')),originalSource);assert.equal(encoding.jpeg_quality,41);checks.push('calibration source changes require apply and preserve codec','restoring positioning source preserves newer quality settings');
     await page.selectOption('#calibrationPreviewSide','raw_stereo');await page.click('#calibrationEnablePreview');await page.waitForFunction(()=>document.querySelector('#calibrationPreviewSideLabel').textContent.includes('raw stereo'));
+    assert.equal(await page.locator('#calibrationTargetGuide').evaluate(g=>g.classList.contains('split')),true,'side-by-side pictures get the centre split');assert(!(await page.isVisible('#calibrationSourceHint')));
     await page.click('#calibrationSetupForm button[type="submit"]');await page.waitForFunction(()=>!document.querySelector('#calibrationWorkspace').hidden);
     assert(!(await page.isVisible('#calibrationTargetGuide')),'generic dashed guide hides once guided session starts');
     assert.equal(await page.locator('#calibrationAutoToggle').getAttribute('aria-pressed'),'true','auto-capture starts armed on new session');
@@ -341,6 +351,14 @@ server.on('upgrade',(request,socket)=>{socket.on('error',()=>{});socket.end('HTT
     checks.push('320px and 390px four-page layouts in both themes','legacy sections remain below the sticky header at narrow widths');
 
     await page.setViewportSize({width:1440,height:1050});
+    await page.setViewportSize({width:960,height:900});await page.goto(url+'#monitor');
+    assert(await page.evaluate(()=>{const view=document.querySelector('#viewerPicture').getBoundingClientRect(),rail=document.querySelector('#inspector').getBoundingClientRect();return rail.left>=view.right-1&&rail.top<=view.top+1&&document.documentElement.scrollWidth<=innerWidth+2;}),'settings rail stays beside the picture at 960 px');
+    await page.screenshot({path:path.join(out,'monitor-960.png')});
+    await page.setViewportSize({width:1440,height:1050});
+    fixturePaths.ethernet.state='disconnected';fixturePaths.ethernet.interfaces[0].carrier=false;await page.goto(url+'#outputs');await page.reload();
+    await page.waitForFunction(()=>document.querySelector('[name="outputPath"][value="wifi"]').checked);
+    assert(!(await page.isDisabled('#outputApply')),'Outputs opens on a ready path, not a dead one');assert.equal(await page.textContent('#outputWarning'),'');
+    fixturePaths=defaultPaths();checks.push('settings rail beside the picture at 960 px','Outputs defaults to the first ready path');
     pending=true;await page.goto(url+'#monitor');await page.reload();await page.waitForFunction(()=>document.querySelector('#setupState').textContent.includes('Calibration needed'));assert(await page.isVisible('#setupStrip'));assert(await page.isVisible('#setupState'));
     await page.waitForFunction(()=>document.querySelector('#connection').textContent==='Capture down');
     readinessOverride={state:'calibration_accepted',label:'Calibration accepted',message:'Matching per-unit declared validation; camera disconnected.',next_action:'Inspect camera/service health and verify fresh output.',accepted:true};

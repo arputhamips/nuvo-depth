@@ -84,7 +84,7 @@ let previewCadence = 5;
 const previewVisible={viewer:false,calibration:false};
 let receivingTimes = [];
 let wifiDirty=false, wiredDirty=false, transportState=null, deliveryPolicyBusy=false;
-let outputDeliveryPath='', lastRecipeTarget='';
+let outputDeliveryPath='', outputDeliveryPathChosen=false, lastRecipeTarget='';
 let pictureQualityDirty=false, pictureQualityBusy=false, previewSourceDirty=false, previewSourceBusy=false;
 let setupStatus=null, lastHealthOkAt=0, healthReachable=false;
 const VIEW_PREFERENCES_KEY='nuvo-console-view';
@@ -130,7 +130,14 @@ function updateOutputDelivery(draft){
   const labels={...D.DELIVERY_PATHS,usb_host_adapter:'USB network adapter · not USB-C device mode',other:'Other camera-side connection'};
   $('outputConnection').textContent=c?`This browser’s camera connection: ${labels[c.path]||c.kind?.replaceAll('_',' ')||'Unknown path'} · ${c.interface||'interface unknown'}${c.local_address?' · '+c.local_address:''}`:'This browser’s camera connection: connection discovery unavailable';
   $('viewerConnection').textContent=$('outputConnection').textContent;$('calibrationConnection').textContent=$('outputConnection').textContent;
-  if(!outputDeliveryPath)outputDeliveryPath=D.DELIVERY_PATHS[c?.path]?c.path:'ethernet';
+  // Until the user picks a path, follow the first ready one, preferring this
+  // browser's own connection, so the page never opens on a dead link.
+  if(!outputDeliveryPathChosen){
+    const preferred=D.DELIVERY_PATHS[c?.path]?c.path:'';
+    const order=[...new Set([preferred,'ethernet','usb_device','wifi'].filter(Boolean))];
+    const next=(transportState?.paths&&order.find(path=>D.deliveryPathModel(transportState,path,draft).ready))||outputDeliveryPath||preferred||'ethernet';
+    if(next!==outputDeliveryPath){outputDeliveryPath=next;$('outputPathAddress').replaceChildren();delete $('outputPathAddress').dataset.optionsKey;}
+  }
   document.querySelectorAll('[name="outputPath"]').forEach(input=>input.checked=input.value===outputDeliveryPath);
   document.querySelectorAll('[data-output-path-state]').forEach(item=>item.textContent=D.deliveryPathModel(transportState,item.dataset.outputPathState,draft).reason);
   const model=D.deliveryPathModel(transportState,outputDeliveryPath,draft),select=$('outputPathAddress');
@@ -230,7 +237,7 @@ function initializeOutputControls() {
   $('outputPictureEnabled').addEventListener('change',()=>{if($('outputPictureEnabled').checked&&$('outputDataEnabled').checked)$('outputCadence').value=Math.min(2,Number($('outputCadence').value));});
   $('outputForm').addEventListener('input',()=>{$('outputSaveState').textContent='';$('outputRecipe').hidden=true;updateOutputBudget();});
   $('outputForm').addEventListener('change',()=>{$('outputRecipe').hidden=true;updateOutputBudget();});
-  document.querySelectorAll('[name="outputPath"]').forEach(input=>input.addEventListener('change',()=>{outputDeliveryPath=input.value;$('outputPathAddress').replaceChildren();delete $('outputPathAddress').dataset.optionsKey;$('outputRecipe').hidden=true;updateOutputBudget();}));
+  document.querySelectorAll('[name="outputPath"]').forEach(input=>input.addEventListener('change',()=>{outputDeliveryPath=input.value;outputDeliveryPathChosen=true;$('outputPathAddress').replaceChildren();delete $('outputPathAddress').dataset.optionsKey;$('outputRecipe').hidden=true;updateOutputBudget();}));
   $('outputUsePicture').addEventListener('click',()=>{$('outputPictureEnabled').checked=true;if($('outputDataEnabled').checked)$('outputCadence').value=Math.min(2,Number($('outputCadence').value));$('outputRecipe').hidden=true;updateOutputBudget();});
   $('outputDiscard').addEventListener('click',()=>{fillOutputDraft(outputSettings);$('outputRecipe').hidden=true;$('outputSaveState').textContent='Draft discarded';updateOutputBudget();});
   $('outputForm').addEventListener('submit',event=>{
@@ -636,11 +643,16 @@ function showStereoConfig(value) {
   updateAppliedSummaries();
   updateDepthProfileLabel();
 }
+const STEREO_BACKEND_LABELS={opencv_sgbm_cpu:'Running · OpenCV SGBM on CPU',opencv_bm_cpu:'Running · OpenCV StereoBM on CPU',
+  not_requested:'Idle · no client is requesting depth or disparity',disabled:'Off · matching disabled in this capture mode'};
+function stereoBackendLabel(value){return STEREO_BACKEND_LABELS[value]||(value?`Running · ${value.replaceAll('_',' ')}`:'Waiting for the first depth frame');}
+const SGBM_MODE_LABELS={'3way':'3-way','standard':'standard 5-path','hh4':'HH4','hh':'HH 8-direction'};
 function updateActiveStereoLabel(){
-  if(!stereo){$('algorithmActive').textContent=`Active matcher: ${activeStereoBackend||'waiting for depth frame'}`;return;}
-  const mode=stereo.sgbm_mode||'3way';
-  const detail=stereo.algorithm==='sgbm'?`${mode.toUpperCase()} · median ${stereo.median_filter_size||'off'}`:'StereoBM';
-  $('algorithmActive').textContent=`Active matcher: ${activeStereoBackend||'waiting'} · requested ${detail}`;
+  const state=stereoBackendLabel(activeStereoBackend);
+  if(!stereo){$('algorithmActive').textContent=state;return;}
+  const mode=stereo.sgbm_mode||'3way',median=Number(stereo.median_filter_size)||0;
+  const detail=stereo.algorithm==='sgbm'?`SGBM ${SGBM_MODE_LABELS[mode]||mode} · ${median?`${median} × ${median} median`:'no extra median'}`:'StereoBM';
+  $('algorithmActive').textContent=`${state} · configured ${detail}`;
 }
 function updateAlgorithmFields(){
   const bm=$('algorithmType').value==='bm';
@@ -946,17 +958,24 @@ function renderCameraTelemetry(health){
 
 function setSampleCanvasLive(id, live) { $(id).closest('.sample-canvas')?.classList.toggle('live', live); }
 function updateViewerAvailability(disconnected=false) {
+  for(const id of ['encodedCanvas','calibrationCanvas']){const box=sampleCanvasBox(id);if(box?.dataset.frameSource&&encoding?.source&&box.dataset.frameSource!==encoding.source)dropStalePicture(id);}
   const blocked=capabilities?.connection?.encoded_products_permitted===false;
-  const state=disconnected?'Disconnected · waiting for device':viewerPaused?'Paused · this browser released its preview demand.':blocked?'Compressed preview blocked by device delivery policy':encoding?.mode==='raw'?'Shared encoder paused globally. Enable encoded output in System → Preview encoder to receive pictures.':encodedFrameAt?'Compressed preview received':'Waiting for compressed preview.';
+  const waiting=hasStalePicture('encodedCanvas')?'Last picture · waiting for the next frame':'Waiting for compressed preview.';
+  const state=disconnected?'Disconnected · waiting for device':viewerPaused?'Paused · this browser released its preview demand.':blocked?'Compressed preview blocked by device delivery policy':encoding?.mode==='raw'?'Shared encoder paused globally. Enable encoded output in System → Preview encoder to receive pictures.':encodedFrameAt?'Compressed preview received':waiting;
   $('viewerEmptyState').textContent=state;$('encodedEmptyState').textContent=state;
   $('viewerPause').textContent=viewerPaused?'Resume preview':'Pause preview';$('calibrationPause').textContent=calibrationPaused?'Resume preview':'Pause preview';
-  $('calibrationPreviewEmpty').textContent=disconnected?'Disconnected · waiting for device':calibrationPaused?'Positioning preview paused':encoding?.mode==='raw'?'Shared encoder paused globally':'Waiting for compressed preview';
+  $('calibrationPreviewEmpty').textContent=disconnected?'Disconnected · waiting for device':calibrationPaused?'Positioning preview paused':encoding?.mode==='raw'?'Shared encoder paused globally':hasStalePicture('calibrationCanvas')?'Last picture · waiting for the next frame':'Waiting for compressed preview';
   if(disconnected||viewerPaused||blocked||encoding?.mode==='raw')setSampleCanvasLive('encodedCanvas',false);
   if(disconnected||calibrationPaused||blocked||encoding?.mode==='raw')setSampleCanvasLive('calibrationCanvas',false);
   const activity=lastHealth;
   $('sharedEncoderActivity').textContent=typeof activity?.encoding_active==='boolean'?`Shared encoder: ${activity.encoding_active?'active':'idle'} · aggregate requested preview rate ${activity.preview_demand_cadence_hz??'unknown'} frames/s. ${viewerPaused?'This browser is paused; other clients may keep it active.':'Other encoded clients have independent demand.'}`:'Shared encoder activity unavailable';
   $('calibrationEncoderActivity').textContent=typeof activity?.encoding_active==='boolean'?`Shared encoder: ${activity.encoding_active?'active':'idle'} · aggregate requested preview rate ${activity.preview_demand_cadence_hz??'unknown'} frames/s. ${calibrationPaused?'This positioning preview is paused; other clients may keep it active.':'Other encoded clients have independent demand.'}`:'Shared encoder activity unavailable';
 }
+// A canvas keeps its last picture (dimmed) while waiting for the next frame,
+// unless the shared source changed so the old picture no longer applies.
+function sampleCanvasBox(id){return $(id)?.closest?.('.sample-canvas')||null;}
+function dropStalePicture(id){const box=sampleCanvasBox(id);if(box){box.classList.remove('has-frame');delete box.dataset.frameSource;}}
+function hasStalePicture(id){const box=sampleCanvasBox(id);return Boolean(box?.classList.contains('has-frame')&&!box.classList.contains('live'));}
 function recordReceiving(kind,label){
   const now=Date.now();receivingTimes.push(now);receivingTimes=receivingTimes.filter(t=>t>=now-5000);outputReception={kind,label,at:now};
   $('viewerReceiving').textContent=`Receiving: ${label}`;
@@ -994,7 +1013,7 @@ function ensureDecoder(codec,width,height,generation) {
     drawEncodedSource(video,video.displayWidth,video.displayHeight,presentation.metadata,presentation.payloadBytes);video.close();
   },error:error=>{
     if(generation!==encodedGeneration||decoder!==activeDecoder)return;
-    encodedWaitingForKeyframe=true;$('encodingError').textContent=`Decoder resynchronizing: ${error.message}`;
+    encodedWaitingForKeyframe=true;$('previewNotice').textContent=`Decoder resynchronizing: ${error.message}`;
   }});
   decoder=activeDecoder;
   decoder.configure({codec,codedWidth:width,codedHeight:height,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});
@@ -1015,7 +1034,8 @@ function drawEncodedSource(source,width,height,metadata,payloadBytes){
       context.putImageData(window.NuvoFrameCodec.colourise(image,viewPreferences.colourMap,mapping),0,0);
     }
   }
-  encodedFrameAt=Date.now();$('encodedAge').textContent='Updated now';for(const canvas of canvases)setSampleCanvasLive(canvas.id,true);
+  encodedFrameAt=Date.now();$('encodedAge').textContent='Updated now';
+  for(const canvas of canvases){setSampleCanvasLive(canvas.id,true);const box=canvas.closest('.sample-canvas');if(box&&canvasVisible(canvas)){box.classList.add('has-frame');box.dataset.frameSource=metadata?.source||'';}}
   if(metadata&&selectedPage==='monitor'){
     const numeric=['depth','disparity'].includes(metadata.source);
     const label=`${metadata.codec.toUpperCase()} picture · ${metadata.source.replaceAll('_',' ')}${numeric?' visualization':''} · ${width} × ${height}`;
@@ -1035,7 +1055,7 @@ function drawEncodedSource(source,width,height,metadata,payloadBytes){
     $('calibrationPreviewSideLabel').textContent=actualFormat;
     if(typeof onCalibrationPreviewFrame==='function')onCalibrationPreviewFrame(metadata);
   }
-  $('encodingError').textContent='';
+  $('encodingError').textContent='';$('previewNotice').textContent='';
   if(encodingPreviewPending){
     encodingPreviewPending=false;
     if(!encodingFormDirty)$('encodingSaveState').textContent='Saved · preview available';
@@ -1057,7 +1077,7 @@ async function renderEncoded(frame,generation,arrival) {
     const activeDecoder=ensureDecoder(metadata.codec_string,metadata.width,metadata.height,generation);
     if(activeDecoder.decodeQueueSize>=2){if(!metadata.keyframe)encodedWaitingForKeyframe=true;return;}
     if(encodedWaitingForKeyframe&&!metadata.keyframe){
-      $('encodingError').textContent='Stream resynchronizing at the next keyframe';
+      $('previewNotice').textContent='Stream resynchronizing at the next keyframe';
       return;
     }
     try{
@@ -1102,7 +1122,7 @@ function startEncodedViewer(){
     setSampleCanvasLive('encodedCanvas',false);setSampleCanvasLive('calibrationCanvas',false);
     updateViewerAvailability();$('viewerReceiving').textContent=receivingStatus();
     if(!encodedPreviewPage()||!encoding||encoding.mode==='raw')return;
-    $('encodingError').textContent='Preview interrupted · temporary polling; reconnecting automatically.';
+    $('previewNotice').textContent='Reconnecting automatically · showing the last picture meanwhile';
     if(!encodedPolling){encodedPolling=true;pollEncoded(generation,++encodedPollToken);}
     encodedRetryTimer=setTimeout(()=>{encodedRetryTimer=null;if(generation===encodedGeneration)startEncodedViewer();},encodedRetryDelay);
     encodedRetryDelay=Math.min(15000,encodedRetryDelay*2);
@@ -1112,7 +1132,7 @@ function restartStreams(){
   ++encodedGeneration;encodedArrival=0;encodedLastPresented=0;pendingJpeg=null;
   clearTimeout(encodedRetryTimer);encodedRetryTimer=null;encodedRetryDelay=1000;++encodedPollToken;encodedPolling=false;
   if(encodedSocket){const value=encodedSocket;encodedSocket=null;value.onmessage=null;value.onclose=null;value.onerror=null;value.close();}
-  resetEncodedDecoder();outputReception=null;receivingTimes=[];encodedFrameAt=0;
+  resetEncodedDecoder();outputReception=null;receivingTimes=[];encodedFrameAt=0;$('previewNotice').textContent='';
   for(const id of ['encodedCanvas','calibrationCanvas'])setSampleCanvasLive(id,false);
   $('encodedSequence').textContent='Frame —';$('encodedSize').textContent='—';$('encodedLatency').textContent='—';$('encodedAge').textContent='Waiting';
   updateViewerAvailability();$('viewerReceiving').textContent=receivingStatus();startEncodedViewer();
@@ -1288,14 +1308,30 @@ function playCalibrationChime(accepted){
     }
   }catch(_){}
 }
+const SIDE_BY_SIDE_SOURCES=new Set(['raw_stereo','rectified_stereo','rectified_stereo_rgb']);
+const MEASUREMENT_SOURCES=new Set(['disparity','depth']);
 function updateCalibrationSourceHint(){
   const hint=$('calibrationSourceHint');
-  const active=Boolean(calibrationSession)&&encoding&&encoding.source!=='raw_stereo';
+  const source=lastCalibrationSource||encoding?.source||'';
+  const active=Boolean(encoding)&&source!=='raw_stereo';
   hint.hidden=!active;
-  if(active)hint.textContent='Tip: select Raw stereo · mono (L + R) above and apply for side-by-side corner tracking.';
+  if(active)hint.textContent=MEASUREMENT_SOURCES.has(source)
+    ?`Showing the shared ${source} visualization, not a camera picture. Choose Raw stereo · mono (L + R) in View and apply it to position the board.`
+    :`Showing ${source.replaceAll('_',' ')}. Choose Raw stereo · mono (L + R) in View and apply it to see both cameras side by side.`;
+  updateCalibrationGuide(source);
+}
+// The generic guide splits only for side-by-side pictures, and says so when
+// the shared picture is a measurement view rather than a camera view.
+function updateCalibrationGuide(source){
+  const guide=$('calibrationTargetGuide');
+  guide.classList.toggle('split',SIDE_BY_SIDE_SOURCES.has(source));
+  guide.classList.toggle('measurement',MEASUREMENT_SOURCES.has(source));
+  guide.querySelector('span').textContent=MEASUREMENT_SOURCES.has(source)?'Measurement view · apply a camera source to position the board'
+    :SIDE_BY_SIDE_SOURCES.has(source)?'Keep the whole board visible in both halves':'Keep the whole board visible';
 }
 function onCalibrationPreviewFrame(metadata){
-  lastCalibrationSource=metadata?.source||'';
+  const source=metadata?.source||'';
+  if(source!==lastCalibrationSource){lastCalibrationSource=source;updateCalibrationSourceHint();}
   drawCalibrationOverlay();
 }
 function calibrationDetectActive(){
@@ -1788,12 +1824,12 @@ function recordSignalSample(model,health,depthRate,now){
   if(model.run!==run||model.samples.at(-1)?.time>now){model.samples=[];model.run=run;}
   const number=value=>typeof value==='number'&&Number.isFinite(value)?value:null;
   const previous=model.samples.at(-1);
-  const gapsLeft=number(health.left_sensor_sequence_gaps),gapsRight=number(health.right_sensor_sequence_gaps);
+  const gapsLeft=number(health.left_sensor_sequence_gaps),gapsRight=number(health.right_sensor_sequence_gaps),skips=number(health.publication_sequence_gaps);
   const comparable=previous&&gapsLeft!==null&&gapsRight!==null&&previous.gapsLeft!==null&&previous.gapsRight!==null;
   model.samples.push({time:now,depthRate:number(depthRate),
     exposureLeft:number(health.left_reported_exposure_us),exposureRight:number(health.right_reported_exposure_us),
     gapsLeft,gapsRight,newGaps:comparable?Math.max(0,gapsLeft-previous.gapsLeft)+Math.max(0,gapsRight-previous.gapsRight):null,
-    skips:number(health.publication_sequence_gaps),temperature:number(health.soc_temperature_c),
+    skips,newSkips:skips!==null&&previous?.skips!=null?Math.max(0,skips-previous.skips):null,temperature:number(health.soc_temperature_c),
     throttle:Number.isSafeInteger(health.throttle_flags)?health.throttle_flags:null,frequency:number(health.cpu_frequency_mhz)});
   model.samples=model.samples.filter(sample=>sample.time>=now-60000).slice(-120);
 }
@@ -1837,7 +1873,11 @@ function renderSignalValues(){
     $('gapSensor').textContent=`${last.gapsLeft} │ ${last.gapsRight}`;$('gapSensor').title=`${added} new in the last 60 s`;
     $('gapSensor').classList.toggle('state-warn',added>0);
   } else $('gapSensor').textContent='—';
-  $('gapPublication').textContent=last?.skips==null?'—':String(last.skips);
+  // The device reports a lifetime counter; show the rate over the visible window.
+  const skipSamples=samples.filter(sample=>sample.newSkips!==null),skipSpan=skipSamples.length?(last.time-samples.find(sample=>sample.skips!==null).time)/1000:0;
+  if(skipSamples.length&&skipSpan>0)setMeasurement('gapPublication',(skipSamples.reduce((sum,sample)=>sum+sample.newSkips,0)/skipSpan).toFixed(1),'/s');
+  else $('gapPublication').textContent=last?.skips==null?'—':'measuring';
+  $('gapPublication').title=last?.skips==null?'':`${last.skips} since the service started · intentional demand and cadence skips, not lost frames`;
   const hasSoc=samples.some(sample=>sample.temperature!==null||sample.throttle!==null||sample.frequency!==null);
   $('socSignalRow').hidden=!hasSoc;
   if(hasSoc){
@@ -1856,10 +1896,12 @@ function renderSignalValues(){
     $('throttleValue').className=throttle?.now.length?'state-bad':throttle?.sinceBoot.length?'state-warn':'';
   }
 }
-function formatAxis(value){return value>=100?value.toFixed(0):value>=10?value.toFixed(0):value.toFixed(1);}
+function formatAxis(value){return Number.isInteger(value)?String(value):value>=10?value.toFixed(0):value.toFixed(1);}
 function drawTrace(svg,lines,{min=0,max=null,budget=null,bars=null,unit=''}={}){
   const width=svg.parentElement.clientWidth;if(width<60)return;
-  const height=42,top=4,bottom=4,now=Date.now(),x=time=>(time-(now-60000))/60000*width;
+  // Without a budget line the scale maximum is labelled top-left; keep the
+  // plot below that label so traces never run through it.
+  const height=42,top=budget===null?13:4,bottom=4,now=Date.now(),x=time=>(time-(now-60000))/60000*width;
   const values=lines.flatMap(line=>line.points.map(point=>point.value)).filter(value=>value!==null);
   if(budget!==null)values.push(budget);if(bars)values.push(...bars.map(bar=>bar.value).filter(value=>value!==null));
   const upper=max??Math.max(min+1,...values)*1.15,y=value=>top+(height-top-bottom)*(1-(value-min)/(upper-min||1));
@@ -1868,7 +1910,7 @@ function drawTrace(svg,lines,{min=0,max=null,budget=null,bars=null,unit=''}={}){
   add('line',{x1:0,x2:width,y1:height-bottom,y2:height-bottom,class:'trace-grid'});
   // Label the budget line when there is one; otherwise label the scale maximum.
   if(budget!==null){const level=y(budget);add('line',{x1:0,x2:width,y1:level,y2:level,class:'trace-budget'});add('text',{x:width-2,y:level<13?level+10:level-3,'text-anchor':'end',class:'trace-axis'},`${formatAxis(budget)} ${unit}`.trim());}
-  else add('text',{x:2,y:top+7,class:'trace-axis'},`${formatAxis(upper)} ${unit}`.trim());
+  else add('text',{x:2,y:9,class:'trace-axis'},`${formatAxis(upper)} ${unit}`.trim());
   for(const bar of bars||[])if(bar.value>0){const h=Math.max(2,(height-top-bottom)*bar.value/upper);add('rect',{x:x(bar.time)-1.5,y:height-bottom-h,width:3,height:h,class:'trace-bar'});}
   for(const line of lines){
     const points=line.points.filter(point=>point.value!==null&&point.time>=now-60000);
@@ -1884,7 +1926,7 @@ function drawSignals(){
   $('performanceEmpty').hidden=performanceModel.samples.length>0;
   drawTrace($('depthRateTrace'),[{points:series('depthRate')}],{budget:Number(lastHealth?.capture_target_hz)||null,unit:'fps'});
   drawTrace($('exposureTrace'),[{points:series('exposureLeft')},{points:series('exposureRight'),secondary:true}],{unit:'µs'});
-  drawTrace($('gapTrace'),[],{bars:samples.map(sample=>({time:sample.time,value:sample.newGaps})),max:Math.max(4,...samples.map(sample=>sample.newGaps??0))});
+  drawTrace($('gapTrace'),[],{bars:samples.map(sample=>({time:sample.time,value:sample.newGaps})),max:Math.max(4,...samples.map(sample=>sample.newGaps??0)),unit:'sensor gaps'});
   if(!$('socSignalRow').hidden)drawTrace($('thermalTrace'),[{points:series('temperature')}],{min:30,max:Math.max(90,...samples.map(sample=>sample.temperature??0)),unit:'°C'});
 }
 function nearest(samples,time){return samples.length?samples.reduce((a,b)=>Math.abs(a.time-time)<Math.abs(b.time-time)?a:b):null;}

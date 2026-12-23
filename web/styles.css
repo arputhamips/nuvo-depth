@@ -96,6 +96,7 @@ legend { padding: 0; margin-bottom: 8px; color: var(--ink); font-size: 13px; fon
 .inline-field select { min-height: 26px; padding: 2px 6px; font-size: 12px; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .error { color: var(--bad); font-size: 12px; }
+.notice { color: var(--warn); font-size: 12px; }
 .error:empty, [role="status"]:empty { display: none; }
 [role="status"] { color: var(--ink-2); font-size: 12px; }
 .row-note, .support-text, .lede { color: var(--ink-3); font-size: 12px; }
@@ -173,6 +174,10 @@ main:focus { outline: none; }
 .sample-overlay span { position: absolute; left: 10px; top: 8px; max-width: calc(100% - 20px); color: #c8ccd2; font-family: var(--mono); font-size: 11px; }
 .sample-canvas.live .sample-overlay { display: none; }
 .preview-empty { background: var(--viewport); }
+/* Between frames the last picture stays, dimmed, under a labelled overlay. */
+.sample-canvas.has-frame:not(.live) .preview-empty { background: transparent; }
+.sample-canvas.has-frame:not(.live) .canvas-box > canvas:first-child { opacity: .4; }
+.sample-canvas.has-frame:not(.live) .sample-overlay span { padding: 1px 6px; background: rgb(0 0 0 / 72%); }
 .row-guides { position: absolute; inset: 0; pointer-events: none; background-image: linear-gradient(to bottom, rgb(255 92 92 / 55%) 0, rgb(255 92 92 / 55%) 1px, transparent 1px); background-size: 100% calc(100% * 32 / var(--rows, 544)); }
 .colorbar { position: absolute; top: 8px; right: 8px; bottom: 8px; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; padding: 4px 6px; background: rgb(0 0 0 / 80%); color: #d6d9de; font-family: var(--mono); font-size: 10px; pointer-events: none; }
 .colorbar-body { position: relative; display: flex; flex: 1; gap: 6px; min-height: 0; }
@@ -216,7 +221,7 @@ figure { margin: 0; min-width: 0; }
 .trace-line.secondary { stroke: var(--ink-3); stroke-dasharray: 3 2; }
 .trace-budget { stroke: var(--warn); stroke-width: 1; stroke-dasharray: 4 3; }
 .trace-grid { stroke: var(--line); stroke-width: 1; }
-.trace-axis { fill: var(--ink-3); font-family: var(--mono); font-size: 9px; }
+.trace-axis { fill: var(--ink-3); font-family: var(--mono); font-size: 9px; paint-order: stroke; stroke: var(--bg); stroke-width: 3px; stroke-linejoin: round; }
 .trace-bar { fill: var(--bad); }
 .trace-cursor { stroke: var(--ink-2); stroke-width: 1; }
 .stage-bar { display: flex; height: 18px; margin-top: 12px; background: var(--raised); }
@@ -238,6 +243,7 @@ figure { margin: 0; min-width: 0; }
 .scope-rule::after { content: ""; flex: 1; height: 1px; background: var(--line-strong); }
 .row, .rail-form label, .rail-rows label:not(.check) { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 176px); align-items: center; column-gap: 10px; min-height: 30px; padding: 1px 0; color: var(--ink-2); }
 .row-value, .rail-form .control-with-unit, .rail-form label > select { display: flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; }
+.row-value > .unit { margin-left: 4px; }
 .rail-form .field-help { grid-column: 1 / -1; color: var(--ink-3); font-size: 11px; line-height: 1.35; }
 .rail-form .field-help small { font-size: 11px; }
 .rail-form .field-error, .field-error { grid-column: 1 / -1; color: var(--bad); font-size: 11px; }
@@ -247,7 +253,7 @@ figure { margin: 0; min-width: 0; }
 .rail select { font-family: var(--ui); font-size: 12px; }
 .row-value input[type="checkbox"] { margin-right: 6px; }
 .control-with-unit input { flex: 1; }
-.control-unit { flex: none; width: 34px; color: var(--ink-3); font-family: var(--mono); font-size: 10px; }
+.control-unit { flex: none; width: 34px; padding-left: 4px; color: var(--ink-3); font-family: var(--mono); font-size: 10px; }
 .rail-form label.dirty, .rail-rows label.dirty { margin-left: -14px; padding-left: 12px; border-left: 2px solid var(--warn); }
 .settings-form label.inactive { opacity: .55; }
 .row-note { margin: 4px 0; }
@@ -296,7 +302,10 @@ figure { margin: 0; min-width: 0; }
 .target-guide { position: absolute; inset: 9%; display: grid; place-items: end center; border: 1px dashed rgb(255 255 255 / 70%); pointer-events: none; }
 .sample-canvas:not(.live) .target-guide { display: none; }
 .target-guide::before, .target-guide::after { content: ""; position: absolute; background: rgb(255 255 255 / 30%); }
-.target-guide::before { left: 50%; top: 0; width: 1px; height: 100%; }
+.target-guide::before { left: 50%; top: 0; width: 1px; height: 100%; display: none; }
+.target-guide.split::before { display: block; }
+.target-guide.measurement { border-color: rgb(224 168 74 / 80%); }
+.target-guide.measurement::after { display: none; }
 .target-guide::after { top: 50%; left: 0; height: 1px; width: 100%; }
 .target-guide span { z-index: 1; margin: 6px; padding: 1px 6px; background: rgb(0 0 0 / 70%); color: #fff; font-size: 11px; }
 .calibration-controls { margin: 10px 0 6px; }
@@ -402,15 +411,27 @@ figure { margin: 0; min-width: 0; }
 
 /* Responsive */
 @media (max-width: 1280px) {
+  :root { --rail-w: 320px; }
   .identity > .id-version { display: none; }
 }
 @media (max-width: 1100px) {
-  .monitor { grid-template-columns: minmax(0, 1fr); }
-  .rail { position: static; height: auto; overflow: visible; border-left: 0; border-top: 1px solid var(--line); }
-  .apply-bar { position: sticky; bottom: 0; }
+  /* Keep the settings rail beside the picture down to ~860 px. */
+  :root { --rail-w: 320px; }
+  .rail-block { padding: 10px 12px; }
+  .row, .rail-form label, .rail-rows label:not(.check) { grid-template-columns: minmax(0, 1fr) minmax(0, 168px); column-gap: 8px; }
+  .scope-rule { padding: 10px 12px 4px; }
+  .rail-form label.dirty, .rail-rows label.dirty { margin-left: -12px; padding-left: 10px; }
+  .signal-row { grid-template-columns: 84px minmax(0, 1fr) 200px; gap: 10px; }
+  .signal-values { gap: 10px; }
   .calibrate-layout, .output-choice-layout { grid-template-columns: minmax(0, 1fr); }
   .calibrate-session { padding-left: 0; border-left: 0; }
   .identity > .id-link, .identity > .id-name { display: none; }
+}
+@media (max-width: 860px) {
+  .monitor { grid-template-columns: minmax(0, 1fr); }
+  .rail { position: static; height: auto; overflow: visible; border-left: 0; border-top: 1px solid var(--line); }
+  .apply-bar { position: sticky; bottom: 0; }
+  .row, .rail-form label, .rail-rows label:not(.check) { grid-template-columns: minmax(0, 1fr) minmax(0, 176px); }
 }
 @media (max-width: 800px) {
   :root { --header-h: 92px; }
