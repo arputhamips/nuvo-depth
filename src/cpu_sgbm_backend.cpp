@@ -3,10 +3,12 @@
 #include "depthd/configuration_revision.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,7 +21,12 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <nlohmann/json.hpp>
 #include <opencv2/calib3d.hpp>
@@ -400,6 +407,294 @@ struct DisparityDepthLut {
          q[13] == 0.0;
 }
 
+struct SwapPair {
+  std::uint8_t a{};
+  std::uint8_t b{};
+};
+
+template <std::size_t MaxPairs>
+struct SortingNetwork {
+  std::array<SwapPair, MaxPairs> pairs{};
+  std::size_t count{};
+};
+
+// Knuth TAOCP Vol. 3 5.2.2 Algorithm M (Batcher's Merge-Exchange full sort).
+template <std::size_t N>
+constexpr auto make_batcher_network() {
+  SortingNetwork<256> net{};
+  int t = 0;
+  while ((1 << t) < static_cast<int>(N)) {
+    ++t;
+  }
+  for (int p = 1 << (t - 1); p > 0; p >>= 1) {
+    int q = 1 << (t - 1);
+    int r = 0;
+    int d = p;
+    while (true) {
+      for (int i = 0; i < static_cast<int>(N) - d; ++i) {
+        if ((i & p) == r) {
+          net.pairs[net.count++] = {static_cast<std::uint8_t>(i),
+                                    static_cast<std::uint8_t>(i + d)};
+        }
+      }
+      if (q == p) break;
+      d = q - p;
+      q >>= 1;
+      r = p;
+    }
+  }
+  return net;
+}
+
+constexpr bool verify_zero_one_principle_9() {
+  constexpr auto net = make_batcher_network<9>();
+  for (unsigned mask = 0U; mask < (1U << 9U); ++mask) {
+    std::array<int, 9> a{};
+    for (std::size_t i = 0U; i < 9U; ++i) {
+      a[i] = static_cast<int>((mask >> i) & 1U);
+    }
+    for (std::size_t k = 0U; k < net.count; ++k) {
+      const auto p = net.pairs[k];
+      if (a[p.a] > a[p.b]) {
+        const int tmp = a[p.a];
+        a[p.a] = a[p.b];
+        a[p.b] = tmp;
+      }
+    }
+    for (std::size_t i = 1U; i < 9U; ++i) {
+      if (a[i - 1U] > a[i]) return false;
+    }
+  }
+  return true;
+}
+static_assert(verify_zero_one_principle_9(),
+              "9-element Batcher sorting network must sort all 0-1 inputs");
+
+template <std::size_t N>
+inline void sort_scalar_network(std::array<std::int16_t, N>& s) noexcept {
+  constexpr auto kNet = make_batcher_network<N>();
+  [&]<std::size_t... Is>(std::index_sequence<Is...>) noexcept {
+    ((
+         [&]() noexcept {
+           constexpr auto pair = kNet.pairs[Is];
+           const std::int16_t lo = std::min(s[pair.a], s[pair.b]);
+           const std::int16_t hi = std::max(s[pair.a], s[pair.b]);
+           s[pair.a] = lo;
+           s[pair.b] = hi;
+         }()),
+     ...);
+  }(std::make_index_sequence<kNet.count>{});
+}
+
+#if defined(__ARM_NEON)
+template <std::size_t N>
+inline void sort_neon_network(std::array<int16x8_t, N>& s) noexcept {
+  constexpr auto kNet = make_batcher_network<N>();
+  [&]<std::size_t... Is>(std::index_sequence<Is...>) noexcept {
+    ((
+         [&]() noexcept {
+           constexpr auto pair = kNet.pairs[Is];
+           const int16x8_t lo = vminq_s16(s[pair.a], s[pair.b]);
+           const int16x8_t hi = vmaxq_s16(s[pair.a], s[pair.b]);
+           s[pair.a] = lo;
+           s[pair.b] = hi;
+         }()),
+     ...);
+  }(std::make_index_sequence<kNet.count>{});
+}
+#else
+struct alignas(16) Vec8i16 {
+  std::int16_t v[8];
+};
+
+template <std::size_t N>
+inline void sort_vec8_network(std::array<Vec8i16, N>& s) noexcept {
+  constexpr auto kNet = make_batcher_network<N>();
+  [&]<std::size_t... Is>(std::index_sequence<Is...>) noexcept {
+    ((
+         [&]() noexcept {
+           constexpr auto pair = kNet.pairs[Is];
+           auto& va = s[pair.a];
+           auto& vb = s[pair.b];
+           for (int l = 0; l < 8; ++l) {
+             const std::int16_t lo = std::min(va.v[l], vb.v[l]);
+             const std::int16_t hi = std::max(va.v[l], vb.v[l]);
+             va.v[l] = lo;
+             vb.v[l] = hi;
+           }
+         }()),
+     ...);
+  }(std::make_index_sequence<kNet.count>{});
+}
+#endif
+
+template <int KernelSize>
+void filter_disparity_median_kernel(
+    const std::int16_t* const source, const std::size_t source_stride,
+    std::int16_t* const destination, const std::size_t destination_stride,
+    const int roi_left, const int roi_right, const int roi_top,
+    const int roi_bottom, const std::int16_t min_valid,
+    const std::int16_t max_valid) {
+  static_assert(KernelSize == 3 || KernelSize == 5);
+  constexpr int radius = KernelSize / 2;
+  constexpr std::size_t N = static_cast<std::size_t>(KernelSize * KernelSize);
+  constexpr std::int16_t kSentinel = std::numeric_limits<std::int16_t>::max();
+
+  const auto scalar_pixel = [&](const int x, const int y) noexcept -> std::int16_t {
+    const std::int16_t center =
+        source[static_cast<std::size_t>(y) * source_stride +
+               static_cast<std::size_t>(x)];
+    if (center < min_valid || center > max_valid) {
+      return center;
+    }
+    const int ny_begin = std::max(roi_top, y - radius);
+    const int ny_end = std::min(roi_bottom - 1, y + radius);
+    const int nx_begin = std::max(roi_left, x - radius);
+    const int nx_end = std::min(roi_right - 1, x + radius);
+    std::array<std::int16_t, N> s;
+    s.fill(kSentinel);
+    std::size_t idx = 0U;
+    std::size_t count = 0U;
+    for (int ny = ny_begin; ny <= ny_end; ++ny) {
+      const auto* const n_row =
+          source + static_cast<std::size_t>(ny) * source_stride;
+      for (int nx = nx_begin; nx <= nx_end; ++nx) {
+        const std::int16_t cand = n_row[nx];
+        const bool ok = (cand >= min_valid && cand <= max_valid);
+        s[idx++] = ok ? cand : kSentinel;
+        count += static_cast<std::size_t>(ok);
+      }
+    }
+    sort_scalar_network<N>(s);
+    return count > 0U ? s[count >> 1U] : center;
+  };
+
+  const int inner_x_begin = roi_left + radius;
+  const int inner_x_end = roi_right - radius;
+
+  cv::parallel_for_(cv::Range(roi_top, roi_bottom), [&](const cv::Range& rows) {
+    for (int y = rows.start; y < rows.end; ++y) {
+      auto* const dst_row =
+          destination + static_cast<std::size_t>(y) * destination_stride;
+      if (y < roi_top + radius || y >= roi_bottom - radius ||
+          inner_x_end - inner_x_begin < 8) {
+        for (int x = roi_left; x < roi_right; ++x) {
+          dst_row[x] = scalar_pixel(x, y);
+        }
+        continue;
+      }
+
+      for (int x = roi_left; x < inner_x_begin; ++x) {
+        dst_row[x] = scalar_pixel(x, y);
+      }
+
+      const auto* const src_row =
+          source + static_cast<std::size_t>(y) * source_stride;
+      int x = inner_x_begin;
+#if defined(__ARM_NEON)
+      const int16x8_t vmin_v = vdupq_n_s16(min_valid);
+      const int16x8_t vmax_v = vdupq_n_s16(max_valid);
+      const int16x8_t vsentinel = vdupq_n_s16(kSentinel);
+      for (; x + 8 <= inner_x_end; x += 8) {
+        const int16x8_t center = vld1q_s16(src_row + x);
+        const uint16x8_t center_ok =
+            vandq_u16(vcgeq_s16(center, vmin_v), vcleq_s16(center, vmax_v));
+        if (vmaxvq_u16(center_ok) == 0U) {
+          vst1q_s16(dst_row + x, center);
+          continue;
+        }
+        std::array<int16x8_t, N> s;
+        uint16x8_t vcount = vdupq_n_u16(0U);
+        std::size_t idx = 0U;
+        for (int dy = -radius; dy <= radius; ++dy) {
+          const auto* const n_row =
+              source + static_cast<std::size_t>(y + dy) * source_stride;
+          for (int dx = -radius; dx <= radius; ++dx) {
+            const int16x8_t val = vld1q_s16(n_row + (x + dx));
+            const uint16x8_t ok =
+                vandq_u16(vcgeq_s16(val, vmin_v), vcleq_s16(val, vmax_v));
+            vcount = vsubq_u16(vcount, ok);
+            s[idx++] = vbslq_s16(ok, val, vsentinel);
+          }
+        }
+        sort_neon_network<N>(s);
+        if (vminvq_u16(vcount) == static_cast<std::uint16_t>(N)) {
+          vst1q_s16(dst_row + x, s[N / 2U]);
+        } else {
+          alignas(16) std::int16_t sorted_lanes[N][8];
+          for (std::size_t k = 0U; k < N; ++k) {
+            vst1q_s16(sorted_lanes[k], s[k]);
+          }
+          alignas(16) std::uint16_t counts[8];
+          alignas(16) std::uint16_t cok[8];
+          alignas(16) std::int16_t cvals[8];
+          vst1q_u16(counts, vcount);
+          vst1q_u16(cok, center_ok);
+          vst1q_s16(cvals, center);
+          for (int l = 0; l < 8; ++l) {
+            dst_row[x + l] = cok[l] != 0U
+                                 ? sorted_lanes[counts[l] >> 1U][l]
+                                 : cvals[l];
+          }
+        }
+      }
+#else
+      for (; x + 8 <= inner_x_end; x += 8) {
+        std::uint8_t any_ok = 0U;
+        std::array<std::uint8_t, 8> center_ok{};
+        std::array<std::int16_t, 8> cvals{};
+        for (int l = 0; l < 8; ++l) {
+          const std::int16_t cv = src_row[x + l];
+          cvals[static_cast<std::size_t>(l)] = cv;
+          const std::uint8_t ok =
+              static_cast<std::uint8_t>(cv >= min_valid && cv <= max_valid);
+          center_ok[static_cast<std::size_t>(l)] = ok;
+          any_ok |= ok;
+        }
+        if (any_ok == 0U) {
+          std::memcpy(dst_row + x, cvals.data(), 8U * sizeof(std::int16_t));
+          continue;
+        }
+        std::array<Vec8i16, N> s{};
+        std::array<std::uint16_t, 8> counts{};
+        std::size_t idx = 0U;
+        for (int dy = -radius; dy <= radius; ++dy) {
+          const auto* const n_row =
+              source + static_cast<std::size_t>(y + dy) * source_stride;
+          for (int dx = -radius; dx <= radius; ++dx) {
+            auto& slot = s[idx++];
+            for (int l = 0; l < 8; ++l) {
+              const std::int16_t val = n_row[x + dx + l];
+              const bool ok = (val >= min_valid && val <= max_valid);
+              slot.v[l] = ok ? val : kSentinel;
+              counts[static_cast<std::size_t>(l)] +=
+                  static_cast<std::uint16_t>(ok);
+            }
+          }
+        }
+        sort_vec8_network<N>(s);
+        bool all_full = true;
+        for (int l = 0; l < 8; ++l) {
+          all_full &= (counts[static_cast<std::size_t>(l)] == N);
+        }
+        if (all_full) {
+          std::memcpy(dst_row + x, s[N / 2U].v, 8U * sizeof(std::int16_t));
+        } else {
+          for (int l = 0; l < 8; ++l) {
+            const auto lu = static_cast<std::size_t>(l);
+            dst_row[x + l] =
+                center_ok[lu] != 0U ? s[counts[lu] >> 1U].v[l] : cvals[lu];
+          }
+        }
+      }
+#endif
+      for (; x < roi_right; ++x) {
+        dst_row[x] = scalar_pixel(x, y);
+      }
+    }
+  });
+}
+
 void filter_disparity_median_impl(
     const std::int16_t* const source, const std::size_t source_stride,
     std::int16_t* const destination, const std::size_t destination_stride,
@@ -409,7 +704,6 @@ void filter_disparity_median_impl(
   if (kernel_size != 3 && kernel_size != 5) {
     throw std::invalid_argument("median filter size must be 3 or 5");
   }
-  const int radius = kernel_size / 2;
   const int roi_left = static_cast<int>(valid_roi.x);
   const int roi_right = static_cast<int>(valid_roi.x + valid_roi.width);
   const int roi_top = static_cast<int>(valid_roi.y);
@@ -419,49 +713,108 @@ void filter_disparity_median_impl(
       roi_bottom > static_cast<int>(height)) {
     throw std::invalid_argument("median filter valid_roi exceeds grid");
   }
-  const auto is_valid_fixed = [=](const std::int16_t value) noexcept -> bool {
-    const float px = static_cast<float>(value) / 16.0F;
+  const auto is_valid_float = [=](const std::int32_t value) noexcept -> bool {
+    const float px = static_cast<float>(value) * (1.0F / 16.0F);
     return px >= accepted_min_px && px < accepted_max_px;
   };
 
-  cv::parallel_for_(cv::Range(roi_top, roi_bottom), [&](const cv::Range& rows) {
-    std::array<std::int16_t, 25> window{};
-    for (int y = rows.start; y < rows.end; ++y) {
-      const auto* const src_row =
-          source + static_cast<std::size_t>(y) * source_stride;
-      auto* const dst_row =
-          destination + static_cast<std::size_t>(y) * destination_stride;
-      const int ny_begin = std::max(roi_top, y - radius);
-      const int ny_end = std::min(roi_bottom - 1, y + radius);
-      for (int x = roi_left; x < roi_right; ++x) {
-        const std::int16_t center = src_row[x];
-        if (!is_valid_fixed(center)) {
-          dst_row[x] = center;
-          continue;
-        }
-        const int nx_begin = std::max(roi_left, x - radius);
-        const int nx_end = std::min(roi_right - 1, x + radius);
-        std::size_t count = 0U;
-        for (int ny = ny_begin; ny <= ny_end; ++ny) {
-          const auto* const n_row =
-              source + static_cast<std::size_t>(ny) * source_stride;
-          for (int nx = nx_begin; nx <= nx_end; ++nx) {
-            const std::int16_t candidate = n_row[nx];
-            if (is_valid_fixed(candidate)) {
-              // Insertion-sort valid sample in-register (<= 9 or <= 25 items).
-              std::size_t pos = count++;
-              while (pos > 0U && window[pos - 1U] > candidate) {
-                window[pos] = window[pos - 1U];
-                --pos;
-              }
-              window[pos] = candidate;
-            }
-          }
-        }
-        dst_row[x] = count > 0U ? window[count / 2U] : center;
+  // Derive exact integer bounds matching the float32 predicate over int16_t.
+  std::int32_t min_valid_i32 = 32768;
+  std::int32_t max_valid_i32 = -32769;
+  const std::int32_t approx_min = std::clamp<std::int32_t>(
+      std::isfinite(accepted_min_px)
+          ? static_cast<std::int32_t>(std::floor(accepted_min_px * 16.0F)) - 2
+          : -32768,
+      -32768, 32767);
+  const std::int32_t approx_max = std::clamp<std::int32_t>(
+      std::isfinite(accepted_max_px)
+          ? static_cast<std::int32_t>(std::ceil(accepted_max_px * 16.0F)) + 2
+          : 32767,
+      -32768, 32767);
+  for (std::int32_t v = approx_min; v <= approx_max; ++v) {
+    if (is_valid_float(v)) {
+      min_valid_i32 = v;
+      break;
+    }
+  }
+  if (min_valid_i32 <= 32767) {
+    for (std::int32_t v = approx_max; v >= min_valid_i32; --v) {
+      if (is_valid_float(v)) {
+        max_valid_i32 = v;
+        break;
       }
     }
-  });
+  }
+
+  if (min_valid_i32 > max_valid_i32) {
+    for (int y = roi_top; y < roi_bottom; ++y) {
+      std::memcpy(
+          destination + static_cast<std::size_t>(y) * destination_stride +
+              static_cast<std::size_t>(roi_left),
+          source + static_cast<std::size_t>(y) * source_stride +
+              static_cast<std::size_t>(roi_left),
+          static_cast<std::size_t>(roi_right - roi_left) *
+              sizeof(std::int16_t));
+    }
+    return;
+  }
+
+  // Fallback only if INT16_MAX (32767) itself is a valid disparity (impossible
+  // under validate_config, where search_end_fixed <= 32767 and check is `<`).
+  if (max_valid_i32 >= 32767) {
+    const int radius = kernel_size / 2;
+    cv::parallel_for_(cv::Range(roi_top, roi_bottom),
+                      [&](const cv::Range& rows) {
+      std::array<std::int16_t, 25> window{};
+      for (int y = rows.start; y < rows.end; ++y) {
+        const auto* const src_row =
+            source + static_cast<std::size_t>(y) * source_stride;
+        auto* const dst_row =
+            destination + static_cast<std::size_t>(y) * destination_stride;
+        const int ny_begin = std::max(roi_top, y - radius);
+        const int ny_end = std::min(roi_bottom - 1, y + radius);
+        for (int x = roi_left; x < roi_right; ++x) {
+          const std::int16_t center = src_row[x];
+          if (center < min_valid_i32 || center > max_valid_i32) {
+            dst_row[x] = center;
+            continue;
+          }
+          const int nx_begin = std::max(roi_left, x - radius);
+          const int nx_end = std::min(roi_right - 1, x + radius);
+          std::size_t count = 0U;
+          for (int ny = ny_begin; ny <= ny_end; ++ny) {
+            const auto* const n_row =
+                source + static_cast<std::size_t>(ny) * source_stride;
+            for (int nx = nx_begin; nx <= nx_end; ++nx) {
+              const std::int16_t candidate = n_row[nx];
+              if (candidate >= min_valid_i32 && candidate <= max_valid_i32) {
+                std::size_t pos = count++;
+                while (pos > 0U && window[pos - 1U] > candidate) {
+                  window[pos] = window[pos - 1U];
+                  --pos;
+                }
+                window[pos] = candidate;
+              }
+            }
+          }
+          dst_row[x] = count > 0U ? window[count / 2U] : center;
+        }
+      }
+    });
+    return;
+  }
+
+  const auto min_valid = static_cast<std::int16_t>(min_valid_i32);
+  const auto max_valid = static_cast<std::int16_t>(max_valid_i32);
+  if (kernel_size == 3) {
+    filter_disparity_median_kernel<3>(source, source_stride, destination,
+                                      destination_stride, roi_left, roi_right,
+                                      roi_top, roi_bottom, min_valid, max_valid);
+  } else {
+    filter_disparity_median_kernel<5>(source, source_stride, destination,
+                                      destination_stride, roi_left, roi_right,
+                                      roi_top, roi_bottom, min_valid, max_valid);
+  }
 }
 
 struct RowStats {

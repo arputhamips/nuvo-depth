@@ -461,6 +461,75 @@ int main() {
     if (dst[8U * mw + 8U] != 80 * 16) return 37;
     // Invalid center pixel inside ROI must remain -16 untouched.
     if (dst[3U * mw + 3U] != -16) return 38;
+
+    // Bit-exact parity test of 8-wide SIMD Batcher sorting-network median
+    // against reference scalar insertion-sort across 3x3 and 5x5, non-8-aligned
+    // ROIs, borders, all-invalid blocks, all-valid blocks, and mixed blocks.
+    std::uint32_t rng = 0xC0FFEE12U;
+    const auto next_u32 = [&]() noexcept -> std::uint32_t {
+      rng ^= rng << 13U;
+      rng ^= rng >> 17U;
+      rng ^= rng << 5U;
+      return rng;
+    };
+    constexpr std::uint32_t rw = 73U, rh = 31U;
+    const depthd::RegionU32 roi{5U, 3U, 61U, 23U};
+    for (const int ksize : {3, 5}) {
+      for (const int invalid_pct : {0, 15, 50, 85, 100}) {
+        std::vector<std::int16_t> rsrc(rw * rh, -999);
+        for (std::size_t i = 0; i < rsrc.size(); ++i) {
+          const int roll = static_cast<int>(next_u32() % 100U);
+          if (roll < invalid_pct) {
+            constexpr std::array<std::int16_t, 5> invs{-32768, -16, -1, 2048,
+                                                       32767};
+            rsrc[i] = invs[next_u32() % invs.size()];
+          } else {
+            rsrc[i] = static_cast<std::int16_t>(next_u32() % 2048U);
+          }
+        }
+        std::vector<std::int16_t> fast_dst(rw * rh, 12345);
+        std::vector<std::int16_t> ref_dst = fast_dst;
+        depthd::filter_disparity_median_invalid_ignoring(
+            rsrc.data(), rw, fast_dst.data(), rw, rw, rh, roi, ksize, 0.0F,
+            128.0F);
+        const int rad = ksize / 2;
+        const int x0 = static_cast<int>(roi.x);
+        const int x1 = static_cast<int>(roi.x + roi.width);
+        const int y0 = static_cast<int>(roi.y);
+        const int y1 = static_cast<int>(roi.y + roi.height);
+        const auto valid_f = [](const std::int16_t v) {
+          const float px = static_cast<float>(v) / 16.0F;
+          return px >= 0.0F && px < 128.0F;
+        };
+        for (int y = y0; y < y1; ++y) {
+          for (int x = x0; x < x1; ++x) {
+            const std::int16_t c =
+                rsrc[static_cast<std::size_t>(y) * rw +
+                     static_cast<std::size_t>(x)];
+            if (!valid_f(c)) {
+              ref_dst[static_cast<std::size_t>(y) * rw +
+                      static_cast<std::size_t>(x)] = c;
+              continue;
+            }
+            std::vector<std::int16_t> vals;
+            for (int ny = std::max(y0, y - rad); ny <= std::min(y1 - 1, y + rad);
+                 ++ny) {
+              for (int nx = std::max(x0, x - rad);
+                   nx <= std::min(x1 - 1, x + rad); ++nx) {
+                const std::int16_t cand =
+                    rsrc[static_cast<std::size_t>(ny) * rw +
+                         static_cast<std::size_t>(nx)];
+                if (valid_f(cand)) vals.push_back(cand);
+              }
+            }
+            std::sort(vals.begin(), vals.end());
+            ref_dst[static_cast<std::size_t>(y) * rw +
+                    static_cast<std::size_t>(x)] = vals[vals.size() / 2U];
+          }
+        }
+        if (fast_dst != ref_dst) return 39;
+      }
+    }
   }
 
   // Exhaustive all-int16_t (-32768..32767) 0-ULP parity test of fused L1 LUT
