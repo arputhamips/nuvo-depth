@@ -118,9 +118,41 @@ class Local final : public Source {
       throw;
     }
   }
+  bool set_demand(const Subscription& subscription) override {
+    if (stopped_.load(std::memory_order_acquire)) return false;
+    std::uint32_t next_products{};
+    std::uint64_t next_cadence{};
+    if (subscription.products.empty() && subscription.cadence_hz == 0.0) {
+      if (subscription.delivery == "exact") return false;
+    } else {
+      validate(subscription);
+      if (subscription.delivery == "exact") return false;
+      next_products = mask(subscription);
+      next_cadence =
+          static_cast<std::uint64_t>(subscription.cadence_hz * 1000 + .5);
+    }
+    try {
+      std::array<std::byte, 20> request{};
+      std::memcpy(request.data(), "NVS2", 4);
+      put(request.data() + 4, next_products, 4);
+      put(request.data() + 8, next_cadence, 4);
+      send(request);
+      auto ack = receive();
+      if (ack.size() != 4 || std::memcmp(ack.data(), "NVA2", 4) != 0)
+        throw std::runtime_error("local subscription update rejected");
+      products_ = next_products;
+      cursor_ = {};
+      return true;
+    } catch (...) {
+      stopped_.store(true, std::memory_order_release);
+      if (socket_) ::shutdown(socket_->value, SHUT_RDWR);
+      return false;
+    }
+  }
 
  private:
   std::optional<Frame> acquire() {
+    if (products_ == 0U) return {};
     std::array<std::byte, 48> request{};
     std::memcpy(request.data(), "NVW2", 4);
     put(request.data() + 4, products_, 4);
@@ -166,7 +198,7 @@ class Local final : public Source {
         });
     auto frame = decode_frame(
         {static_cast<const std::byte*>(mapped), static_cast<std::size_t>(size)},
-        owner);
+        owner, ValidationMode::kTrustedProducer);
     constexpr char digits[] = "0123456789abcdef";
     std::string run;
     for (unsigned i = 16; i < 32; ++i) {

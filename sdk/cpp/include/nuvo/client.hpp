@@ -46,6 +46,11 @@ struct DisparityConstraints {
   double quantization_px{};
   ValidRoi valid_roi;
 };
+enum class ValidationMode : std::uint8_t {
+  kFullUntrusted = 0,
+  kTrustedProducer = 1,
+};
+struct CalibrationOverride;
 struct Frame {
   Identity identity;
   std::uint64_t stream_sequence{};
@@ -62,11 +67,21 @@ struct Frame {
   std::shared_ptr<const void> owner;
   std::span<const std::byte> wire_bytes;
   [[nodiscard]] const Product* find(std::string_view kind) const noexcept;
+  [[nodiscard]] bool measurements_verified() const noexcept {
+    return measurements_verified_;
+  }
+
+ private:
+  bool measurements_verified_{false};
+  friend Frame decode_frame(std::span<const std::byte>,
+                            std::shared_ptr<const void>, ValidationMode);
+  friend void apply_calibration_override(Frame&, const CalibrationOverride&);
 };
 // Without an owner, freeze a caller buffer once. With an immutable owner (e.g.
 // sealed memfd), retain it and decode product views without copying pixels.
-[[nodiscard]] Frame decode_frame(std::span<const std::byte> bytes,
-                                 std::shared_ptr<const void> owner = {});
+[[nodiscard]] Frame decode_frame(
+    std::span<const std::byte> bytes, std::shared_ptr<const void> owner = {},
+    ValidationMode mode = ValidationMode::kFullUntrusted);
 [[nodiscard]] float float32_le(const std::byte* data) noexcept;
 struct CalibrationOverride {
   std::string sha256;
@@ -96,6 +111,9 @@ class Source {
   [[nodiscard]] virtual std::optional<Frame> next() = 0;
   virtual void cancel() noexcept = 0;
   [[nodiscard]] virtual bool finished() const noexcept { return false; }
+  // Updates subscription demand in-place when supported by the transport
+  // (e.g. local SEQPACKET IPC). Returns false when the caller must reconnect.
+  [[nodiscard]] virtual bool set_demand(const Subscription&) { return false; }
 };
 [[nodiscard]] std::unique_ptr<Source> local_source(
     const std::filesystem::path& socket_path = "/run/nuvo-depth/data.sock",

@@ -1027,11 +1027,17 @@ function drawEncodedSource(source,width,height,metadata,payloadBytes){
   for(const canvas of canvases){
     if(!canvasVisible(canvas))continue;
     const context=window.NuvoFrameCodec.prepareCanvas(canvas,width,height).context;
-    context.drawImage(source,0,0);
     canvas.parentElement?.style?.setProperty('--ar',String(width/height));
-    if(mapping&&canvas.id==='encodedCanvas'&&context.getImageData){
-      const image=context.getImageData(0,0,width,height);
-      context.putImageData(window.NuvoFrameCodec.colourise(image,viewPreferences.colourMap,mapping),0,0);
+    if(mapping&&canvas.id==='encodedCanvas'){
+      const coloured=window.NuvoFrameCodec.colouriseSource?.(source,width,height,viewPreferences.colourMap,mapping);
+      if(coloured){context.drawImage(coloured,0,0);continue;}
+      context.drawImage(source,0,0);
+      if(context.getImageData){
+        const image=context.getImageData(0,0,width,height);
+        context.putImageData(window.NuvoFrameCodec.colourise(image,viewPreferences.colourMap,mapping),0,0);
+      }
+    }else{
+      context.drawImage(source,0,0);
     }
   }
   encodedFrameAt=Date.now();$('encodedAge').textContent='Updated now';

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -155,6 +156,22 @@ class RectificationBackend {
       const MutableImageView& left_output,
       const MutableImageView& right_output,
       RectificationStats& stats);
+
+  [[nodiscard]] virtual bool supports_yuv420() const noexcept {
+    return false;
+  }
+
+  virtual void rectify_yuv420(
+      RectificationCamera camera,
+      std::span<const std::uint8_t> input_i420,
+      std::uint32_t input_width,
+      std::uint32_t input_height,
+      std::span<std::uint8_t> output_i420,
+      std::uint32_t output_width,
+      std::uint32_t output_height,
+      RectificationStats& stats,
+      const std::uint8_t* pre_rectified_luma = nullptr,
+      std::size_t pre_rectified_luma_stride = 0);
 
   [[nodiscard]] virtual DmabufRectificationDiagnostics
   dmabuf_diagnostics() const;

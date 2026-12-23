@@ -10,9 +10,10 @@ assert.equal(codec.parseEncoded(encoded()).metadata.codec,'jpeg');
 for(const input of [encoded(0),encoded(3),encoded(1,{},1),encoded(1,{width:0}),encoded(1,{height:1081}),encoded(1,{codec:'other'}),encoded(1,{keyframe:'true'})])assert.throws(()=>codec.parseEncoded(input));
 const invalidUtf8=encoded();new Uint8Array(invalidUtf8)[33]=255;assert.throws(()=>codec.parseEncoded(invalidUtf8));
 for(const field of ['schema_version','capture_epoch','capture_sequence','capture_time_ns','source','codec','mime_type','width','height','keyframe'])assert.throws(()=>codec.parseEncoded(encoded(1,{[field]:undefined})));
-let contexts=0,resizes=0,width=0,height=0;
-const canvas={style:{},getContext:()=>{contexts++;return {}},get width(){return width},set width(value){width=value;resizes++},get height(){return height},set height(value){height=value;resizes++}};
+let contexts=0,resizes=0,width=0,height=0,lastContextOptions=null;
+const canvas={style:{},getContext:(_type,options)=>{contexts++;lastContextOptions=options;return {}},get width(){return width},set width(value){width=value;resizes++},get height(){return height},set height(value){height=value;resizes++}};
 codec.prepareCanvas(canvas,728,544);codec.prepareCanvas(canvas,728,544);assert.equal(contexts,1);assert.equal(resizes,2,'steady preview frames reuse the canvas backing store');
+assert.equal(lastContextOptions?.willReadFrequently,false,'visible preview canvas stays GPU-accelerated by default');
 codec.prepareCanvas(canvas,640,480);assert.equal(resizes,4);assert.equal(contexts,1);
 assert.equal(codec.parseFrame,undefined);assert.equal(codec.inspectDepth,undefined);
 // Preview value mapping: only a declared mapping reserves code 0 for invalid pixels.
@@ -29,5 +30,9 @@ const pixels={width:2,height:1,data:new Uint8ClampedArray([0,0,0,255,255,255,255
 codec.colourise(pixels,'viridis',depthMapping);
 assert(pixels.data[0]<50&&pixels.data[0]===pixels.data[1]-2,'invalid pixel is drawn as neutral hatch');
 const top=codec.colourLut('viridis');assert.deepEqual([...pixels.data.slice(4,7)],[...top.slice(765,768)],'maximum code uses the top of the colour map');
+assert.equal(top.length,768,'exported colourLut keeps 768-byte RGB Uint8ClampedArray contract');
 assert.deepEqual([...codec.colourLut('grey').slice(384,387)],[128,128,128]);
+let scratchOpts=null,putPixels=null;
+const scratch=codec.colouriseSource({},2,1,'inferno',depthMapping,()=>({width:0,height:0,getContext:(_t,o)=>{scratchOpts=o;return {drawImage(){},getImageData:()=>({width:2,height:1,data:new Uint8ClampedArray([2,2,2,255,255,255,255,255])}),putImageData:img=>{putPixels=img.data;}}}}));
+assert(scratch&&scratchOpts?.willReadFrequently===true&&putPixels[4]===codec.colourLut('inferno')[765],'offscreen depth scratch uses willReadFrequently');
 console.log('Browser compressed frame schema/bounds and reusable canvas checks passed');

@@ -1,8 +1,9 @@
 #include "depthd/frame_wire.hpp"
 
 #include <array>
-#include <cstring>
+#include <charconv>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -106,6 +107,154 @@ void write_camera_capture(std::ostream& document, const CaptureCameraMetadata& c
   document << '}';
 }
 
+template <typename Integer>
+void append_int(std::string& target, const Integer value) {
+  std::array<char, 32> buffer{};
+  const auto [end, ec] =
+      std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+  if (ec != std::errc{}) {
+    throw std::runtime_error("integer formatting failed");
+  }
+  target.append(buffer.data(), static_cast<std::size_t>(end - buffer.data()));
+}
+
+struct StaticWireKey {
+  std::array<std::uint8_t, 16> device_uuid{};
+  std::array<std::uint8_t, 16> run_uuid{};
+  std::array<std::uint8_t, 32> calibration_sha256{};
+  CalibrationAuthority calibration_authority{};
+  std::uint64_t configuration_epoch{};
+  std::uint64_t stereo_generation{};
+  std::string stereo_requested_revision;
+  std::string stereo_applied_revision;
+  std::string stereo_rejection_error;
+  ipc_v2::ProductMask available_products{};
+  ipc_v2::ProductMask selected_products{};
+  ImageProductFormat left_format{};
+  ImageProductFormat right_format{};
+  PixelGrid image_grid{};
+  PixelGrid matching_grid{};
+  RegionU32 valid_roi{};
+  float accepted_min_px{};
+  float accepted_max_px{};
+  float quantization_px{};
+  bool disp_invalid_is_nan{};
+  ConfidenceModel confidence_model{};
+  DisparityDerivation derivation{};
+  float min_depth_m{};
+  float max_depth_m{};
+  bool depth_invalid_is_nan{};
+  bool has_calibration_geometry{};
+  std::array<double, 12> img_left_proj{};
+  std::array<double, 12> img_right_proj{};
+  std::array<double, 16> img_q{};
+  double img_baseline{};
+  std::array<double, 12> match_left_proj{};
+  std::array<double, 12> match_right_proj{};
+  std::array<double, 16> match_q{};
+  double match_baseline{};
+  std::array<std::size_t, 14> product_lengths{};
+};
+
+[[nodiscard]] bool same_region(const RegionU32& a,
+                               const RegionU32& b) noexcept {
+  return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+[[nodiscard]] bool same_static_wire_key(const StaticWireKey& a,
+                                        const StaticWireKey& b) noexcept {
+  return a.device_uuid == b.device_uuid && a.run_uuid == b.run_uuid &&
+         a.calibration_sha256 == b.calibration_sha256 &&
+         a.calibration_authority == b.calibration_authority &&
+         a.configuration_epoch == b.configuration_epoch &&
+         a.stereo_generation == b.stereo_generation &&
+         a.stereo_requested_revision == b.stereo_requested_revision &&
+         a.stereo_applied_revision == b.stereo_applied_revision &&
+         a.stereo_rejection_error == b.stereo_rejection_error &&
+         a.available_products == b.available_products &&
+         a.selected_products == b.selected_products &&
+         a.left_format == b.left_format && a.right_format == b.right_format &&
+         same_grid(a.image_grid, b.image_grid) &&
+         same_grid(a.matching_grid, b.matching_grid) &&
+         same_region(a.valid_roi, b.valid_roi) &&
+         a.accepted_min_px == b.accepted_min_px &&
+         a.accepted_max_px == b.accepted_max_px &&
+         a.quantization_px == b.quantization_px &&
+         a.disp_invalid_is_nan == b.disp_invalid_is_nan &&
+         a.confidence_model == b.confidence_model &&
+         a.derivation == b.derivation && a.min_depth_m == b.min_depth_m &&
+         a.max_depth_m == b.max_depth_m &&
+         a.depth_invalid_is_nan == b.depth_invalid_is_nan &&
+         a.has_calibration_geometry == b.has_calibration_geometry &&
+         a.img_left_proj == b.img_left_proj &&
+         a.img_right_proj == b.img_right_proj && a.img_q == b.img_q &&
+         a.img_baseline == b.img_baseline &&
+         a.match_left_proj == b.match_left_proj &&
+         a.match_right_proj == b.match_right_proj && a.match_q == b.match_q &&
+         a.match_baseline == b.match_baseline &&
+         a.product_lengths == b.product_lengths;
+}
+
+struct CachedWireFragments {
+  bool valid{false};
+  StaticWireKey key;
+  std::string middle_fragment;
+  std::string products_fragment;
+  std::size_t payload_bytes{};
+};
+
+[[nodiscard]] StaticWireKey make_static_wire_key(
+    const FrameSetStorage& frame, const ipc_v2::ProductMask products,
+    const std::array<ProductSource, 14>& sources) {
+  const auto& metadata = frame.metadata;
+  StaticWireKey key{};
+  key.device_uuid = metadata.frame.device_uuid;
+  key.run_uuid = metadata.frame.run_uuid;
+  key.calibration_sha256 = metadata.calibration.sha256;
+  key.calibration_authority = metadata.calibration_authority;
+  key.configuration_epoch = metadata.frame.configuration_epoch;
+  key.stereo_generation = frame.stereo_configuration.generation;
+  key.stereo_requested_revision = frame.stereo_configuration.requested_revision;
+  key.stereo_applied_revision = frame.stereo_configuration.applied_revision;
+  key.stereo_rejection_error = frame.stereo_configuration.rejection_error;
+  key.available_products = frame.available_products;
+  key.selected_products = products;
+  key.left_format = metadata.left_rectified.format;
+  key.right_format = metadata.right_rectified.format;
+  key.image_grid = metadata.left_rectified.grid;
+  key.matching_grid = metadata.disparity.grid;
+  key.valid_roi = metadata.disparity.valid_roi;
+  key.accepted_min_px = metadata.disparity.accepted_min_disparity_px;
+  key.accepted_max_px = metadata.disparity.accepted_max_disparity_px;
+  key.quantization_px = metadata.disparity.algorithmic_quantization_px;
+  key.disp_invalid_is_nan = metadata.disparity.invalid_is_nan;
+  key.confidence_model = metadata.disparity.confidence_model;
+  key.derivation = metadata.disparity.derivation;
+  key.min_depth_m = metadata.depth.minimum_depth_m;
+  key.max_depth_m = metadata.depth.maximum_depth_m;
+  key.depth_invalid_is_nan = metadata.depth.invalid_is_nan;
+  key.has_calibration_geometry =
+      frame.image_calibration.has_value() &&
+      frame.matching_calibration.has_value();
+  if (key.has_calibration_geometry) {
+    key.img_left_proj = frame.image_calibration->left_projection;
+    key.img_right_proj = frame.image_calibration->right_projection;
+    key.img_q = frame.image_calibration->reprojection_q;
+    key.img_baseline = frame.image_calibration->baseline_m;
+    key.match_left_proj = frame.matching_calibration->left_projection;
+    key.match_right_proj = frame.matching_calibration->right_projection;
+    key.match_q = frame.matching_calibration->reprojection_q;
+    key.match_baseline = frame.matching_calibration->baseline_m;
+  }
+  for (std::size_t i = 0U; i < sources.size(); ++i) {
+    key.product_lengths[i] =
+        (products & ipc_v2::product_bit(sources[i].kind)) != 0U
+            ? sources[i].bytes
+            : 0U;
+  }
+  return key;
+}
+
 }  // namespace
 
 FrameSetMessageParts prepare_frame_set_message(const FrameSetStorage& frame,
@@ -169,91 +318,141 @@ FrameSetMessageParts prepare_frame_set_message(const FrameSetStorage& frame,
   FrameSetMessageParts result;
   result.header.kind = MessageKind::kFrameSet;
   result.header.stream_sequence = stream_sequence;
-  std::ostringstream document;
-  document.imbue(std::locale::classic());
-  document << std::setprecision(std::numeric_limits<double>::max_digits10);
-  document << "{\"schema_version\":1,\"capture_epoch\":"
-           << metadata.frame.capture_epoch << ",\"capture_sequence\":"
-           << metadata.frame.capture_sequence
-           << ",\"capture_time_ns\":" << metadata.frame.capture_time_ns
-           << ",\"capture_clock\":\"boottime\",\"configuration_epoch\":"
+
+  for (const auto& source : sources) {
+    if ((products & ipc_v2::product_bit(source.kind)) != 0U) {
+      result.products[static_cast<std::size_t>(source.kind)] = {source.data,
+                                                                source.bytes};
+    }
+  }
+
+  thread_local CachedWireFragments cache{};
+  const auto desired_key = make_static_wire_key(frame, products, sources);
+  if (!cache.valid || !same_static_wire_key(cache.key, desired_key)) {
+    std::ostringstream middle;
+    middle.imbue(std::locale::classic());
+    middle << std::setprecision(std::numeric_limits<double>::max_digits10);
+    middle << ",\"capture_clock\":\"boottime\",\"configuration_epoch\":"
            << metadata.frame.configuration_epoch
-           << ",\"stereo_configuration_generation\":" << frame.stereo_configuration.generation
-           << ",\"stereo_requested_revision\":" << json_quote(frame.stereo_configuration.requested_revision)
-           << ",\"stereo_applied_revision\":" << json_quote(frame.stereo_configuration.applied_revision)
-           << ",\"stereo_configuration_error\":" << json_quote(frame.stereo_configuration.rejection_error)
-           << ",\"device_uuid\":\""
-           << hex(metadata.frame.device_uuid) << "\",\"run_uuid\":\""
-           << hex(metadata.frame.run_uuid) << "\",\"calibration_sha256\":\""
-           << hex(metadata.calibration.sha256)
+           << ",\"stereo_configuration_generation\":"
+           << frame.stereo_configuration.generation
+           << ",\"stereo_requested_revision\":"
+           << json_quote(frame.stereo_configuration.requested_revision)
+           << ",\"stereo_applied_revision\":"
+           << json_quote(frame.stereo_configuration.applied_revision)
+           << ",\"stereo_configuration_error\":"
+           << json_quote(frame.stereo_configuration.rejection_error)
+           << ",\"device_uuid\":\"" << hex(metadata.frame.device_uuid)
+           << "\",\"run_uuid\":\"" << hex(metadata.frame.run_uuid)
+           << "\",\"calibration_sha256\":\"" << hex(metadata.calibration.sha256)
            << "\",\"calibration_authority\":"
            << static_cast<unsigned>(metadata.calibration_authority)
            << ",\"available_products\":" << frame.available_products
            << ",\"selected_products\":" << products
            << ",\"depth_unit\":\"metres\",\"depth_convention\":"
               "\"optical_axis_z\",\"image_grid\":";
-  write_grid(document, metadata.left_rectified.grid);
-  document << ",\"matching_grid\":";
-  write_grid(document, metadata.disparity.grid);
-  const auto& disparity = metadata.disparity;
-  const char* confidence = disparity.confidence_model == ConfidenceModel::kBinarySgbmSupportV1 ?
-      "binary_sgbm_support_v1" : disparity.confidence_model == ConfidenceModel::kBinaryBmSupportV1 ?
-      "binary_bm_support_v1" : "none";
-  document << ",\"disparity_metadata\":{\"valid_roi\":{\"x\":" << disparity.valid_roi.x
-           << ",\"y\":" << disparity.valid_roi.y << ",\"width\":" << disparity.valid_roi.width
+    write_grid(middle, metadata.left_rectified.grid);
+    middle << ",\"matching_grid\":";
+    write_grid(middle, metadata.disparity.grid);
+    const auto& disparity = metadata.disparity;
+    const char* confidence =
+        disparity.confidence_model == ConfidenceModel::kBinarySgbmSupportV1
+            ? "binary_sgbm_support_v1"
+            : disparity.confidence_model == ConfidenceModel::kBinaryBmSupportV1
+                  ? "binary_bm_support_v1"
+                  : "none";
+    middle << ",\"disparity_metadata\":{\"valid_roi\":{\"x\":"
+           << disparity.valid_roi.x << ",\"y\":" << disparity.valid_roi.y
+           << ",\"width\":" << disparity.valid_roi.width
            << ",\"height\":" << disparity.valid_roi.height
-           << "},\"unit\":\"matching_grid_pixels\",\"quantization_px\":" << disparity.algorithmic_quantization_px
+           << "},\"unit\":\"matching_grid_pixels\",\"quantization_px\":"
+           << disparity.algorithmic_quantization_px
            << ",\"accepted_min_px\":" << disparity.accepted_min_disparity_px
            << ",\"accepted_max_px\":" << disparity.accepted_max_disparity_px
-           << ",\"invalid_is_nan\":" << (disparity.invalid_is_nan ? "true" : "false")
+           << ",\"invalid_is_nan\":"
+           << (disparity.invalid_is_nan ? "true" : "false")
            << ",\"confidence_model\":\"" << confidence << "\",\"derivation\":\""
-           << (disparity.derivation == DisparityDerivation::kNativeMatcherGrid ?
-               "native_matcher_grid" : "invalid_aware_bilinear_compatibility") << "\"}"
-           << ",\"depth_metadata\":{\"minimum_m\":" << metadata.depth.minimum_depth_m
+           << (disparity.derivation == DisparityDerivation::kNativeMatcherGrid
+                   ? "native_matcher_grid"
+                   : "invalid_aware_bilinear_compatibility")
+           << "\"}"
+           << ",\"depth_metadata\":{\"minimum_m\":"
+           << metadata.depth.minimum_depth_m
            << ",\"maximum_m\":" << metadata.depth.maximum_depth_m
-           << ",\"invalid_is_nan\":" << (metadata.depth.invalid_is_nan ? "true" : "false") << '}';
-  if (frame.image_calibration && frame.matching_calibration) {
-    validate(metadata, *frame.image_calibration, *frame.matching_calibration);
-    document << ",\"calibration_geometry\":{\"image\":";
-    write_calibration(document, *frame.image_calibration);
-    document << ",\"matching\":";
-    write_calibration(document, *frame.matching_calibration);
-    document << '}';
+           << ",\"invalid_is_nan\":"
+           << (metadata.depth.invalid_is_nan ? "true" : "false") << '}';
+    if (frame.image_calibration && frame.matching_calibration) {
+      validate(metadata, *frame.image_calibration, *frame.matching_calibration);
+      middle << ",\"calibration_geometry\":{\"image\":";
+      write_calibration(middle, *frame.image_calibration);
+      middle << ",\"matching\":";
+      write_calibration(middle, *frame.matching_calibration);
+      middle << '}';
+    }
+
+    std::ostringstream products_doc;
+    products_doc.imbue(std::locale::classic());
+    products_doc << ",\"products\":[";
+    std::size_t offset{};
+    bool first = true;
+    for (const auto& source : sources) {
+      if ((products & ipc_v2::product_bit(source.kind)) == 0U) {
+        continue;
+      }
+      if (!first) {
+        products_doc << ',';
+      }
+      first = false;
+      products_doc << "{\"kind\":\"" << source.name << "\",\"format\":\""
+                   << source.format << "\",\"offset\":" << offset
+                   << ",\"length\":" << source.bytes << ",\"width\":"
+                   << source.grid.width << ",\"height\":" << source.grid.height
+                   << '}';
+      offset += source.bytes;
+    }
+    products_doc << "]}";
+
+    cache.key = desired_key;
+    cache.middle_fragment = middle.str();
+    cache.products_fragment = products_doc.str();
+    cache.payload_bytes = offset;
+    cache.valid = true;
   }
+
+  std::string metadata_json;
+  metadata_json.reserve(cache.middle_fragment.size() +
+                        cache.products_fragment.size() + 384U);
+  metadata_json.append("{\"schema_version\":1,\"capture_epoch\":");
+  append_int(metadata_json, metadata.frame.capture_epoch);
+  metadata_json.append(",\"capture_sequence\":");
+  append_int(metadata_json, metadata.frame.capture_sequence);
+  metadata_json.append(",\"capture_time_ns\":");
+  append_int(metadata_json, metadata.frame.capture_time_ns);
+  metadata_json.append(cache.middle_fragment);
   if (frame.capture_metadata) {
-    document << ",\"capture\":{\"sensor_delta_ns\":" << frame.capture_metadata->sensor_delta_ns
-             << ",\"left\":";
-    write_camera_capture(document, frame.capture_metadata->left);
-    document << ",\"right\":";
-    write_camera_capture(document, frame.capture_metadata->right);
-    document << '}';
+    thread_local std::ostringstream capture_stream = [] {
+      std::ostringstream s;
+      s.imbue(std::locale::classic());
+      s << std::setprecision(std::numeric_limits<double>::max_digits10);
+      return s;
+    }();
+    capture_stream.str({});
+    capture_stream.clear();
+    capture_stream << ",\"capture\":{\"sensor_delta_ns\":"
+                   << frame.capture_metadata->sensor_delta_ns << ",\"left\":";
+    write_camera_capture(capture_stream, frame.capture_metadata->left);
+    capture_stream << ",\"right\":";
+    write_camera_capture(capture_stream, frame.capture_metadata->right);
+    capture_stream << '}';
+    metadata_json.append(capture_stream.str());
   }
-  document << ",\"products\":[";
-  std::size_t offset{};
-  bool first = true;
-  for (const auto& source : sources) {
-    if ((products & ipc_v2::product_bit(source.kind)) == 0U) {
-      continue;
-    }
-    if (!first) {
-      document << ',';
-    }
-    first = false;
-    document << "{\"kind\":\"" << source.name << "\",\"format\":\""
-             << source.format << "\",\"offset\":" << offset
-             << ",\"length\":" << source.bytes << ",\"width\":"
-             << source.grid.width << ",\"height\":" << source.grid.height
-             << '}';
-    result.products[static_cast<std::size_t>(source.kind)] = {source.data, source.bytes};
-    offset += source.bytes;
-  }
-  document << "]}";
-  const auto metadata_json = document.str();
+  metadata_json.append(cache.products_fragment);
+
   result.metadata.resize(metadata_json.size());
   std::memcpy(result.metadata.data(), metadata_json.data(), metadata_json.size());
   result.header.metadata_bytes =
       static_cast<std::uint32_t>(result.metadata.size());
-  result.header.payload_bytes = offset;
+  result.header.payload_bytes = cache.payload_bytes;
   (void)encode_header(result.header);
   return result;
 }

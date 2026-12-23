@@ -196,6 +196,15 @@ class SdkTest(unittest.TestCase):
             self.assertEqual(len(frames), 1)
             self.assertEqual(frames[0].capture_sequence, 3)
 
+            gz_path = Path(directory) / "test.nvr.gz"
+            with RecordingWriter(gz_path) as writer:
+                writer.write(frame)
+            self.assertEqual(gz_path.read_bytes()[:2], b"\x1f\x8b")
+            with RecordingReader(gz_path) as reader:
+                gz_frames = list(reader)
+            self.assertEqual(len(gz_frames), 1)
+            self.assertEqual(gz_frames[0].capture_sequence, 3)
+
     def test_rejects_overlap_and_truncation(self):
         self.assertRaises(ValueError, decode_frame, sample()[:-1])
         data = bytearray(sample()); data[0] = 0

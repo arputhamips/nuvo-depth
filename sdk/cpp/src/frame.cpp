@@ -147,10 +147,7 @@ Geometry geometry(const Json& value, Grid dimensions) {
   return result;
 }
 
-// One bounded pass over the selected matching products, without allocating or
-// rewriting samples. Invalid depth is NaN; invalid disparity may remain finite
-// when a later depth-range check rejected an otherwise valid matcher result.
-void validate_measurements(const Frame& frame) {
+void validate_measurement_headers(const Frame& frame) {
   const auto* depth = frame.find("depth");
   const auto* disparity = frame.find("disparity");
   const auto* validity = frame.find("validity");
@@ -166,8 +163,6 @@ void validate_measurements(const Frame& frame) {
     require(reference->grid.width == frame.matching_geometry->grid.width &&
                 reference->grid.height == frame.matching_geometry->grid.height,
             "measurement grid differs from calibration");
-  const auto count = static_cast<std::size_t>(reference->grid.width) * reference->grid.height;
-  const auto nan = std::numeric_limits<float>::quiet_NaN();
   const auto offset = frame.matching_geometry
                           ? frame.matching_geometry->left_projection[2] -
                                 frame.matching_geometry->right_projection[2]
@@ -179,6 +174,27 @@ void validate_measurements(const Frame& frame) {
   if (frame.matching_geometry && (depth || disparity))
     require(std::isfinite(offset) && std::isfinite(focal_baseline) && focal_baseline > 0,
             "unrepresentable stereo focal length, baseline or principal offset");
+}
+
+// One bounded pass over the selected matching products, without allocating or
+// rewriting samples. Invalid depth is NaN; invalid disparity may remain finite
+// when a later depth-range check rejected an otherwise valid matcher result.
+void validate_measurement_samples(const Frame& frame) {
+  const auto* depth = frame.find("depth");
+  const auto* disparity = frame.find("disparity");
+  const auto* validity = frame.find("validity");
+  const auto* confidence = frame.find("confidence");
+  const auto* reference = depth ? depth : disparity ? disparity : validity ? validity : confidence;
+  if (!reference) return;
+  const auto nan = std::numeric_limits<float>::quiet_NaN();
+  const auto offset = frame.matching_geometry
+                          ? frame.matching_geometry->left_projection[2] -
+                                frame.matching_geometry->right_projection[2]
+                          : 0.0;
+  const auto focal_baseline = frame.matching_geometry
+                                  ? frame.matching_geometry->left_projection[0] *
+                                        frame.matching_geometry->baseline_m
+                                  : 0.0;
   const auto* const depth_bytes = depth ? depth->bytes.data() : nullptr;
   const auto* const disparity_bytes = disparity ? disparity->bytes.data() : nullptr;
   const auto* const validity_bytes = validity ? validity->bytes.data() : nullptr;
@@ -216,7 +232,6 @@ void validate_measurements(const Frame& frame) {
       static_cast<bool>(frame.matching_geometry) && (depth_bytes || disparity_bytes);
   const auto width = static_cast<std::size_t>(reference->grid.width);
   const auto height = static_cast<std::size_t>(reference->grid.height);
-  (void)count;
   std::size_t i = 0;
   for (std::size_t y = 0; y < height; ++y) {
     const bool y_in_roi = y >= roi_y0 && y < roi_y1;
@@ -293,7 +308,8 @@ float float32_le(const std::byte* data) noexcept {
   }
 }
 Frame decode_frame(std::span<const std::byte> bytes,
-                   std::shared_ptr<const void> owner) {
+                   std::shared_ptr<const void> owner,
+                   const ValidationMode mode) {
   using namespace depthd::wire;
   require(bytes.size() >= kHeaderBytes && bytes.size() <= maximum_wire_bytes,
           "frame size outside bounds");
@@ -482,7 +498,11 @@ Frame decode_frame(std::span<const std::byte> bytes,
             "declared valid ROI exceeds matching grid");
     result.disparity_constraints = constraints;
   }
-  validate_measurements(result);
+  validate_measurement_headers(result);
+  if (mode == ValidationMode::kFullUntrusted) {
+    validate_measurement_samples(result);
+  }
+  result.measurements_verified_ = true;
   return result;
 }
 void validate(const Subscription& s) {
@@ -520,7 +540,9 @@ void apply_calibration_override(Frame& f, const CalibrationOverride& c) {
   require(!f.matching_geometry, "override must not replace producer geometry");
   f.matching_geometry = c.matching;
   try {
-    validate_measurements(f);
+    validate_measurement_headers(f);
+    validate_measurement_samples(f);
+    f.measurements_verified_ = true;
   } catch (...) {
     f.matching_geometry.reset();
     throw;

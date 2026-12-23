@@ -42,6 +42,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -94,7 +95,6 @@ struct Arguments {
 };
 
 std::atomic_bool stopping{};
-extern "C" void stop(int) { stopping.store(true); }
 
 [[nodiscard]] std::uint32_t number(const std::string_view value,
                                    const std::string_view option) {
@@ -836,9 +836,11 @@ using FrameBytes = depthd::gateway::SerializedBytes;
 // selected mask changes with its descriptors; the available union is retained.
 [[nodiscard]] std::shared_ptr<const FrameBytes> select_products(
     const std::shared_ptr<const FrameBytes>& bytes,
-    const depthd::ipc_v2::ProductMask mask) {
+    const depthd::ipc_v2::ProductMask mask,
+    const Json* const pre_parsed = nullptr) {
   auto header = depthd::wire::decode_header(bytes->prefix().first(depthd::wire::kHeaderBytes));
-  const auto metadata = frame_metadata(*bytes);
+  const Json fallback_metadata = pre_parsed ? Json{} : frame_metadata(*bytes);
+  const Json& metadata = pre_parsed ? *pre_parsed : fallback_metadata;
   const auto payload = bytes->prefix().subspan(depthd::wire::kHeaderBytes + header.metadata_bytes);
   std::string document(reinterpret_cast<const char*>(bytes->data() + depthd::wire::kHeaderBytes),
                        header.metadata_bytes);
@@ -925,6 +927,7 @@ class FrameSource final {
     std::uint64_t capture_time_ns{};
     std::string capture_identity;
     std::shared_ptr<const Bytes> raw_bytes;
+    std::shared_ptr<const Json> parsed_metadata;
   };
   class DemandLease final {
    public:
@@ -1017,17 +1020,17 @@ class FrameSource final {
     if ((frame.products & mask) != mask) throw std::runtime_error("requested products are not published yet");
     std::lock_guard lock(subsets_mutex_);
     if (subset_generation_ > frame.generation) {
-      return {frame.generation, select_products(frame.bytes, mask), mask, frame.published_at,
-              frame.capture_time_ns, frame.capture_identity, {}};
+      return {frame.generation, select_products(frame.bytes, mask, frame.parsed_metadata.get()), mask, frame.published_at,
+              frame.capture_time_ns, frame.capture_identity, {}, frame.parsed_metadata};
     }
     if (subset_generation_ != frame.generation) {
       subsets_.clear(); subset_bytes_ = frame.bytes->retained_size(); subset_generation_ = frame.generation;
     }
     if (const auto found = subsets_.find(mask); found != subsets_.end()) {
       return {frame.generation, found->second, mask, frame.published_at,
-              frame.capture_time_ns, frame.capture_identity, {}};
+              frame.capture_time_ns, frame.capture_identity, {}, frame.parsed_metadata};
     }
-    auto bytes = select_products(frame.bytes, mask);
+    auto bytes = select_products(frame.bytes, mask, frame.parsed_metadata.get());
     constexpr std::size_t maximum = 16U * 1024U * 1024U +
         4U * (depthd::wire::kHardMaximumMetadataBytes + depthd::wire::kHeaderBytes);
     for (auto item = subsets_.begin(); item != subsets_.end() &&
@@ -1040,7 +1043,7 @@ class FrameSource final {
     }
     subset_bytes_ += bytes->prefix().size(); subsets_.emplace(mask, bytes);
     return {frame.generation, std::move(bytes), mask, frame.published_at,
-            frame.capture_time_ns, frame.capture_identity, {}};
+            frame.capture_time_ns, frame.capture_identity, {}, frame.parsed_metadata};
   }
   [[nodiscard]] std::pair<std::size_t, std::size_t> consumers() const {
     std::lock_guard lock(mutex_); std::size_t raw{}, encoded{};
@@ -1059,7 +1062,7 @@ class FrameSource final {
             ((products & depthd::ipc_v2::kMatcherProducts) != 0U) || !fresh_capture(raw->frame.capture_time_ns)) continue;
         for (auto preview = history_.rbegin(); preview != history_.rend(); ++preview) {
           if (!preview->encoded || preview->frame.capture_identity != raw->frame.capture_identity) continue;
-          auto selected = raw->frame.products == products ? raw->frame.bytes : select_products(raw->frame.bytes, products);
+          auto selected = raw->frame.products == products ? raw->frame.bytes : select_products(raw->frame.bytes, products, raw->frame.parsed_metadata.get());
           if (selected->size() > 16U * 1024U * 1024U) continue;
           std::vector<std::byte> header(32U);
           std::memcpy(header.data(), "NVP1", 4U); header[5] = std::byte{1};
@@ -1124,15 +1127,19 @@ class FrameSource final {
       std::lock_guard variants(subsets_mutex_);
       subsets_.clear(); subset_bytes_ = 0;
       raw_matcher_ = {};
+      ++raw_clear_epoch_[0];
+      ++raw_clear_epoch_[1];
     }
     auto& destination = encoded ? encoded_ : raw_;
+    if (encoded) ++encoded_clear_epoch_;
     if (!destination.bytes) return;
-    destination.bytes.reset(); destination.products = 0; ++destination.generation;
+    destination.bytes.reset(); destination.parsed_metadata.reset(); destination.products = 0; ++destination.generation;
     notify_locked();
   }
   void clear(bool encoded) { std::lock_guard lock(mutex_); clear_locked(encoded); }
   void clear_raw_group(bool matcher) {
     std::lock_guard lock(mutex_);
+    ++raw_clear_epoch_[matcher ? 1U : 0U];
     auto& value = matcher ? raw_matcher_ : raw_;
     if (value.bytes) {
       std::lock_guard variants(subsets_mutex_);
@@ -1168,6 +1175,7 @@ class FrameSource final {
   void publish(bool encoded, Bytes bytes, bool matcher = false) {
     depthd::ipc_v2::ProductMask products{};
     std::uint64_t capture_time{}; std::string scope, capture_key;
+    std::shared_ptr<const Json> parsed_metadata;
     if (encoded) {
       try { const auto metadata = encoded_capture_metadata(bytes);
         capture_time = metadata.at("capture_time_ns").get<std::uint64_t>(); capture_key = capture_identity(metadata); }
@@ -1176,7 +1184,8 @@ class FrameSource final {
       // malformed cached packet must preserve demand until a fresh one arrives.
       if (!fresh_capture(capture_time)) return;
     } else {
-      const auto metadata = frame_metadata(bytes);
+      parsed_metadata = std::make_shared<const Json>(frame_metadata(bytes));
+      const auto& metadata = *parsed_metadata;
       capture_key = capture_identity(metadata);
       capture_time = json_u64_or(metadata, "capture_time_ns", 0U);
       scope = json_string_or(metadata, "run_uuid") + ":" +
@@ -1232,6 +1241,7 @@ class FrameSource final {
     destination.published_at = std::chrono::steady_clock::now();
     destination.capture_time_ns = capture_time;
     destination.capture_identity = std::move(capture_key);
+    destination.parsed_metadata = std::move(parsed_metadata);
     if (std::any_of(demands_.begin(), demands_.end(), [&](const auto& entry) {
           return entry.second.paired && (encoded ||
               ((entry.second.products & depthd::ipc_v2::kMatcherProducts) != 0U) == matcher);
@@ -1248,12 +1258,22 @@ class FrameSource final {
   void pause(std::chrono::milliseconds duration) {
     std::unique_lock lock(mutex_); changed_.wait_for(lock, duration);
   }
+  [[nodiscard]] std::uint64_t raw_clear_epoch(const bool matcher) const noexcept {
+    std::lock_guard lock(mutex_);
+    return raw_clear_epoch_[matcher ? 1U : 0U];
+  }
   void read_raw(bool matcher) noexcept {
     std::unique_ptr<depthd::ipc_v2::LocalFrameClient> client;
     depthd::ipc_v2::LocalFrameCursor cursor{}; Aggregate active;
     std::optional<std::filesystem::file_time_type> previous;
+    std::uint64_t observed_clear = raw_clear_epoch(matcher);
     while (!stopped_.load() && !stopping.load()) {
       refresh_policy(); const auto requested = aggregate(false, matcher);
+      const auto current_clear = raw_clear_epoch(matcher);
+      if (current_clear != observed_clear) {
+        cursor = {};
+        observed_clear = current_clear;
+      }
       if (!enabled(false) || requested.products == 0) {
         client.reset(); cursor = {}; active = {}; previous.reset();
         clear_raw_group(matcher);
@@ -1283,13 +1303,23 @@ class FrameSource final {
       }
     }
   }
+  [[nodiscard]] std::uint64_t encoded_clear_epoch() const noexcept {
+    std::lock_guard lock(mutex_);
+    return encoded_clear_epoch_;
+  }
   void read_encoded() noexcept {
     std::unique_ptr<depthd::ipc_v2::LocalFrameClient> client;
     depthd::ipc_v2::LocalFrameCursor cursor{};
     double active{}; std::optional<std::filesystem::file_time_type> previous;
     std::chrono::steady_clock::time_point refreshed{};
+    std::uint64_t observed_clear = encoded_clear_epoch();
     while (!stopped_.load() && !stopping.load()) {
       const auto requested = aggregate(true);
+      const auto current_clear = encoded_clear_epoch();
+      if (current_clear != observed_clear) {
+        cursor = {};
+        observed_clear = current_clear;
+      }
       if (!enabled(true) || requested.cadence == 0) {
         client.reset(); cursor = {}; active = 0; clear(true); previous.reset();
         pause(std::chrono::milliseconds(200)); continue;
@@ -1328,6 +1358,8 @@ class FrameSource final {
   TransportPolicyCache& transport_policy_;
   std::uint64_t publication_generation_{};
   std::uint64_t raw_scope_time_{};
+  std::array<std::uint64_t, 2> raw_clear_epoch_{};
+  std::uint64_t encoded_clear_epoch_{};
   bool raw_enabled_{true}, encoded_enabled_{}, policy_initialized_{};
   std::optional<std::filesystem::file_time_type> encoding_modified_;
   std::atomic_bool stopped_{}; std::thread raw_worker_, matcher_worker_, encoded_worker_;
@@ -1403,6 +1435,17 @@ class NetworkInventory final {
   [[nodiscard]] std::string path(const std::string& name) const {
     for (const auto& value : get()) if (value.name == name) return value.path;
     return "other";
+  }
+  [[nodiscard]] std::optional<std::string> interface_for_address(
+      const net::ip::address& local) const {
+    for (const auto& iface : get()) {
+      for (const auto& addr : iface.addresses) {
+        beast::error_code ec;
+        const auto parsed = net::ip::make_address(addr.address, ec);
+        if (!ec && parsed == local) return iface.name;
+      }
+    }
+    return std::nullopt;
   }
   [[nodiscard]] depthd::gateway::TransportMask available() const {
     depthd::gateway::TransportMask result{};
@@ -1556,7 +1599,8 @@ class StreamAdmission final {
                               const std::string& interface,
                               const std::shared_ptr<const FrameSource::Bytes>& bytes,
                               const bool encoded, const std::size_t paired_wire_bytes = 0U,
-                              const std::size_t paired_retained_bytes = 0U) {
+                              const std::size_t paired_retained_bytes = 0U,
+                              const Json* const pre_parsed = nullptr) {
     preflight(requested, interface, encoded);
     const bool override = !options_.engineering_interface.empty() &&
                           interface == options_.engineering_interface;
@@ -1576,12 +1620,18 @@ class StreamAdmission final {
     result.transport = kind;
     result.encoded = encoded;
     result.paired = paired_wire_bytes != 0U;
-    Json metadata;
+    Json fallback_metadata;
+    const Json* metadata_ptr = nullptr;
     depthd::wire::Header header;
     if (!encoded) {
-      metadata = frame_metadata(*bytes);
+      if (pre_parsed) {
+        metadata_ptr = pre_parsed;
+      } else {
+        fallback_metadata = frame_metadata(*bytes);
+        metadata_ptr = &fallback_metadata;
+      }
       header = depthd::wire::decode_header(bytes->prefix().first(depthd::wire::kHeaderBytes));
-      result.identity = identity(metadata, requested.products);
+      result.identity = identity(*metadata_ptr, requested.products);
       result.maximum_wire_bytes = depthd::wire::kHeaderBytes +
           depthd::wire::kHardMaximumMetadataBytes + static_cast<std::size_t>(header.payload_bytes);
       if (result.paired) result.maximum_wire_bytes += 32U + 4U * 1024U * 1024U;
@@ -1590,11 +1640,11 @@ class StreamAdmission final {
     }
     const auto& qualified_link = kind == depthd::gateway::TransportKind::kUsbEthernet
         ? qualification_configuration_.usb_ethernet : qualification_configuration_.ethernet;
-    const bool evidence_covers_request = !encoded && known && qualified_link.enabled && matches(metadata) &&
+    const bool evidence_covers_request = !encoded && known && qualified_link.enabled && matches(*metadata_ptr) &&
         requested.cadence_hz <= source_cadence_ && result.maximum_wire_bytes <= source_maximum_frame_ && qualification_current();
     result.qualified = requested.exact && !override && !wifi && (!requested.automatic || evidence_covers_request);
     result.label = override ? "engineering-best-effort" : result.qualified ? "qualified-exact" : "best-effort";
-    if (result.qualified && (!known || !qualified_link.enabled || !matches(metadata) ||
+    if (result.qualified && (!known || !qualified_link.enabled || !matches(*metadata_ptr) ||
         requested.cadence_hz > source_cadence_ ||
         result.maximum_wire_bytes > source_maximum_frame_ || !qualification_current())) {
       throw std::runtime_error("requested source/profile/cadence lacks current measured qualification");
@@ -1654,6 +1704,13 @@ class StreamAdmission final {
     const auto path = std::filesystem::canonical(std::filesystem::path("/sys/class/net") / interface / "device", error);
     return !error && path.string().find("/usb") != std::string::npos;
   }
+  [[nodiscard]] std::string receiving_interface_for(const tcp::socket& socket) const {
+    if (const auto cached =
+            inventory_.interface_for_address(socket.local_endpoint().address())) {
+      return *cached;
+    }
+    return receiving_interface(socket);
+  }
   [[nodiscard]] std::string inventory_json() { return inventory_.json(policy_.get()); }
   [[nodiscard]] std::string connection_json(const std::string& interface, const std::string& local_address) const {
     const bool wifi = is_wifi(interface);
@@ -1705,7 +1762,12 @@ class StreamAdmission final {
         memory_bytes_ += extra; *contract.memory = required;
       }
     }
-    const auto metadata = frame_metadata(*(contract.paired ? frame.raw_bytes : frame.bytes));
+    const Json fallback_metadata =
+        frame.parsed_metadata
+            ? Json{}
+            : frame_metadata(*(contract.paired ? frame.raw_bytes : frame.bytes));
+    const Json& metadata =
+        frame.parsed_metadata ? *frame.parsed_metadata : fallback_metadata;
     return identity(metadata, contract.products) == contract.identity &&
         (!contract.qualified || (matches(metadata) && qualification_current()));
   }
@@ -1747,10 +1809,31 @@ class StreamAdmission final {
         json_u64_or(metadata, "configuration_epoch", 0U) == source_epoch_;
   }
   [[nodiscard]] bool qualification_current() const {
+    std::lock_guard lock(qualification_mutex_);
+    struct stat st {};
+    if (::stat(options_.qualification_file.c_str(), &st) != 0) {
+      qualification_cached_ = false;
+      return false;
+    }
+    const QualificationStatKey key{
+        st.st_dev,           st.st_ino,           st.st_size,
+        st.st_mtim.tv_sec,   st.st_mtim.tv_nsec,  st.st_ctim.tv_sec,
+        st.st_ctim.tv_nsec};
+    if (qualification_cached_ && qualification_stat_key_ == key) {
+      return qualification_current_value_;
+    }
     try {
       const auto bytes = read_file(options_.qualification_file, 8192U);
-      return std::string(bytes.begin(), bytes.end()) == qualification_document_;
-    } catch (...) { return false; }
+      qualification_current_value_ =
+          std::string_view(reinterpret_cast<const char*>(bytes.data()),
+                           bytes.size()) == qualification_document_;
+      qualification_stat_key_ = key;
+      qualification_cached_ = true;
+      return qualification_current_value_;
+    } catch (...) {
+      qualification_cached_ = false;
+      return false;
+    }
   }
   [[nodiscard]] depthd::gateway::AdmissionConfiguration qualification(const Arguments& options) {
     depthd::gateway::AdmissionConfiguration result;
@@ -1838,6 +1921,20 @@ class StreamAdmission final {
   depthd::gateway::AdmissionController traffic_;
   struct Bucket { double tokens{}; std::chrono::steady_clock::time_point at{}; };
   std::array<Bucket, 3> bandwidth_{};
+  struct QualificationStatKey {
+    dev_t dev{};
+    ino_t ino{};
+    off_t size{};
+    time_t mtime_sec{};
+    long mtime_nsec{};
+    time_t ctime_sec{};
+    long ctime_nsec{};
+    bool operator==(const QualificationStatKey&) const noexcept = default;
+  };
+  mutable std::mutex qualification_mutex_;
+  mutable QualificationStatKey qualification_stat_key_{};
+  mutable bool qualification_cached_{false};
+  mutable bool qualification_current_value_{false};
   std::mutex bandwidth_mutex_;
   std::mutex memory_mutex_;
   std::size_t memory_bytes_{};
@@ -2817,8 +2914,13 @@ class CalibrationDetectWorker {
                          "{\"error\":\"not found\"}\n", request.version());
   }
   try {
-    return response(http::status::ok, type, read_file(file, 2U * 1024U * 1024U),
-                    request.version());
+    auto asset = response(http::status::ok, type,
+                          read_file(file, 2U * 1024U * 1024U),
+                          request.version());
+    if (target.starts_with("/assets/fonts/")) {
+      asset.set("Cache-Control", "public, max-age=31536000, immutable");
+    }
+    return asset;
   } catch (const std::exception&) {
     return text_response(http::status::not_found, "application/json",
                          "{\"error\":\"UI asset missing\"}\n", request.version());
@@ -2846,7 +2948,7 @@ void serve(tcp::socket socket, ssl::context& context, const Arguments& options,
   } idle{idle_http};
   try {
     ConnectionRegistry::Registration registration(connections, socket.native_handle());
-    const auto interface = receiving_interface(socket);
+    const auto interface = admission.receiving_interface_for(socket);
     const auto local_address = socket.local_endpoint().address().to_string();
     const timeval timeout{5, 0};
     if (::setsockopt(socket.native_handle(), SOL_SOCKET, SO_RCVTIMEO,
@@ -2914,7 +3016,8 @@ void serve(tcp::socket socket, ssl::context& context, const Arguments& options,
         if (!encoded && !paired) frame = source.selected(frame, requested.products);
         auto contract = admission.admit(requested, interface, paired ? frame.raw_bytes : frame.bytes,
                                        encoded, paired ? frame.bytes->size() : 0U,
-                                       paired ? frame.bytes->retained_size() : 0U);
+                                       paired ? frame.bytes->retained_size() : 0U,
+                                       frame.parsed_metadata.get());
         upgraded = true;
         StreamSession session(std::move(stream), source, admission, std::move(contract),
                               requested, encoded, std::move(demand), std::move(preview_demand));
@@ -2954,7 +3057,8 @@ void serve(tcp::socket socket, ssl::context& context, const Arguments& options,
             http::write(stream, unavailable); return;
           }
           if (!encoded) frame = source.selected(frame, requested.products);
-          auto contract = admission.admit(requested, interface, frame.bytes, encoded);
+          auto contract = admission.admit(requested, interface, frame.bytes, encoded,
+                                         0U, 0U, frame.parsed_metadata.get());
           if (!admission.charge(contract, frame.bytes->size())) throw std::runtime_error("output byte budget exhausted");
           auto result = route(parser.get(), options, claim, sessions, source,
                               detect_worker, &frame);
@@ -3016,14 +3120,20 @@ int main(int argc, char** argv) {
     context.use_certificate_chain_file(options.certificate.string());
     context.use_private_key_file(options.private_key.string(), ssl::context::pem);
     tcp::acceptor acceptor(io, {net::ip::make_address(options.address), options.port});
-    acceptor.non_blocking(true);
     Sessions sessions(options.maximum_sessions);
     std::atomic_size_t active{};
     std::atomic_size_t idle_http{};
     stopping.store(false);
-    std::signal(SIGINT, stop);
-    std::signal(SIGTERM, stop);
     std::signal(SIGPIPE, SIG_IGN);
+    net::signal_set signals(io, SIGINT, SIGTERM);
+    signals.async_wait([&](const beast::error_code& ec, int) {
+      if (!ec) {
+        stopping.store(true);
+        beast::error_code ignored;
+        acceptor.close(ignored);
+        io.stop();
+      }
+    });
     TransportPolicyCache transport_policy(options.transport_file);
     FrameSource source(options, transport_policy);
     CalibrationDetectWorker detect_worker(options);
@@ -3042,34 +3152,43 @@ int main(int argc, char** argv) {
         await_clients(active);
       }
     } clients_guard{source, detect_worker, connections, active};
+    std::function<void()> accept_next;
+    accept_next = [&]() {
+      acceptor.async_accept([&](const beast::error_code& error, tcp::socket socket) {
+        if (stopping.load() || !acceptor.is_open()) return;
+        if (error) {
+          if (error == net::error::operation_aborted) return;
+          if (error == net::error::would_block || error == net::error::try_again) {
+            accept_next();
+            return;
+          }
+          throw beast::system_error(error);
+        }
+        if (active.load() >= options.maximum_sessions) {
+          beast::error_code ignored;
+          socket.close(ignored);
+        } else {
+          ++active;
+          try {
+            std::thread(serve, std::move(socket), std::ref(context),
+                        std::cref(options), std::cref(claim), std::ref(sessions),
+                        std::ref(active), std::ref(source), std::ref(detect_worker),
+                        std::ref(connections), std::ref(admission),
+                        std::ref(idle_http)).detach();
+          } catch (...) {
+            --active;
+            throw;
+          }
+        }
+        accept_next();
+      });
+    };
     std::cout << "nuvo-gateway listening on https://" << options.address << ':'
-              << options.port << '\n';
-    while (!stopping.load()) {
-      beast::error_code error;
-      auto socket = acceptor.accept(error);
-      if (error == net::error::would_block || error == net::error::try_again) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        continue;
-      }
-      if (error) throw beast::system_error(error);
-      if (active.load() >= options.maximum_sessions) {
-        beast::error_code ignored;
-        socket.close(ignored);
-        continue;
-      }
-      ++active;
-      try {
-        std::thread(serve, std::move(socket), std::ref(context),
-                  std::cref(options), std::cref(claim), std::ref(sessions),
-                  std::ref(active), std::ref(source), std::ref(detect_worker),
-                  std::ref(connections), std::ref(admission),
-                  std::ref(idle_http)).detach();
-      } catch (...) {
-        --active;
-        throw;
-      }
-    }
-    acceptor.close();
+              << options.port << std::endl;
+    accept_next();
+    io.run();
+    beast::error_code close_ignored;
+    acceptor.close(close_ignored);
     connections.shutdown();
     source.stop();
     detect_worker.stop();

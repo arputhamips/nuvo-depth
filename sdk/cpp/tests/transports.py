@@ -148,6 +148,32 @@ def main():
         local(root,empty=True);local(root,malformed=True,terminal=True);local(root,invalidated=True,terminal=True)
         local(root,partial=True,terminal=True)
         assert 'invalidated' in local(root,invalidated=True).stderr
+        reneg_path=root/'local-reneg';reneg_srv=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET);reneg_srv.bind(str(reneg_path));reneg_srv.listen()
+        def serve_reneg():
+            c,_=reneg_srv.accept()
+            try:
+                s1=c.recv(48);assert s1[:4]==b'NVS2' and struct.unpack('>I',s1[4:8])[0]==40;c.send(b'NVA2')
+                w1=c.recv(48);assert w1[:4]==b'NVW2' and struct.unpack('>I',w1[4:8])[0]==40
+                import fcntl
+                for seq,wire in [(1,frame(1))]:
+                    fd=os.memfd_create('f1',os.MFD_ALLOW_SEALING);os.write(fd,wire)
+                    fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|getattr(fcntl,'F_SEAL_FUTURE_WRITE',0x10))
+                    ro=os.open('/proc/self/fd/'+str(fd),os.O_RDONLY);os.close(fd)
+                    try:c.sendmsg([b'NVR2'+bytes(4)+struct.pack('>Q',len(wire))+bytes.fromhex('2'*32)+struct.pack('>QQ',1,seq)],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
+                    finally:os.close(ro)
+                s2=c.recv(48);assert s2[:4]==b'NVS2' and struct.unpack('>I',s2[4:8])[0]==1 and struct.unpack('>I',s2[8:12])[0]==5000;c.send(b'NVA2')
+                w2=c.recv(48);assert w2[:4]==b'NVW2' and struct.unpack('>I',w2[4:8])[0]==1 and w2[16:48]==bytes(32)
+                img_j={'schema_version':1,'capture_epoch':1,'capture_sequence':2,'configuration_epoch':1,'capture_time_ns':1200000000,'capture_clock':'boottime','device_uuid':'1'*32,'run_uuid':'2'*32,'calibration_sha256':'3'*64,'calibration_authority':1,'selected_products':1,'available_products':1,'products':[{'kind':'left_rectified','format':'gray8','width':2,'height':1,'offset':0,'length':2}]}
+                wire2=encode(img_j,b'\x07\x08',2)
+                fd=os.memfd_create('f2',os.MFD_ALLOW_SEALING);os.write(fd,wire2)
+                fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|getattr(fcntl,'F_SEAL_FUTURE_WRITE',0x10))
+                ro=os.open('/proc/self/fd/'+str(fd),os.O_RDONLY);os.close(fd)
+                try:c.sendmsg([b'NVR2'+bytes(4)+struct.pack('>Q',len(wire2))+bytes.fromhex('2'*32)+struct.pack('>QQ',1,2)],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
+                finally:os.close(ro)
+            finally:c.close();reneg_srv.close()
+        rt=threading.Thread(target=serve_reneg,daemon=True);rt.start()
+        assert run('renegotiate-local',reneg_path).stdout.split()==['1','2']
+        rt.join(3);assert not rt.is_alive()
         fifo=root/'blocked.nvr';os.mkfifo(fifo);run('replay',fifo,ok=False)
         # A saturated local listen queue must not hang source construction.
         backlog=root/'backlog.sock';server=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET);server.bind(str(backlog));server.listen(0)

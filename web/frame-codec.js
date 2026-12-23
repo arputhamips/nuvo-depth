@@ -19,9 +19,12 @@ function parseEncoded(buffer) {
   return {metadata,streamSequence,payload:new Uint8Array(buffer,32+metadataLength,payloadLength)};
 }
 const canvasStates = new WeakMap();
-function prepareCanvas(canvas, width, height) {
+function prepareCanvas(canvas, width, height, options) {
   let state=canvasStates.get(canvas);
-  if(!state){state={context:canvas.getContext('2d',{willReadFrequently:true})};canvasStates.set(canvas,state);}
+  if(!state){
+    state={context:canvas.getContext('2d',{willReadFrequently:Boolean(options?.willReadFrequently)})};
+    canvasStates.set(canvas,state);
+  }
   if(canvas.width!==width)canvas.width=width;
   if(canvas.height!==height)canvas.height=height;
   canvas.style.aspectRatio=`${width} / ${height}`;
@@ -64,8 +67,48 @@ function codePosition(code,declared){
   if(code<INVALID_BELOW)return -1;
   return Math.min(1,Math.max(0,(code-MIN_CODE)/(MAX_CODE-MIN_CODE)));
 }
+const LITTLE_ENDIAN=(()=>{const b=new ArrayBuffer(4);new Uint8Array(b)[0]=1;return new Uint32Array(b)[0]===1;})();
+const ALPHA_MASK=LITTLE_ENDIAN?0xFF000000:0x000000FF;
+function packRgb24(r,g,b){return LITTLE_ENDIAN?((b<<16)|(g<<8)|r):(((r<<24)|(g<<16)|(b<<8))>>>0);}
+const HATCH_RGB32=[packRgb24(23,25,29),packRgb24(38,40,44)];
+const lut32Cache=new Map();
+function colourCodeLut32(name,declared){
+  const key=`${COLOUR_FITS[name]?name:'grey'}:${declared?1:0}`;
+  if(lut32Cache.has(key))return lut32Cache.get(key);
+  const lut=colourLut(name),table=new Uint32Array(256);
+  for(let code=0;code<256;code++){
+    const position=codePosition(code,declared);
+    if(position<0)continue;
+    const entry=Math.round(position*255)*3;
+    table[code]=packRgb24(lut[entry],lut[entry+1],lut[entry+2]);
+  }
+  lut32Cache.set(key,table);return table;
+}
 function colourise(image,name,mapping){
-  const lut=colourLut(name),data=image.data,width=image.width,declared=!!mapping?.declared;
+  const data=image.data,width=image.width,declared=!!mapping?.declared;
+  if((data.byteOffset&3)===0&&(data.byteLength&3)===0&&width>0){
+    const table=colourCodeLut32(name,declared);
+    const pixels32=new Uint32Array(data.buffer,data.byteOffset,data.byteLength>>>2);
+    const total=pixels32.length;
+    if(!declared){
+      for(let i=0;i<total;i++){
+        pixels32[i]=(pixels32[i]&ALPHA_MASK)|table[data[i<<2]];
+      }
+      return image;
+    }
+    let x=0,y=0;
+    for(let i=0;i<total;i++){
+      const code=data[i<<2];
+      if(code<INVALID_BELOW){
+        pixels32[i]=(pixels32[i]&ALPHA_MASK)|HATCH_RGB32[((x+y)>>2)&1];
+      }else{
+        pixels32[i]=(pixels32[i]&ALPHA_MASK)|table[code];
+      }
+      if(++x===width){x=0;++y;}
+    }
+    return image;
+  }
+  const lut=colourLut(name);
   for(let pixel=0,offset=0;offset<data.length;pixel++,offset+=4){
     const position=codePosition(data[offset],declared);
     if(position<0){
@@ -77,10 +120,28 @@ function colourise(image,name,mapping){
   }
   return image;
 }
+let depthScratchCanvas=null,depthScratchContext=null;
+function colouriseSource(source,width,height,name,mapping,createScratch){
+  if(!depthScratchCanvas){
+    const factory=createScratch||(typeof OffscreenCanvas==='function'?(w,h)=>new OffscreenCanvas(w,h):
+      (typeof document==='object'&&document?.createElement?()=>document.createElement('canvas'):null));
+    if(!factory)return null;
+    depthScratchCanvas=factory(width,height);
+    depthScratchContext=depthScratchCanvas?.getContext?.('2d',{willReadFrequently:true})||null;
+    if(!depthScratchContext)return null;
+  }
+  if(depthScratchCanvas.width!==width)depthScratchCanvas.width=width;
+  if(depthScratchCanvas.height!==height)depthScratchCanvas.height=height;
+  depthScratchContext.drawImage(source,0,0);
+  if(!depthScratchContext.getImageData||!depthScratchContext.putImageData)return null;
+  const image=depthScratchContext.getImageData(0,0,width,height);
+  depthScratchContext.putImageData(colourise(image,name,mapping),0,0);
+  return depthScratchCanvas;
+}
 // Fraction from the bottom of the scale bar for a measurement value.
 function valueFraction(value,mapping){
   if(!mapping?.declared)return null;
   return (value-mapping.low)/(mapping.high-mapping.low);
 }
-return Object.freeze({parseEncoded,prepareCanvas,previewValueMapping,colourLut,codePosition,colourise,valueFraction});
+return Object.freeze({parseEncoded,prepareCanvas,previewValueMapping,colourLut,codePosition,colourise,colouriseSource,valueFraction});
 });

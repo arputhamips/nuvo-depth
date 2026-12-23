@@ -48,6 +48,7 @@ int main(int argc, char** argv) {
                                                std::byte{0}, std::byte{128},
                                                std::byte{63}};
       if (float32_le(unaligned.data() + 1) != 1.0F) return 1;
+      if (Frame{}.measurements_verified()) return 1;
       try {
         Subscription s;
         s.products = {"depth", "depth"};
@@ -71,7 +72,7 @@ int main(int argc, char** argv) {
     const auto descriptors_before = open_descriptors();
 #endif
     if (mode == "local" || mode == "cancel-local" || mode == "interrupt-local" ||
-        mode == "terminal-local")
+        mode == "terminal-local" || mode == "renegotiate-local")
       source = local_source(argv[2]);
     else if (mode == "https" || mode == "cancel-https" ||
              mode == "terminal-https") {
@@ -90,6 +91,7 @@ int main(int argc, char** argv) {
       std::vector<char> data((std::istreambuf_iterator<char>(input)), {});
       auto frame = decode_frame(
           {reinterpret_cast<const std::byte*>(data.data()), data.size()});
+      if (!frame.measurements_verified()) return 1;
       if (mode == "validate") {
         if (argc > 3 && std::string(argv[3]) == "constraints" &&
             (!frame.depth_constraints || !frame.disparity_constraints ||
@@ -117,6 +119,21 @@ int main(int argc, char** argv) {
       return 1;
     if (mode.starts_with("terminal-"))
       return terminal_after_error(*source) ? 0 : 1;
+    if (mode == "renegotiate-local") {
+      const auto first = source->next();
+      if (!first || !first->measurements_verified()) return 1;
+      Subscription updated;
+      updated.products = {"left_rectified"};
+      updated.cadence_hz = 5.0;
+      if (!source->set_demand(updated)) return 1;
+      const auto second = source->next();
+      if (!second || !second->measurements_verified() ||
+          !second->find("left_rectified") || second->find("depth"))
+        return 1;
+      std::cout << first->identity.capture_sequence << ' '
+                << second->identity.capture_sequence << '\n';
+      return 0;
+    }
     if (mode == "eof-replay") {
       unsigned count{};
       while (!source->finished()) {

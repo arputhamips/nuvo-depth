@@ -208,6 +208,31 @@ class PreviewCopyRectifier final : public depthd::RectificationBackend {
   }
 };
 
+class PreviewYuv420CopyRectifier final : public depthd::RectificationBackend {
+ public:
+  std::string_view name() const noexcept override { return "test-yuv420-copy"; }
+  bool supports_yuv420() const noexcept override { return true; }
+  void rectify(depthd::RectificationCamera, const depthd::ImageView&,
+               const depthd::MutableImageView&,
+               depthd::RectificationStats&) override {
+    throw std::runtime_error("RGB24 rectify must be bypassed when supports_yuv420() is true");
+  }
+  void rectify_yuv420(depthd::RectificationCamera,
+                      const std::span<const std::uint8_t> input_i420,
+                      const std::uint32_t input_width,
+                      const std::uint32_t input_height,
+                      const std::span<std::uint8_t> output_i420,
+                      const std::uint32_t output_width,
+                      const std::uint32_t output_height,
+                      depthd::RectificationStats&, const std::uint8_t*,
+                      std::size_t) override {
+    require(input_width == output_width && input_height == output_height,
+            "unexpected YUV420 rectification resize");
+    const auto bytes = static_cast<std::size_t>(input_width) * input_height * 3U / 2U;
+    std::copy_n(input_i420.data(), bytes, output_i420.data());
+  }
+};
+
 struct ColorProbe {
   std::array<std::array<int, 3>, 3> samples{};
 };
@@ -294,6 +319,32 @@ void test_sycc_full_range_conversion() {
     for (std::size_t band = 0; band < 3U; ++band)
       require(std::abs(samples[band] - expected[band]) <= 2,
               "encoded sYCC luma did not match the codec output range");
+  }
+  for (const auto source : {Source::kLeftRectifiedRgb, Source::kRightRectifiedRgb,
+                            Source::kRectifiedStereoRgb}) {
+    for (const auto codec : {depthd::encoding::Codec::kJpeg,
+                             depthd::encoding::Codec::kH264}) {
+      depthd::encoding::Configuration config;
+      config.codec = codec;
+      config.source = source;
+      const bool stereo = source == Source::kRectifiedStereoRgb;
+      config.width = stereo ? 128U : 64U;
+      config.height = 48U;
+      const auto out = root / "direct_yuv420.nve";
+      depthd::encoding::AsyncFrameEncoder encoder(
+          {}, out, config, {}, {},
+          [] { return std::make_unique<PreviewYuv420CopyRectifier>(); });
+      require(encoder.submit_capture(input->metadata, reader) ==
+                  depthd::encoding::SubmitResult::kAccepted,
+              "direct YUV420 rectified preview was not admitted");
+      eventually([&] { return encoder.stats().encoded == 1U; },
+                 "direct YUV420 rectified preview failed to encode");
+      encoder.stop();
+      require(encoder.stats().image_color_conversions == 0U &&
+                  encoder.stats().image_rectified == (stereo ? 2U : 1U) &&
+                  encoder.stats().failures == 0U,
+              "YUV420-capable rectifier did not bypass RGB24 conversion");
+    }
   }
   std::filesystem::remove_all(root);
 }

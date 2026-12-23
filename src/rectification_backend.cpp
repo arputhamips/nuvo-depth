@@ -38,6 +38,14 @@ void RectificationBackend::rectify_dmabuf_pair(
       "rectification backend does not accept DMABUF input");
 }
 
+void RectificationBackend::rectify_yuv420(
+    RectificationCamera, std::span<const std::uint8_t>, std::uint32_t,
+    std::uint32_t, std::span<std::uint8_t>, std::uint32_t, std::uint32_t,
+    RectificationStats&, const std::uint8_t*, std::size_t) {
+  throw std::runtime_error(
+      "rectification backend does not accept planar YUV420 input");
+}
+
 DmabufRectificationDiagnostics RectificationBackend::dmabuf_diagnostics()
     const {
   DmabufRectificationDiagnostics diagnostics;

@@ -1,11 +1,15 @@
 #include "depthd/opencv_rectification_backend.hpp"
 #include "depthd/opencv_execution.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <cstring>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -113,13 +117,72 @@ FixedPointMap make_fixed_point_map(const RectificationMap& map) {
   return fixed;
 }
 
+FixedPointMap make_chroma_fixed_point_map(const RectificationMap& map,
+                                          const std::uint32_t input_width,
+                                          const std::uint32_t input_height) {
+  if (map.width < 2U || map.height < 2U || map.width % 2U != 0U ||
+      map.height % 2U != 0U || input_width < 2U || input_height < 2U ||
+      input_width % 2U != 0U || input_height % 2U != 0U) {
+    return {};
+  }
+  const std::uint32_t cw_out = map.width / 2U;
+  const std::uint32_t ch_out = map.height / 2U;
+  const float max_sx = static_cast<float>(input_width - 1U);
+  const float max_sy = static_cast<float>(input_height - 1U);
+  const float max_cx = static_cast<float>(input_width / 2U - 1U);
+  const float max_cy = static_cast<float>(input_height / 2U - 1U);
+
+  cv::Mat chroma_x(static_cast<int>(ch_out), static_cast<int>(cw_out), CV_32FC1);
+  cv::Mat chroma_y(static_cast<int>(ch_out), static_cast<int>(cw_out), CV_32FC1);
+  for (std::uint32_t cy = 0U; cy < ch_out; ++cy) {
+    auto* const row_x = chroma_x.ptr<float>(static_cast<int>(cy));
+    auto* const row_y = chroma_y.ptr<float>(static_cast<int>(cy));
+    const std::size_t y0 = static_cast<std::size_t>(cy * 2U) * map.width;
+    const std::size_t y1 = y0 + map.width;
+    for (std::uint32_t cx = 0U; cx < cw_out; ++cx) {
+      const std::size_t x0 = static_cast<std::size_t>(cx) * 2U;
+      const float sx00 = map.source_x[y0 + x0];
+      const float sx01 = map.source_x[y0 + x0 + 1U];
+      const float sx10 = map.source_x[y1 + x0];
+      const float sx11 = map.source_x[y1 + x0 + 1U];
+      const float sy00 = map.source_y[y0 + x0];
+      const float sy01 = map.source_y[y0 + x0 + 1U];
+      const float sy10 = map.source_y[y1 + x0];
+      const float sy11 = map.source_y[y1 + x0 + 1U];
+      const auto in_bounds = [=](const float sx, const float sy) noexcept {
+        return sx >= 0.0F && sx <= max_sx && sy >= 0.0F && sy <= max_sy;
+      };
+      if (!in_bounds(sx00, sy00) || !in_bounds(sx01, sy01) ||
+          !in_bounds(sx10, sy10) || !in_bounds(sx11, sy11)) {
+        // -2.0F guarantees floor(-2.0F) = -2 with bilinear neighbor -1, so
+        // cv::remap samples pure neutral border 128 without smearing pixel (0,0).
+        row_x[cx] = -2.0F;
+        row_y[cx] = -2.0F;
+      } else {
+        const float avg_x = 0.25F * (sx00 + sx01 + sx10 + sx11);
+        const float avg_y = 0.25F * (sy00 + sy01 + sy10 + sy11);
+        // Centered JPEG/sYCC 4:2:0 siting: chroma sample c sits at luma 2*c + 0.5.
+        row_x[cx] = std::clamp(0.5F * avg_x - 0.25F, 0.0F, max_cx);
+        row_y[cx] = std::clamp(0.5F * avg_y - 0.25F, 0.0F, max_cy);
+      }
+    }
+  }
+  FixedPointMap fixed;
+  cv::convertMaps(chroma_x, chroma_y, fixed.coordinates, fixed.interpolation,
+                  CV_16SC2);
+  return fixed;
+}
+
 }  // namespace
 
 struct PreparedOpenCvRectificationMaps {
   std::uint32_t width{};
   std::uint32_t height{};
+  StereoRectificationMaps source_maps;
   FixedPointMap left;
   FixedPointMap right;
+  FixedPointMap left_chroma;
+  FixedPointMap right_chroma;
 };
 
 std::shared_ptr<const PreparedOpenCvRectificationMaps>
@@ -129,8 +192,16 @@ prepare_opencv_rectification_maps(const StereoRectificationMaps& maps) {
   auto prepared = std::make_shared<PreparedOpenCvRectificationMaps>();
   prepared->width = maps.left.width;
   prepared->height = maps.left.height;
+  prepared->source_maps = maps;
   prepared->left = make_fixed_point_map(maps.left);
   prepared->right = make_fixed_point_map(maps.right);
+  if (maps.left.width >= 2U && maps.left.height >= 2U &&
+      maps.left.width % 2U == 0U && maps.left.height % 2U == 0U) {
+    prepared->left_chroma =
+        make_chroma_fixed_point_map(maps.left, maps.left.width, maps.left.height);
+    prepared->right_chroma = make_chroma_fixed_point_map(
+        maps.right, maps.right.width, maps.right.height);
+  }
   return prepared;
 }
 
@@ -145,10 +216,136 @@ class OpenCvRectificationBackend final : public RectificationBackend {
         config_.interpolation != RectificationInterpolation::kLinear) {
       throw std::invalid_argument("prepared CPU maps do not match rectification geometry");
     }
+    even_yuv420_supported_ =
+        config_.input_width >= 2U && config_.input_height >= 2U &&
+        config_.output_width >= 2U && config_.output_height >= 2U &&
+        config_.input_width % 2U == 0U && config_.input_height % 2U == 0U &&
+        config_.output_width % 2U == 0U && config_.output_height % 2U == 0U;
+    if (even_yuv420_supported_ &&
+        (config_.input_width != maps_->width ||
+         config_.input_height != maps_->height)) {
+      const auto execution = opencv_execution::compute_guard();
+      custom_left_chroma_ = make_chroma_fixed_point_map(
+          maps_->source_maps.left, config_.input_width, config_.input_height);
+      custom_right_chroma_ = make_chroma_fixed_point_map(
+          maps_->source_maps.right, config_.input_width, config_.input_height);
+    }
   }
 
   [[nodiscard]] std::string_view name() const noexcept override {
     return kOpenCvRectificationBackendName;
+  }
+
+  [[nodiscard]] bool supports_yuv420() const noexcept override {
+    return even_yuv420_supported_;
+  }
+
+  void rectify_yuv420(RectificationCamera camera,
+                      const std::span<const std::uint8_t> input_i420,
+                      const std::uint32_t input_width,
+                      const std::uint32_t input_height,
+                      const std::span<std::uint8_t> output_i420,
+                      const std::uint32_t output_width,
+                      const std::uint32_t output_height,
+                      RectificationStats& stats,
+                      const std::uint8_t* const pre_rectified_luma,
+                      const std::size_t pre_rectified_luma_stride) override {
+    if (!even_yuv420_supported_) {
+      throw std::invalid_argument(
+          "planar YUV420 rectification requires even input and output dimensions");
+    }
+    if (input_width != config_.input_width ||
+        input_height != config_.input_height ||
+        output_width != config_.output_width ||
+        output_height != config_.output_height) {
+      throw std::invalid_argument("planar YUV420 rectification geometry mismatch");
+    }
+    const auto in_pixels = static_cast<std::size_t>(input_width) * input_height;
+    const auto out_pixels =
+        static_cast<std::size_t>(output_width) * output_height;
+    const auto in_total = in_pixels * 3U / 2U;
+    const auto out_total = out_pixels * 3U / 2U;
+    if (input_i420.data() == nullptr || output_i420.data() == nullptr ||
+        input_i420.size() < in_total || output_i420.size() < out_total) {
+      throw std::invalid_argument("planar YUV420 buffer is incomplete");
+    }
+    const auto in_begin = reinterpret_cast<std::uintptr_t>(input_i420.data());
+    const auto out_begin = reinterpret_cast<std::uintptr_t>(output_i420.data());
+    if (in_begin < out_begin + out_total && out_begin < in_begin + in_total) {
+      throw std::invalid_argument(
+          "planar YUV420 input and output buffers must not overlap");
+    }
+    if (pre_rectified_luma != nullptr &&
+        pre_rectified_luma_stride < output_width) {
+      throw std::invalid_argument(
+          "pre-rectified luma stride is smaller than output width");
+    }
+
+    const auto execution = opencv_execution::compute_guard();
+    const auto started = Clock::now();
+    stats = {};
+    const auto compute_started = Clock::now();
+
+    const auto& luma_map =
+        camera == RectificationCamera::kLeft ? maps_->left : maps_->right;
+    const auto& chroma_map =
+        camera == RectificationCamera::kLeft
+            ? (custom_left_chroma_ ? *custom_left_chroma_ : maps_->left_chroma)
+            : (custom_right_chroma_ ? *custom_right_chroma_
+                                    : maps_->right_chroma);
+
+    if (pre_rectified_luma != nullptr) {
+      if (pre_rectified_luma_stride == output_width) {
+        std::memcpy(output_i420.data(), pre_rectified_luma, out_pixels);
+      } else {
+        for (std::uint32_t row = 0U; row < output_height; ++row) {
+          std::memcpy(output_i420.data() +
+                          static_cast<std::size_t>(row) * output_width,
+                      pre_rectified_luma +
+                          static_cast<std::size_t>(row) *
+                              pre_rectified_luma_stride,
+                      output_width);
+        }
+      }
+    } else {
+      cv::Mat src_y(static_cast<int>(input_height),
+                    static_cast<int>(input_width), CV_8UC1,
+                    const_cast<std::uint8_t*>(input_i420.data()), input_width);
+      cv::Mat dst_y(static_cast<int>(output_height),
+                    static_cast<int>(output_width), CV_8UC1,
+                    output_i420.data(), output_width);
+      cv::remap(src_y, dst_y, luma_map.coordinates, luma_map.interpolation,
+                cv::INTER_LINEAR, cv::BORDER_CONSTANT,
+                cv::Scalar(config_.border_value));
+    }
+
+    const int in_cw = static_cast<int>(input_width / 2U);
+    const int in_ch = static_cast<int>(input_height / 2U);
+    const int out_cw = static_cast<int>(output_width / 2U);
+    const int out_ch = static_cast<int>(output_height / 2U);
+    const std::size_t in_c_pixels = in_pixels / 4U;
+    const std::size_t out_c_pixels = out_pixels / 4U;
+
+    cv::Mat src_u(in_ch, in_cw, CV_8UC1,
+                  const_cast<std::uint8_t*>(input_i420.data() + in_pixels),
+                  static_cast<std::size_t>(in_cw));
+    cv::Mat src_v(
+        in_ch, in_cw, CV_8UC1,
+        const_cast<std::uint8_t*>(input_i420.data() + in_pixels + in_c_pixels),
+        static_cast<std::size_t>(in_cw));
+    cv::Mat dst_u(out_ch, out_cw, CV_8UC1, output_i420.data() + out_pixels,
+                  static_cast<std::size_t>(out_cw));
+    cv::Mat dst_v(out_ch, out_cw, CV_8UC1,
+                  output_i420.data() + out_pixels + out_c_pixels,
+                  static_cast<std::size_t>(out_cw));
+    // Neutral sYCC zero-saturation chroma border (128) prevents green (0,0) borders.
+    cv::remap(src_u, dst_u, chroma_map.coordinates, chroma_map.interpolation,
+              cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(128));
+    cv::remap(src_v, dst_v, chroma_map.coordinates, chroma_map.interpolation,
+              cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(128));
+
+    stats.compute_ms = milliseconds(compute_started);
+    stats.total_ms = milliseconds(started);
   }
 
   void rectify(RectificationCamera camera, const ImageView& input,
@@ -188,6 +385,9 @@ class OpenCvRectificationBackend final : public RectificationBackend {
  private:
   RectificationBackendConfig config_;
   std::shared_ptr<const PreparedOpenCvRectificationMaps> maps_;
+  bool even_yuv420_supported_{false};
+  std::optional<FixedPointMap> custom_left_chroma_;
+  std::optional<FixedPointMap> custom_right_chroma_;
   cv::Mat left_staging_;
   cv::Mat right_staging_;
 };

@@ -395,23 +395,38 @@ struct SourcePlane {
       }
       result.storage.resize(pixels);
       constexpr auto near_m = static_cast<float>(kDepthPreviewNearM);
-      constexpr auto span_m =
-          static_cast<float>(kDepthPreviewFarM - kDepthPreviewNearM);
+      constexpr auto inv_span_m =
+          1.0F / static_cast<float>(kDepthPreviewFarM - kDepthPreviewNearM);
       constexpr auto code_span = static_cast<float>(
           kPreviewMaximumValidCode - kPreviewMinimumValidCode);
-      for (std::size_t index = 0; index < pixels; ++index) {
-        const auto value = values[index];
-        if (!std::isfinite(value)) {
-          result.storage[index] = kPreviewInvalidCode;
-          continue;
+      auto* const dst = result.storage.data();
+      const auto* const src = values.data();
+      if (selected == Source::kDisparity) {
+        const float inv_disp = 1.0F / disparity_scale;
+        for (std::size_t index = 0; index < pixels; ++index) {
+          const float value = src[index];
+          if (!std::isfinite(value)) {
+            dst[index] = kPreviewInvalidCode;
+          } else {
+            const float normalized = std::clamp(value * inv_disp, 0.0F, 1.0F);
+            dst[index] = static_cast<std::uint8_t>(
+                kPreviewMinimumValidCode +
+                static_cast<int>(normalized * code_span + 0.5F));
+          }
         }
-        const auto normalized = selected == Source::kDisparity
-                                    ? std::clamp(value / disparity_scale, 0.0F,
-                                                 1.0F)
-                                    : 1.0F - std::clamp((value - near_m) / span_m,
-                                                        0.0F, 1.0F);
-        result.storage[index] = static_cast<std::uint8_t>(
-            kPreviewMinimumValidCode + std::lround(normalized * code_span));
+      } else {
+        for (std::size_t index = 0; index < pixels; ++index) {
+          const float value = src[index];
+          if (!std::isfinite(value)) {
+            dst[index] = kPreviewInvalidCode;
+          } else {
+            const float normalized =
+                1.0F - std::clamp((value - near_m) * inv_span_m, 0.0F, 1.0F);
+            dst[index] = static_cast<std::uint8_t>(
+                kPreviewMinimumValidCode +
+                static_cast<int>(normalized * code_span + 0.5F));
+          }
+        }
       }
       result.data[0] = result.storage.data();
       available = result.storage.size();
@@ -449,6 +464,7 @@ class FfmpegFrameEncoder final : public FrameEncoder {
  public:
   explicit FfmpegFrameEncoder(Configuration config) : config_(std::move(config)) {
     validate(config_);
+    applied_revision_ = revision::sha256_hex(configuration_json(config_));
   }
 
   EncodedFrame encode(const FrameSetStorage& frame,
@@ -536,12 +552,38 @@ class FfmpegFrameEncoder final : public FrameEncoder {
       throw std::runtime_error("FFmpeg frame is not writable: " +
                                av_error(writable));
     }
-    const auto scaled = sws_scale(scaler_.get(), input.data.data(),
-                                  input.linesize.data(), 0,
-                                  static_cast<int>(input.height), output_->data,
-                                  output_->linesize);
-    if (scaled != static_cast<int>(height_)) {
-      throw std::runtime_error("FFmpeg did not convert the complete image");
+    if (direct_planar_yuv_copy_) {
+      const auto copy_plane = [](const std::uint8_t* src, const int src_stride,
+                                 std::uint8_t* dst, const int dst_stride,
+                                 const std::uint32_t row_bytes,
+                                 const std::uint32_t rows) {
+        if (src_stride == static_cast<int>(row_bytes) &&
+            dst_stride == static_cast<int>(row_bytes)) {
+          std::memcpy(dst, src, static_cast<std::size_t>(row_bytes) * rows);
+          return;
+        }
+        for (std::uint32_t row = 0U; row < rows; ++row) {
+          std::memcpy(dst + static_cast<std::size_t>(row) *
+                                static_cast<std::size_t>(dst_stride),
+                      src + static_cast<std::size_t>(row) *
+                                static_cast<std::size_t>(src_stride),
+                      row_bytes);
+        }
+      };
+      copy_plane(input.data[0], input.linesize[0], output_->data[0],
+                 output_->linesize[0], width_, height_);
+      copy_plane(input.data[1], input.linesize[1], output_->data[1],
+                 output_->linesize[1], width_ / 2U, height_ / 2U);
+      copy_plane(input.data[2], input.linesize[2], output_->data[2],
+                 output_->linesize[2], width_ / 2U, height_ / 2U);
+    } else {
+      const auto scaled = sws_scale(scaler_.get(), input.data.data(),
+                                    input.linesize.data(), 0,
+                                    static_cast<int>(input.height),
+                                    output_->data, output_->linesize);
+      if (scaled != static_cast<int>(height_)) {
+        throw std::runtime_error("FFmpeg did not convert the complete image");
+      }
     }
     output_->pts = next_pts_++;
     const bool force_key = stream_sequence == 1U ||
@@ -558,7 +600,7 @@ class FfmpegFrameEncoder final : public FrameEncoder {
     result.calibration = metadata.calibration;
     result.calibration_authority = metadata.calibration_authority;
     result.encoding_configuration_generation = 1U;
-    result.encoding_applied_revision = revision::sha256_hex(configuration_json(config_));
+    result.encoding_applied_revision = applied_revision_;
     result.source = config_.source;
     result.codec = config_.codec;
     result.width = width_;
@@ -669,24 +711,33 @@ class FfmpegFrameEncoder final : public FrameEncoder {
       throw std::runtime_error("FFmpeg frame allocation failed: " +
                                av_error(allocated));
     }
-    std::unique_ptr<SwsContext, SwsDeleter> scaler(sws_getContext(
-        static_cast<int>(input_width), static_cast<int>(input_height),
-        input_pixel_format, static_cast<int>(width), static_cast<int>(height),
-        context->pix_fmt, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr));
-    if (!scaler) {
-      throw std::runtime_error("FFmpeg scaler creation failed");
-    }
-    const auto* coefficients = sws_getCoefficients(SWS_CS_ITU601);
-    // Camera sYCC/I420 and packed gray/RGB inputs carry full-range samples.
-    // JPEG retains that range; H.264 uses explicitly signalled video range.
-    if (sws_setColorspaceDetails(scaler.get(), coefficients, 1, coefficients,
-          config_.codec == Codec::kJpeg ? 1 : 0, 0, 1 << 16, 1 << 16) < 0) {
-      throw std::runtime_error("FFmpeg encoder color range setup failed");
+    const bool direct_copy =
+        config_.codec == Codec::kJpeg && input_width == width &&
+        input_height == height &&
+        (input_pixel_format == AV_PIX_FMT_YUV420P ||
+         input_pixel_format == AV_PIX_FMT_YUVJ420P);
+    std::unique_ptr<SwsContext, SwsDeleter> scaler;
+    if (!direct_copy) {
+      scaler.reset(sws_getContext(
+          static_cast<int>(input_width), static_cast<int>(input_height),
+          input_pixel_format, static_cast<int>(width), static_cast<int>(height),
+          context->pix_fmt, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr));
+      if (!scaler) {
+        throw std::runtime_error("FFmpeg scaler creation failed");
+      }
+      const auto* coefficients = sws_getCoefficients(SWS_CS_ITU601);
+      // Camera sYCC/I420 and packed gray/RGB inputs carry full-range samples.
+      // JPEG retains that range; H.264 uses explicitly signalled video range.
+      if (sws_setColorspaceDetails(scaler.get(), coefficients, 1, coefficients,
+            config_.codec == Codec::kJpeg ? 1 : 0, 0, 1 << 16, 1 << 16) < 0) {
+        throw std::runtime_error("FFmpeg encoder color range setup failed");
+      }
     }
     context_ = std::move(context);
     output_ = std::move(output);
     packet_ = std::move(packet);
     scaler_ = std::move(scaler);
+    direct_planar_yuv_copy_ = direct_copy;
     width_ = width;
     height_ = height;
     input_width_ = input_width;
@@ -696,10 +747,12 @@ class FfmpegFrameEncoder final : public FrameEncoder {
   }
 
   Configuration config_;
+  std::string applied_revision_;
   std::unique_ptr<AVCodecContext, CodecContextDeleter> context_;
   std::unique_ptr<AVFrame, FrameDeleter> output_;
   std::unique_ptr<AVPacket, PacketDeleter> packet_;
   std::unique_ptr<SwsContext, SwsDeleter> scaler_;
+  bool direct_planar_yuv_copy_{false};
   std::uint32_t width_{};
   std::uint32_t height_{};
   std::uint32_t input_width_{};
@@ -1347,6 +1400,90 @@ struct AsyncFrameEncoder::Impl {
     return replaced ? SubmitResult::kReplacedPending : SubmitResult::kAccepted;
   }
 
+  void ensure_preview_rectifier() {
+    if (!preview_rectifier) {
+      if (!preview_rectifier_factory) {
+        throw std::runtime_error("rectified preview requires its own rectifier");
+      }
+      preview_rectifier = preview_rectifier_factory();
+      if (!preview_rectifier) {
+        throw std::runtime_error("preview rectifier factory returned null");
+      }
+    }
+  }
+
+  std::span<const std::uint8_t> render_preview_yuv420(
+      Preview& preview, const Source source, std::uint32_t& out_width,
+      std::uint32_t& out_height) {
+    const auto& grid = preview.metadata.left_rectified.grid;
+    const auto pixels = static_cast<std::size_t>(grid.width) * grid.height;
+    const auto i420_bytes = pixels * 3U / 2U;
+    ensure_preview_rectifier();
+
+    const auto rectify_camera = [&](const bool right)
+        -> std::span<const std::uint8_t> {
+      const auto& raw = right ? preview.right : preview.left;
+      auto& rectified = right ? preview.right_rectified : preview.left_rectified;
+      rectified.resize(i420_bytes + AV_INPUT_BUFFER_PADDING_SIZE);
+      RectificationStats timing{};
+      preview_rectifier->rectify_yuv420(
+          right ? RectificationCamera::kRight : RectificationCamera::kLeft,
+          std::span<const std::uint8_t>(raw.data(), i420_bytes), grid.width,
+          grid.height, std::span<std::uint8_t>(rectified.data(), i420_bytes),
+          grid.width, grid.height, timing);
+      std::lock_guard lock(mutex);
+      ++stats_value.image_rectified;
+      return std::span<const std::uint8_t>(rectified.data(), i420_bytes);
+    };
+
+    out_height = grid.height;
+    if (!stereo_source(source)) {
+      out_width = grid.width;
+      return rectify_camera(right_source(source));
+    }
+
+    const auto left_i420 = rectify_camera(false);
+    const auto right_i420 = rectify_camera(true);
+    out_width = grid.width * 2U;
+    const auto stereo_bytes = i420_bytes * 2U;
+    preview.side_by_side.resize(stereo_bytes + AV_INPUT_BUFFER_PADDING_SIZE);
+
+    // Stitch side-by-side planar I420: Y (2W x H), U (W x H/2), V (W x H/2).
+    auto* const dst_y = preview.side_by_side.data();
+    for (std::uint32_t row = 0U; row < grid.height; ++row) {
+      auto* const out_row =
+          dst_y + static_cast<std::size_t>(row) * out_width;
+      std::memcpy(out_row,
+                  left_i420.data() + static_cast<std::size_t>(row) * grid.width,
+                  grid.width);
+      std::memcpy(out_row + grid.width,
+                  right_i420.data() + static_cast<std::size_t>(row) * grid.width,
+                  grid.width);
+    }
+    const std::uint32_t cw = grid.width / 2U;
+    const std::uint32_t ch = grid.height / 2U;
+    const std::size_t c_pixels = pixels / 4U;
+    const auto stitch_chroma = [&](const std::size_t src_offset,
+                                   std::uint8_t* const dst_plane) {
+      for (std::uint32_t row = 0U; row < ch; ++row) {
+        auto* const out_row =
+            dst_plane + static_cast<std::size_t>(row) * grid.width;
+        std::memcpy(out_row,
+                    left_i420.data() + src_offset +
+                        static_cast<std::size_t>(row) * cw,
+                    cw);
+        std::memcpy(out_row + cw,
+                    right_i420.data() + src_offset +
+                        static_cast<std::size_t>(row) * cw,
+                    cw);
+      }
+    };
+    stitch_chroma(pixels, dst_y + pixels * 2U);
+    stitch_chroma(pixels + c_pixels, dst_y + pixels * 2U + c_pixels * 2U);
+    return std::span<const std::uint8_t>(preview.side_by_side.data(),
+                                         stereo_bytes);
+  }
+
   ImageView render_preview(Preview& preview, const Source source) {
     const auto& grid = preview.metadata.left_rectified.grid;
     const auto color = color_source(source);
@@ -1363,16 +1500,24 @@ struct AsyncFrameEncoder::Impl {
         // RGB24 SIMD conversion may write a complete aligned vector at a row
         // edge. Give every row padding, including the final row of small images.
         rgb.resize(rgb_stride * grid.height + AV_INPUT_BUFFER_PADDING_SIZE, 0U);
-        preview_scaler.reset(sws_getCachedContext(preview_scaler.release(),
+        SwsContext* const previous_scaler = preview_scaler.release();
+        preview_scaler.reset(sws_getCachedContext(previous_scaler,
             static_cast<int>(grid.width), static_cast<int>(grid.height), AV_PIX_FMT_YUV420P,
             static_cast<int>(grid.width), static_cast<int>(grid.height), AV_PIX_FMT_RGB24,
             SWS_FAST_BILINEAR, nullptr, nullptr, nullptr));
-        if (!preview_scaler) throw std::runtime_error("preview color converter unavailable");
-        const auto* coefficients = sws_getCoefficients(SWS_CS_ITU601);
-        // Capture requests libcamera sYCC: Rec.601 chroma with full-range Y.
-        if (sws_setColorspaceDetails(preview_scaler.get(), coefficients, 1,
-              coefficients, 1, 0, 1 << 16, 1 << 16) < 0) {
-          throw std::runtime_error("preview sYCC color range setup failed");
+        if (!preview_scaler) {
+          configured_preview_scaler = nullptr;
+          throw std::runtime_error("preview color converter unavailable");
+        }
+        if (preview_scaler.get() != configured_preview_scaler) {
+          const auto* coefficients = sws_getCoefficients(SWS_CS_ITU601);
+          // Capture requests libcamera sYCC: Rec.601 chroma with full-range Y.
+          if (sws_setColorspaceDetails(preview_scaler.get(), coefficients, 1,
+                coefficients, 1, 0, 1 << 16, 1 << 16) < 0) {
+            configured_preview_scaler = nullptr;
+            throw std::runtime_error("preview sYCC color range setup failed");
+          }
+          configured_preview_scaler = preview_scaler.get();
         }
         const std::array<const std::uint8_t*, 4> input{
             raw.data(), raw.data() + pixels, raw.data() + pixels * 5U / 4U, nullptr};
@@ -1388,13 +1533,7 @@ struct AsyncFrameEncoder::Impl {
         ++stats_value.image_color_conversions;
       }
       if (rectified_source(source)) {
-        if (!preview_rectifier) {
-          if (!preview_rectifier_factory) {
-            throw std::runtime_error("rectified preview requires its own rectifier");
-          }
-          preview_rectifier = preview_rectifier_factory();
-          if (!preview_rectifier) throw std::runtime_error("preview rectifier factory returned null");
-        }
+        ensure_preview_rectifier();
         auto& rectified = right ? preview.right_rectified : preview.left_rectified;
         rectified.resize(bytes_per_row * grid.height + AV_INPUT_BUFFER_PADDING_SIZE, 0U);
         RectificationStats timing;
@@ -1452,6 +1591,20 @@ struct AsyncFrameEncoder::Impl {
               encoder->accepts_yuv420()) {
             const auto& raw = right_source(work.config.source) ? work.preview->right : work.preview->left;
             encoded = encoder->encode_yuv420(raw, grid.width, grid.height,
+                                             work.preview->metadata, sequence);
+          } else if (color_source(work.config.source) &&
+                     rectified_source(work.config.source) &&
+                     encoder->accepts_yuv420() &&
+                     ([&] {
+                       ensure_preview_rectifier();
+                       return preview_rectifier->supports_yuv420();
+                     })()) {
+            std::uint32_t yuv_w{}, yuv_h{};
+            const auto plane = render_preview_yuv420(
+                *work.preview, work.config.source, yuv_w, yuv_h);
+            preparation_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - prepared_at).count();
+            encoded = encoder->encode_yuv420(plane, yuv_w, yuv_h,
                                              work.preview->metadata, sequence);
           } else {
             const auto image = render_preview(*work.preview, work.config.source);
@@ -1551,6 +1704,7 @@ struct AsyncFrameEncoder::Impl {
   OutputPublisher output_publisher;
   std::unique_ptr<RectificationBackend> preview_rectifier;
   std::unique_ptr<SwsContext, SwsDeleter> preview_scaler;
+  SwsContext* configured_preview_scaler{};
   std::array<std::shared_ptr<Preview>, 3> preview_pool;
   double demand_cadence_hz{60.0};
   Stats stats_value{};
