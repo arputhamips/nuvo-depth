@@ -320,7 +320,7 @@ def apply_case(case, originals):
         assert count==1
     atomic_bytes(ETC/"daemon.yaml",daemon.encode())
     stereo=json.loads(originals[ETC/"stereo.json"])
-    stereo.update(algorithm="sgbm",sgbm_mode=case.get("mode","3way"),block_size=5,
+    stereo.update(algorithm=case.get("algorithm","sgbm"),sgbm_mode=case.get("mode","3way"),block_size=5,
         min_disparity=0,max_disparity=case["disparities"],search_range=case["disparities"],
         median_filter_size=case.get("median",0),uniqueness_ratio=case.get("unique",0),
         opencv_threads=case.get("threads",2))

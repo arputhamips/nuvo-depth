@@ -36,6 +36,13 @@ struct Options {
   std::size_t max_frames{};
   std::size_t warmup{5U};
   double target_hz{10.0};
+  std::string algorithm{};
+  std::string sgbm_mode{};
+  int opencv_threads{0};
+  int median_filter_size{-1};
+  int census_epsilon{1};
+  int census_p1{0};
+  int census_p2{0};
   bool run{};
   bool self_test{};
   bool resample_output{};
@@ -103,6 +110,20 @@ struct DirectionCheck {
       options.warmup = std::stoull(value_after(index, argc, argv));
     } else if (argument == "--target-hz") {
       options.target_hz = std::stod(value_after(index, argc, argv));
+    } else if (argument == "--algorithm") {
+      options.algorithm = value_after(index, argc, argv);
+    } else if (argument == "--sgbm-mode") {
+      options.sgbm_mode = value_after(index, argc, argv);
+    } else if (argument == "--opencv-threads") {
+      options.opencv_threads = std::stoi(value_after(index, argc, argv));
+    } else if (argument == "--median-filter-size") {
+      options.median_filter_size = std::stoi(value_after(index, argc, argv));
+    } else if (argument == "--census-epsilon") {
+      options.census_epsilon = std::stoi(value_after(index, argc, argv));
+    } else if (argument == "--census-p1") {
+      options.census_p1 = std::stoi(value_after(index, argc, argv));
+    } else if (argument == "--census-p2") {
+      options.census_p2 = std::stoi(value_after(index, argc, argv));
     } else if (argument == "--run") {
       options.run = true;
     } else if (argument == "--self-test") {
@@ -274,7 +295,7 @@ struct DirectionCheck {
 
 [[nodiscard]] depthd::CpuSgbmConfig matcher_config(
     const depthd::config::EffectiveConfig& effective,
-    const std::filesystem::path& control) {
+    const Options& options) {
   const auto& profile = effective.stereo;
   if (profile.backend != "cpu_sgbm" ||
       effective.capture.width != profile.output_width ||
@@ -282,7 +303,7 @@ struct DirectionCheck {
     throw std::runtime_error("benchmark requires a CPU SGBM product profile");
   }
   depthd::CpuSgbmConfig result;
-  result.control_file = control.string();
+  result.control_file = options.stereo_control.string();
   result.input_width = profile.output_width;
   result.input_height = profile.output_height;
   result.working_width = profile.working_width;
@@ -297,12 +318,45 @@ struct DirectionCheck {
       static_cast<float>(static_cast<double>(profile.max_disparity) / scale);
   result.working_disparities = static_cast<int>(profile.working_disparities);
   result.block_size = static_cast<int>(profile.block_size);
+  if (profile.mode == "sgbm_3way") {
+    result.sgbm_mode = "3way";
+  } else if (profile.mode == "sgbm_standard") {
+    result.sgbm_mode = "standard";
+  } else if (profile.mode == "sgbm_hh4") {
+    result.sgbm_mode = "hh4";
+  } else if (profile.mode == "sgbm_hh") {
+    result.sgbm_mode = "hh";
+  }
   result.uniqueness_ratio = static_cast<int>(profile.uniqueness_ratio);
   result.speckle_window_size = static_cast<int>(profile.speckle_window_size);
   result.speckle_range = static_cast<int>(profile.speckle_range);
   result.disparity_12_max_diff = profile.disparity_12_max_diff;
   result.pre_filter_cap = static_cast<int>(profile.pre_filter_cap);
+  result.median_filter_size = static_cast<int>(profile.median_filter_size);
   result.opencv_threads = static_cast<int>(profile.opencv_threads);
+  if (!options.algorithm.empty()) {
+    if (options.algorithm == "sgbm") {
+      result.algorithm = depthd::CpuSgbmConfig::Algorithm::kSgbm;
+    } else if (options.algorithm == "bm") {
+      result.algorithm = depthd::CpuSgbmConfig::Algorithm::kBm;
+    } else if (options.algorithm == "census_sgm") {
+      result.algorithm = depthd::CpuSgbmConfig::Algorithm::kCensusSgm;
+    } else {
+      throw std::invalid_argument("--algorithm must be sgbm, bm, or census_sgm");
+    }
+  }
+  if (!options.sgbm_mode.empty()) {
+    result.sgbm_mode = options.sgbm_mode;
+  }
+  if (options.opencv_threads > 0) {
+    result.opencv_threads = options.opencv_threads;
+  }
+  if (options.median_filter_size >= 0) {
+    result.median_filter_size = options.median_filter_size;
+  }
+  result.census_epsilon = options.census_epsilon;
+  result.census_p1 = options.census_p1;
+  result.census_p2 = options.census_p2;
   return result;
 }
 
@@ -457,7 +511,7 @@ int run(const Options& options, const std::vector<FramePaths>& frames) {
   }
   const auto loaded = depthd::config::load(options.config);
   const auto control_sha256 = control_digest(options.stereo_control);
-  const auto config = matcher_config(loaded.effective, options.stereo_control);
+  const auto config = matcher_config(loaded.effective, options);
   auto metadata_probe = depthd::make_cpu_sgbm_native_backend(config);
   const auto native_metadata = metadata_probe->metadata();
   const bool resampled = native_metadata.grid.width != config.input_width ||
@@ -636,7 +690,7 @@ int main(const int argc, char** argv) {
       }
       if (!options.config.empty()) {
         const auto loaded = depthd::config::load(options.config);
-        const auto config = matcher_config(loaded.effective, options.stereo_control);
+        const auto config = matcher_config(loaded.effective, options);
         const auto matcher = depthd::make_cpu_sgbm_native_backend(config);
         const auto native = matcher->metadata().grid;
         if (config.input_width != 728U || config.input_height != 544U ||

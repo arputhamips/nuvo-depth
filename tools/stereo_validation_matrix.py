@@ -124,6 +124,8 @@ def matcher(profile: Profile):
         value.setSpeckleRange(profile.speckle_range)
         value.setDisp12MaxDiff(profile.disparity_12_max_diff)
         return value
+    if profile.algorithm != "sgbm":
+        raise ValueError(f"Python OpenCV reference matcher does not implement {profile.algorithm}; use depthd_sintel_benchmark")
     area = profile.block_size * profile.block_size
     modes = {"3way": cv2.STEREO_SGBM_MODE_SGBM_3WAY,
              "standard": cv2.STEREO_SGBM_MODE_SGBM,

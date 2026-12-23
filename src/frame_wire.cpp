@@ -360,7 +360,10 @@ FrameSetMessageParts prepare_frame_set_message(const FrameSetStorage& frame,
             ? "binary_sgbm_support_v1"
             : disparity.confidence_model == ConfidenceModel::kBinaryBmSupportV1
                   ? "binary_bm_support_v1"
-                  : "none";
+                  : disparity.confidence_model ==
+                            ConfidenceModel::kBinaryCensusSgmSupportV1
+                        ? "binary_census_sgm_support_v1"
+                        : "none";
     middle << ",\"disparity_metadata\":{\"valid_roi\":{\"x\":"
            << disparity.valid_roi.x << ",\"y\":" << disparity.valid_roi.y
            << ",\"width\":" << disparity.valid_roi.width

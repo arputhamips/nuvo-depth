@@ -12,7 +12,7 @@ flowchart LR
     ID["provisioned device UUID"] --> DAEMON
     CAL["factory active, else user active, else provisional seed"] --> MAPS["validate hashes, identity and authority; prepare OpenCV maps, P and Q"]
     EXP["exposure.json: manual or shared auto"] --> AE["exposure controller"]
-    ST["stereo.json: SGBM or StereoBM settings"] --> MATCH
+    ST["stereo.json: SGBM, StereoBM or CS-Census SGM settings"] --> MATCH
   end
 
   subgraph Cameras["Pi 5 cameras and synchronization"]
@@ -40,7 +40,7 @@ flowchart LR
     RELEASE --> LC
     RELEASE --> RC
     RECT --> PRE["copy or area-resize to matcher grid; grayscale if needed"]
-    PRE --> MATCH["OpenCV CPU SGBM: 3-way, 5-path, HH4, HH; or StereoBM"]
+    PRE --> MATCH["CPU stereo matcher: OpenCV SGBM (3-way, 5-path, HH4, HH), StereoBM, or 8-bit CS-Census SGM (3-way, HH)"]
     MATCH --> FIXED["signed 16-bit disparity at 1/16 px"]
     FIXED --> POST["optional median; ROI, range and bright-pixel validity; NaN invalid; binary confidence"]
     POST --> DISP["native-grid float32 disparity, uint8 confidence and validity"]

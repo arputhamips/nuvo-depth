@@ -91,7 +91,7 @@ class NativeDisparityBackend {
 };
 
 struct CpuSgbmConfig {
-  enum class Algorithm { kSgbm, kBm };
+  enum class Algorithm { kSgbm, kBm, kCensusSgm };
   Algorithm algorithm{Algorithm::kSgbm};
   std::string control_file{};
   std::uint32_t input_width{728};
@@ -123,11 +123,25 @@ struct CpuSgbmConfig {
   // 3 and 5 preserve the matcher's invalid mask and ignore invalid neighbors.
   std::int32_t median_filter_size{0};
   std::int32_t opencv_threads{1};
+  // Optional C++ tuning controls for Algorithm::kCensusSgm. census_p1/p2 == 0
+  // select the Stage A tuned default smoothness penalties (14/140).
+  std::int32_t census_epsilon{1};
+  std::int32_t census_p1{0};
+  std::int32_t census_p2{0};
   // Minimum steady_clock interval between control_file filesystem stat() polls.
   // 0 polls on every refresh_configuration() call (used by synchronous tests).
   std::uint32_t control_poll_interval_ms{0U};
   bool operator==(const CpuSgbmConfig&) const = default;
 };
+
+// Computes Q12.4 fixed-point disparities using the 8-bit CS-Census SGM matcher.
+// Setting force_scalar_reference=true bypasses AArch64 NEON intrinsics for
+// bit-exact parity testing against the vectorized path.
+void compute_census_sgm_disparity(
+    const std::uint8_t* left, std::size_t left_stride_bytes,
+    const std::uint8_t* right, std::size_t right_stride_bytes,
+    std::int16_t* disparity_fixed, std::size_t disparity_stride_elements,
+    const CpuSgbmConfig& config, bool force_scalar_reference = false);
 
 // ROI-cropped invalid-ignoring 3x3 or 5x5 median filter on 1/16-px fixed-point
 // disparities. Invalid center pixels pass through unchanged; valid center

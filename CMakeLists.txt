@@ -369,7 +369,10 @@ if(DEPTHD_WITH_OPENCV)
     )
     depthd_enable_warnings(depthd_opencv_rectification)
 
-    add_library(depthd_cpu_sgbm STATIC src/cpu_sgbm_backend.cpp)
+    add_library(depthd_cpu_sgbm STATIC
+      src/cpu_sgbm_backend.cpp
+      src/census_sgm_matcher.cpp
+    )
     add_library(depthd::cpu_sgbm ALIAS depthd_cpu_sgbm)
     target_include_directories(depthd_cpu_sgbm
       PUBLIC

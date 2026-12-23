@@ -73,6 +73,7 @@ enum class ConfidenceModel : std::uint8_t {
   // probability or a calibrated confidence estimate.
   kBinarySgbmSupportV1 = 1,
   kBinaryBmSupportV1 = 2,
+  kBinaryCensusSgmSupportV1 = 3,
 };
 
 enum class DisparityDerivation : std::uint8_t {

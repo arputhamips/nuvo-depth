@@ -644,6 +644,7 @@ function showStereoConfig(value) {
   updateDepthProfileLabel();
 }
 const STEREO_BACKEND_LABELS={opencv_sgbm_cpu:'Running · OpenCV SGBM on CPU',opencv_bm_cpu:'Running · OpenCV StereoBM on CPU',
+  census_sgm_cpu:'Running · 8-bit CS-Census SGM on CPU',
   not_requested:'Idle · no client is requesting depth or disparity',disabled:'Off · matching disabled in this capture mode'};
 function stereoBackendLabel(value){return STEREO_BACKEND_LABELS[value]||(value?`Running · ${value.replaceAll('_',' ')}`:'Waiting for the first depth frame');}
 const SGBM_MODE_LABELS={'3way':'3-way','standard':'standard 5-path','hh4':'HH4','hh':'HH 8-direction'};
@@ -651,16 +652,40 @@ function updateActiveStereoLabel(){
   const state=stereoBackendLabel(activeStereoBackend);
   if(!stereo){$('algorithmActive').textContent=state;return;}
   const mode=stereo.sgbm_mode||'3way',median=Number(stereo.median_filter_size)||0;
-  const detail=stereo.algorithm==='sgbm'?`SGBM ${SGBM_MODE_LABELS[mode]||mode} · ${median?`${median} × ${median} median`:'no extra median'}`:'StereoBM';
+  const medianText=median?`${median} × ${median} median`:'no extra median';
+  const detail=stereo.algorithm==='sgbm'?`SGBM ${SGBM_MODE_LABELS[mode]||mode} · ${medianText}`:stereo.algorithm==='census_sgm'?`CS-Census SGM ${SGBM_MODE_LABELS[mode]||mode} · ${medianText}`:'StereoBM';
   $('algorithmActive').textContent=`${state} · configured ${detail}`;
 }
+function restoreDormantStereoInput(id,fallback){
+  const input=$(id);if(!input||input.validity.valid)return;
+  const baseline=formControllers.get('algorithmForm')?.baseline.get(id);
+  input.value=baseline!==undefined?baseline:String(fallback);
+}
 function updateAlgorithmFields(){
-  const bm=$('algorithmType').value==='bm';
+  const algo=$('algorithmType').value,bm=algo==='bm',census=algo==='census_sgm';
   document.querySelectorAll('.bm-only').forEach(label=>{
     label.classList.toggle('inactive',!bm);
     label.hidden=!bm;
     label.querySelector('input').disabled=!bm;
   });
+  if(!bm){restoreDormantStereoInput('bmPreFilterSize',9);restoreDormantStereoInput('bmTextureThreshold',10);}
+  [['blockSize',9],['preFilterCap',31]].forEach(([id,fallback])=>{
+    const input=$(id),label=input?.closest('label');if(!input||!label)return;
+    label.classList.toggle('inactive',census);
+    label.hidden=census;
+    input.disabled=census;
+    if(census)restoreDormantStereoInput(id,fallback);
+  });
+  const modeSelect=$('sgbmMode');
+  if(modeSelect){
+    for(const opt of modeSelect.options){
+      if(opt.value==='standard'||opt.value==='hh4'){opt.hidden=census;opt.disabled=census;}
+    }
+    if(census){
+      if(modeSelect.value==='standard')modeSelect.value='3way';
+      else if(modeSelect.value==='hh4')modeSelect.value='hh';
+    }
+  }
   document.querySelectorAll('.sgbm-only').forEach(label=>{
     label.classList.toggle('inactive',bm);
     label.hidden=bm;
@@ -689,7 +714,7 @@ async function refreshStereo(){
     else if(changed)$('algorithmSaveState').textContent='Device changed · review and apply';
     $('algorithmError').textContent='';
     const mode=stereo.sgbm_mode||'3way';
-    const profile = stereo.algorithm === 'bm' ? 'StereoBM' : mode === 'hh' ? 'Quality · HH' : `SGBM · ${mode.toUpperCase()}`;
+    const profile = stereo.algorithm === 'bm' ? 'StereoBM' : stereo.algorithm === 'census_sgm' ? `CS-Census · ${mode.toUpperCase()}` : mode === 'hh' ? 'Quality · HH' : `SGBM · ${mode.toUpperCase()}`;
     setFlowState('flowQualityState', profile, 'complete');
   }catch(error){$('algorithmError').textContent=error.message;setFlowState('flowQualityState','Waiting');}
 }
@@ -1960,7 +1985,7 @@ function hideSignalCursor(){
 }
 function updateAppliedSummaries(){
   document.querySelectorAll('[data-capture-summary]').forEach(e=>e.textContent=exposure?exposure.mode==='auto'?'Auto exposure':`${Number(exposure.manual_exposure_us).toLocaleString()} µs · ${exposure.manual_analogue_gain}×`:'Loading');
-  document.querySelectorAll('[data-matcher-summary]').forEach(e=>e.textContent=stereo?`${stereo.algorithm==='bm'?'StereoBM':'SGBM'} · ${stereo.search_range} px · ${stereo.block_size} px block`:'Loading');
+  document.querySelectorAll('[data-matcher-summary]').forEach(e=>e.textContent=stereo?stereo.algorithm==='census_sgm'?`CS-Census SGM · ${stereo.search_range} px · 9 × 7 window`:`${stereo.algorithm==='bm'?'StereoBM':'SGBM'} · ${stereo.search_range} px · ${stereo.block_size} px block`:'Loading');
 }
 function updateLiveMetrics(health){
   document.querySelectorAll('[data-live-metric]').forEach(e=>{const key=e.dataset.liveMetric;e.textContent=key==='capture'?`Capture target · ${health?.capture_target_hz??'—'} fps`:key==='depth'?`Depth output · ${depthOutputRate===null?'—':depthOutputRate.toFixed(1)} fps`:`Compute · ${health?.processing_ms==null?'—':Number(health.processing_ms).toFixed(1)} ms`;});
@@ -2004,8 +2029,14 @@ function validateSettings(c){
   const errors=new Map();c.controls.filter(i=>!i.disabled).forEach(i=>{if(!i.validity.valid)errors.set(i.id,i.validationMessage);});
   const number=id=>Number($(id).value),issue=(id,text)=>errors.set(id,text);
   if(c.form.id==='algorithmForm'){
-    if(number('minDisparity')>=number('maxDisparity'))issue('maxDisparity','Maximum must be greater than minimum disparity.');
-    else if(number('maxDisparity')>number('minDisparity')+number('searchRange'))issue('maxDisparity','Maximum must lie inside the search range.');
+    const algo=$('algorithmType').value,mode=$('sgbmMode').value,minD=number('minDisparity'),range=number('searchRange'),maxD=number('maxDisparity');
+    if(minD>=maxD)issue('maxDisparity','Maximum must be greater than minimum disparity.');
+    else if(maxD>minD+range)issue('maxDisparity','Maximum must lie inside the search range.');
+    if(minD+range>=728)issue('searchRange','Search interval leaves no non-border image region.');
+    else if(algo==='census_sgm'&&minD+range>720)issue('searchRange','CS-Census SGM 9 × 7 window requires minimum disparity plus search range at most 720 px.');
+    if(algo==='census_sgm'&&!['3way','hh'].includes(mode))issue('sgbmMode','CS-Census SGM supports 3-way or HH 8-direction paths.');
+    if(algo==='sgbm'&&mode==='hh'&&728*544*range>40000000)issue('searchRange','OpenCV SGBM HH mode requires search range at most 96 px on the Pi 5 memory budget.');
+    if(algo==='census_sgm'&&mode==='hh'&&728*544*range>64000000)issue('searchRange','CS-Census SGM HH mode requires search range at most 160 px on the Pi 5 memory budget.');
   }else if(c.form.id==='exposureForm'){
     if(number('autoMinMedian')>number('autoTargetMedian')||number('autoTargetMedian')>number('autoMaxMedian'))issue('autoTargetMedian','Target median must be inside the Auto deadband.');
     if(number('autoMinExposure')>number('autoMaxExposure'))issue('autoMaxExposure','Maximum must be at least the minimum exposure.');
@@ -2033,9 +2064,9 @@ function updateFormUi(c,edited=false){
     group.querySelector('.group-values').textContent=values.length?values.join(' · '):group.classList.contains('auto-advanced')?'Available in Auto exposure mode':'Available when enabled';
     const badges=group.querySelector('.group-badges');badges.replaceChildren();
     const chip=(text,tone)=>{const e=document.createElement('span');e.className='chip chip-'+tone;e.textContent=text;badges.append(e);};
-    const count=changedControls(c,group).length,errors=own.filter(i=>c.errors.has(i.id)).length;
+    const count=changedControls(c,group).length,resettable=changedControls(c,group).filter(i=>i.tagName!=='SELECT'||![...i.options].some(o=>o.value===c.baseline.get(i.id)&&o.disabled)).length,errors=own.filter(i=>c.errors.has(i.id)).length;
     if(group.classList.contains('auto-advanced')&&$('exposureMode').value!=='auto')chip('Auto only','neutral');if(count)chip(count+' pending','amber');if(errors)chip(errors+' '+(errors===1?'error':'errors'),'red');
-    group.querySelector('.group-reset').disabled=!count||c.busy;
+    group.querySelector('.group-reset').disabled=!resettable||c.busy;
   });
 }
 function initializeSettingsUi(){
@@ -2057,10 +2088,10 @@ function initializeSettingsUi(){
   const definitions=[['algorithmForm','algorithmSaveState','algorithmReset',updateAlgorithmFields],['exposureForm','exposureSaveState','exposureReset',updateExposureFields],['encodingForm','encodingSaveState','encodingReset',updateEncodingFields]];
   definitions.forEach(([id,status,reset,updateMode])=>{
     const form=$(id),c={form,status,reset,updateMode,controls:[...form.querySelectorAll('input:not([type="hidden"]),select')],baseline:new Map(),errors:new Map(),attempted:false,loaded:false,busy:false};formControllers.set(id,c);form.noValidate=true;
-    const edit=()=>{if(!c.loaded)return;if(id==='algorithmForm')algorithmFormDirty=changedControls(c).length>0;if(id==='exposureForm')exposureFormDirty=changedControls(c).length>0;if(id==='encodingForm')encodingFormDirty=changedControls(c).length>0;const kind={algorithmForm:'algorithm',encodingForm:'encoding',exposureForm:'exposure'}[id],path=window.NuvoDeviceSettings.DEFINITIONS[kind].path;if(changedControls(c).length)window.NuvoDeviceSettings.saveDraft(path,Object.fromEntries(c.controls.map(input=>[input.id,fieldValue(input)])),configurationRevisions.get(path));else window.NuvoDeviceSettings.clearDraft(path);updateMode();updateFormUi(c,true);};
+    const edit=()=>{if(!c.loaded)return;updateMode();if(id==='algorithmForm')algorithmFormDirty=changedControls(c).length>0;if(id==='exposureForm')exposureFormDirty=changedControls(c).length>0;if(id==='encodingForm')encodingFormDirty=changedControls(c).length>0;const kind={algorithmForm:'algorithm',encodingForm:'encoding',exposureForm:'exposure'}[id],path=window.NuvoDeviceSettings.DEFINITIONS[kind].path;if(changedControls(c).length)window.NuvoDeviceSettings.saveDraft(path,Object.fromEntries(c.controls.map(input=>[input.id,fieldValue(input)])),configurationRevisions.get(path));else window.NuvoDeviceSettings.clearDraft(path);updateFormUi(c,true);};
     form.addEventListener('input',edit);form.addEventListener('change',edit);
     form.addEventListener('submit',event=>{c.attempted=true;if(c.busy||!c.loaded||!validateSettings(c)){event.preventDefault();event.stopImmediatePropagation();updateFormUi(c);c.controls.filter(i=>c.errors.has(i.id)).forEach(input=>{let parent=input.parentElement;while(parent&&parent!==form){if(parent.tagName==='DETAILS')parent.open=true;parent=parent.parentElement;}});c.controls.find(i=>c.errors.has(i.id))?.focus();}},true);
-    form.querySelectorAll('.group-reset').forEach(button=>button.addEventListener('click',()=>{button.closest('.advanced-group').querySelectorAll('input,select').forEach(input=>{const value=c.baseline.get(input.id);if(value!==undefined){if(input.type==='checkbox')input.checked=value;else input.value=value;}});edit();}));
+    form.querySelectorAll('.group-reset').forEach(button=>button.addEventListener('click',()=>{button.closest('.advanced-group').querySelectorAll('input,select').forEach(input=>{const value=c.baseline.get(input.id);if(value!==undefined){if(input.tagName==='SELECT'&&[...input.options].some(o=>o.value===value&&o.disabled))return;if(input.type==='checkbox')input.checked=value;else input.value=value;}});edit();}));
     const context={ 'matcher-validity':'Choose which pixels are accepted as valid depth.','matcher-filter':'Remove isolated regions and smooth disparity.','matcher-compute':'Balance matching quality and processing cost.','capture-limits':'Keep automatic adjustments inside a defined range.','capture-response':'Control brightness deadband and update cadence.','capture-balance':'Colour gains are separate from analogue brightness gain.','stream-size':'Use 0 for both dimensions to retain native resolution.','stream-compression':'Only the controls for the selected codec are active.'};
     form.querySelectorAll('.group-context').forEach(e=>e.textContent=context[e.closest('.advanced-group').dataset.group]||'');
     c.controls.forEach(i=>i.disabled=true);updateFormUi(c);

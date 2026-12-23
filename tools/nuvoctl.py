@@ -384,10 +384,12 @@ def validate_stereo(value: dict) -> dict:
         raise ValueError("stereo configuration fields are incomplete or unknown")
     if type(value["schema_version"]) is not int or value["schema_version"]!=1:
         raise ValueError("unsupported stereo schema")
-    if value["algorithm"] not in {"sgbm","bm"}:
-        raise ValueError("algorithm must be sgbm or bm")
+    if value["algorithm"] not in {"sgbm","bm","census_sgm"}:
+        raise ValueError("algorithm must be sgbm, bm, or census_sgm")
     if value["sgbm_mode"] not in {"3way","standard","hh4","hh"}:
         raise ValueError("sgbm_mode must be 3way, standard, hh4, or hh")
+    if value["algorithm"] == "census_sgm" and value["sgbm_mode"] not in {"3way","hh"}:
+        raise ValueError("census_sgm requires sgbm_mode 3way or hh")
     for name in STEREO_FIELDS-{"schema_version","algorithm","sgbm_mode"}:
         if type(value[name]) is not int: raise ValueError(f"{name} must be an integer")
     def bounded(name: str, minimum: int, maximum: int) -> None:
@@ -397,6 +399,8 @@ def validate_stereo(value: dict) -> dict:
     if value["search_range"]%16: raise ValueError("search_range must be a multiple of 16")
     if value["min_disparity"]+value["search_range"]>=728:
         raise ValueError("search interval leaves no image region")
+    if value["algorithm"] == "census_sgm" and value["min_disparity"] + value["search_range"] > 720:
+        raise ValueError("census_sgm search interval leaves no valid 9x7 matcher ROI")
     bounded("max_disparity",1,727)
     if not value["min_disparity"]<value["max_disparity"]<=value["min_disparity"]+value["search_range"]:
         raise ValueError("max_disparity must lie inside the search range")
@@ -417,6 +421,9 @@ def validate_stereo(value: dict) -> dict:
     if value["algorithm"] == "sgbm" and value["sgbm_mode"] == "hh":
         if 728 * 544 * value["search_range"] > 40_000_000:
             raise ValueError("sgbm hh mode requires a smaller search_range on the Pi 5 memory budget")
+    if value["algorithm"] == "census_sgm" and value["sgbm_mode"] == "hh":
+        if 728 * 544 * value["search_range"] > 64_000_000:
+            raise ValueError("census_sgm hh mode requires search_range <= 160 on the Pi 5 memory budget")
     return value
 
 

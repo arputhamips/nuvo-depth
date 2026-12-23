@@ -32,6 +32,13 @@ Files: web/assets/fonts/*
 Copyright: 2021 The Hanken Grotesk Project Authors
 License: OFL-1.1
 
+Files: src/census_sgm_matcher.hpp src/census_sgm_matcher.cpp
+Copyright: 2019 gishi523
+           2026 NuvoHardware
+License: GPL-3+ and Expat
+Comment: Adapted in part from https://github.com/gishi523/semi-global-matching
+ (MIT/Expat) and integrated into the GPL-3.0-or-later Nuvo Depth native daemon.
+
 Files: web/pipeline-canvas.js web/pipeline-canvas.css web/pipeline-licenses.txt
 Copyright: See web/pipeline-licenses.txt for individual upstream authors
 License: GPL-3+ and Expat and BSD-3-clause and ISC

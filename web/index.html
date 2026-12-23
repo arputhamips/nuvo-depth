@@ -217,7 +217,7 @@
         <div class="block-head"><h2 id="matcherTitle">Matcher</h2><span id="algorithmSaveState" role="status"></span><button id="algorithmReset" class="text-button" type="button">Discard</button></div>
         <p id="algorithmActive" class="row-note">Active matcher: loading…</p>
         <form id="algorithmForm" class="settings-form rail-form" novalidate>
-          <label>Matcher<select id="algorithmType"><option value="sgbm">SGBM · semi-global</option><option value="bm">StereoBM · block</option></select></label>
+          <label>Matcher<select id="algorithmType"><option value="sgbm">SGBM · semi-global</option><option value="bm">StereoBM · block</option><option value="census_sgm">CS-Census SGM · 8-bit</option></select></label>
           <label>Search range <small>Multiple of 16</small><input id="searchRange" type="number" min="16" max="512" step="16" required data-unit="px"></label>
           <label>Block size <small>Odd, 5–31</small><input id="blockSize" type="number" min="5" max="31" step="2" required data-unit="px"></label>
           <label>Minimum disparity<input id="minDisparity" type="number" min="0" max="512" step="1" required data-unit="px"></label>

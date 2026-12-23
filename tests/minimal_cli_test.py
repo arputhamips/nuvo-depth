@@ -47,6 +47,11 @@ class MinimalCliTest(unittest.TestCase):
         answers = iter(['auto', '', '', '', '17', '', '', ''])
         with self.assertRaises(ValueError): cli.configure(self.root, lambda _: next(answers))
         self.assertEqual(cli.configuration(self.root), before)
+        cli.set_value(self.root, 'stereo.sgbm_mode', 'standard')
+        answers_census = iter(['', '', '', 'census_sgm', '', '', '', ''])
+        saved = cli.configure(self.root, lambda _: next(answers_census))['saved']['stereo']
+        self.assertEqual(saved['algorithm'], 'census_sgm')
+        self.assertEqual(saved['sgbm_mode'], '3way')
 
     def test_depth_and_validity_export_retains_geometry_and_authority(self):
         metadata, depth, validity = cli.decode_capture(frame())

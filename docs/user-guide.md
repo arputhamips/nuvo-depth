@@ -103,7 +103,7 @@ It can produce long horizontal streaks and gives up nominal near range below abo
 0.688 m with the current provisional beta 5 seed. This is a theoretical search
 bound, not a measured usable range. Use **Wide search** only when near geometry needs disparities
 from 96 to 127; it costs more CPU. The Matcher section of the **Monitor** rail
-exposes the parameters and the SGBM/StereoBM switch.
+exposes the parameters and the SGBM / StereoBM / CS-Census SGM switch.
 
 Every profile is an unqualified candidate. The retained Pi Quality/HH run
 measured 2.84 depth frames/s at a 60 Hz capture target; the configured trigger
@@ -209,6 +209,11 @@ See [Operations and troubleshooting](operations-troubleshooting.md).
   substantially more CPU and memory. HH4 is exposed for experiments but showed
   vertical streaking on the retained Pi captures.
 - **OpenCV CPU threads** default to two for the selected Pi 5 profile.
+- **CS-Census SGM · 8-bit** (`census_sgm`) uses a `3 × 3` binomial pre-filter,
+  a `9 × 7` 62-bit Center-Symmetric Census transform (invariant to monotonic
+  left/right camera brightness offsets), and 8-bit SIMD SGM aggregation in
+  either `3-way` or `HH` 8-direction mode (up to `160` px search range at
+  `728 × 544` within the Pi 5 memory budget).
 - **StereoBM** is faster but was much sparser with the tested 5-pixel block.
   Use it only after checking the validity view for the intended scene.
 

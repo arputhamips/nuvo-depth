@@ -141,6 +141,10 @@
           {
             "value": "bm",
             "label": "Block matching (StereoBM)"
+          },
+          {
+            "value": "census_sgm",
+            "label": "CS-Census SGM (8-bit SIMD)"
           }
         ]
       },
@@ -498,7 +502,14 @@
       if(!Number.isFinite(value)||field.min!==undefined&&value<Number(field.min)||field.max!==undefined&&value>Number(field.max))errors.set(id,field.key.replaceAll('_',' ')+' is outside its allowed range.');
       else if(field.step&&field.step!=='any'&&Math.abs((value-Number(field.min||0))/Number(field.step)-Math.round((value-Number(field.min||0))/Number(field.step)))>1e-6)errors.set(id,'Use a valid step for '+field.key.replaceAll('_',' ')+'.');
     }
-    if(kind==='algorithm'&&(config.min_disparity>=config.max_disparity||config.max_disparity>config.min_disparity+config.search_range))errors.set('maxDisparity','Maximum must lie inside the search range.');
+    if(kind==='algorithm'){
+      if(config.min_disparity>=config.max_disparity||config.max_disparity>config.min_disparity+config.search_range)errors.set('maxDisparity','Maximum must lie inside the search range.');
+      if(config.min_disparity+config.search_range>=728)errors.set('searchRange','Search interval leaves no non-border image region.');
+      else if(config.algorithm==='census_sgm'&&config.min_disparity+config.search_range>720)errors.set('searchRange','CS-Census SGM 9 × 7 window requires minimum disparity plus search range at most 720 px.');
+      if(config.algorithm==='census_sgm'&&!['3way','hh'].includes(config.sgbm_mode))errors.set('sgbmMode','CS-Census SGM supports 3-way or HH 8-direction paths.');
+      if(config.algorithm==='sgbm'&&config.sgbm_mode==='hh'&&728*544*config.search_range>40000000)errors.set('searchRange','OpenCV SGBM HH mode requires search range at most 96 px on the Pi 5 memory budget.');
+      if(config.algorithm==='census_sgm'&&config.sgbm_mode==='hh'&&728*544*config.search_range>64000000)errors.set('searchRange','CS-Census SGM HH mode requires search range at most 160 px on the Pi 5 memory budget.');
+    }
     if(kind==='encoding'){
       if(config.mode!=='raw'&&config.codec==='h264'&&config.keyframe_interval!==1)errors.set('streamKeyframes','Live H.264 pictures require an independent keyframe every frame.');
       if(!['raw','both','encoded'].includes(config.mode))errors.set('streamRawEnabled','Keep uncompressed network data or the compressed preview encoder enabled.');

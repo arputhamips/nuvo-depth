@@ -46,6 +46,13 @@ struct Options {
   int uniqueness_ratio{1};
   int speckle_window_size{30};
   int speckle_range{2};
+  int median_filter_size{0};
+  std::string algorithm{"sgbm"};
+  std::string sgbm_mode{"3way"};
+  int census_epsilon{1};
+  int census_p1{0};
+  int census_p2{0};
+  bool gray8{false};
 };
 
 [[nodiscard]] std::string require_value(int& index, const int argc,
@@ -95,18 +102,34 @@ struct Options {
       options.speckle_window_size = std::stoi(require_value(index, argc, argv));
     } else if (argument == "--speckle-range") {
       options.speckle_range = std::stoi(require_value(index, argc, argv));
+    } else if (argument == "--median-filter-size") {
+      options.median_filter_size = std::stoi(require_value(index, argc, argv));
+    } else if (argument == "--algorithm") {
+      options.algorithm = require_value(index, argc, argv);
+    } else if (argument == "--sgbm-mode") {
+      options.sgbm_mode = require_value(index, argc, argv);
+    } else if (argument == "--census-epsilon") {
+      options.census_epsilon = std::stoi(require_value(index, argc, argv));
+    } else if (argument == "--census-p1") {
+      options.census_p1 = std::stoi(require_value(index, argc, argv));
+    } else if (argument == "--census-p2") {
+      options.census_p2 = std::stoi(require_value(index, argc, argv));
+    } else if (argument == "--gray8") {
+      options.gray8 = true;
     } else if (argument == "--help") {
       std::cout
           << "Usage: depthd_sgbm_benchmark --left FILE --right FILE "
              "[--output-dir DIR] [--iterations N] [--warmup N] "
              "[--target-hz N] [--opencv-threads N] "
+             "[--algorithm sgbm|bm|census_sgm] [--sgbm-mode 3way|standard|hh4|hh] "
              "[--working-width N] [--working-height N] "
              "[--min-disparity N] [--working-disparities N] "
              "[--full-disparity-limit N] "
-             "[--disp12-max-diff N] "
-             "[--block-size N] "
+             "[--disp12-max-diff N] [--block-size N] "
              "[--uniqueness-ratio N] [--speckle-window-size N] "
-             "[--speckle-range N]\n";
+             "[--speckle-range N] [--median-filter-size 0|3|5] "
+             "[--census-epsilon N] [--census-p1 N] [--census-p2 N] "
+             "[--gray8]\n";
       std::exit(0);
     } else {
       throw std::invalid_argument("unknown argument: " + argument);
@@ -149,7 +172,8 @@ struct Options {
 [[nodiscard]] depthd::ImageView view_of(const cv::Mat& image) {
   return {image.ptr<std::uint8_t>(), static_cast<std::uint32_t>(image.cols),
           static_cast<std::uint32_t>(image.rows), image.step,
-          depthd::ImageEncoding::kBgr8};
+          image.channels() == 1 ? depthd::ImageEncoding::kGray8
+                                : depthd::ImageEncoding::kBgr8};
 }
 
 void save_outputs(const std::filesystem::path& directory, const cv::Mat& left,
@@ -218,8 +242,10 @@ void save_outputs(const std::filesystem::path& directory, const cv::Mat& left,
 int main(int argc, char** argv) {
   try {
     const Options options = parse_options(argc, argv);
-    const cv::Mat left = cv::imread(options.left.string(), cv::IMREAD_COLOR);
-    const cv::Mat right = cv::imread(options.right.string(), cv::IMREAD_COLOR);
+    const int imread_mode =
+        options.gray8 ? cv::IMREAD_GRAYSCALE : cv::IMREAD_COLOR;
+    const cv::Mat left = cv::imread(options.left.string(), imread_mode);
+    const cv::Mat right = cv::imread(options.right.string(), imread_mode);
     if (left.empty() || right.empty()) {
       throw std::runtime_error("failed to load the stereo input images");
     }
@@ -228,6 +254,20 @@ int main(int argc, char** argv) {
     }
 
     depthd::CpuSgbmConfig config;
+    if (options.algorithm == "sgbm") {
+      config.algorithm = depthd::CpuSgbmConfig::Algorithm::kSgbm;
+    } else if (options.algorithm == "bm") {
+      config.algorithm = depthd::CpuSgbmConfig::Algorithm::kBm;
+    } else if (options.algorithm == "census_sgm") {
+      config.algorithm = depthd::CpuSgbmConfig::Algorithm::kCensusSgm;
+    } else {
+      throw std::invalid_argument("--algorithm must be sgbm, bm, or census_sgm");
+    }
+    config.sgbm_mode = options.sgbm_mode;
+    config.median_filter_size = options.median_filter_size;
+    config.census_epsilon = options.census_epsilon;
+    config.census_p1 = options.census_p1;
+    config.census_p2 = options.census_p2;
     config.opencv_threads = options.opencv_threads;
     config.working_width = static_cast<std::uint32_t>(options.working_width);
     config.working_height = static_cast<std::uint32_t>(options.working_height);
@@ -338,6 +378,13 @@ int main(int argc, char** argv) {
     report << std::fixed << std::setprecision(3)
               << "{\n"
               << "  \"backend\": \"" << backend->name() << "\",\n"
+              << "  \"algorithm\": \"" << options.algorithm << "\",\n"
+              << "  \"sgbm_mode\": \"" << config.sgbm_mode << "\",\n"
+              << "  \"median_filter_size\": " << config.median_filter_size << ",\n"
+              << "  \"census_epsilon\": " << config.census_epsilon << ",\n"
+              << "  \"census_p1\": " << config.census_p1 << ",\n"
+              << "  \"census_p2\": " << config.census_p2 << ",\n"
+              << "  \"input_encoding\": \"" << (options.gray8 ? "gray8" : "bgr8") << "\",\n"
               << "  \"api\": \"legacy_full_image_compatibility\",\n"
               << "  \"disparity_derivation\": \"invalid_aware_bilinear_compatibility\",\n"
               << "  \"input_width\": " << left.cols << ",\n"

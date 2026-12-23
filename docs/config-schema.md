@@ -225,8 +225,17 @@ or `5` and defaults to `0` in existing schema-v1 documents. The shipped YAML
 selects 3-way and median 0, matching the balanced controls before any runtime
 control file is loaded.
 
-The strict `stereo.json` runtime control accepts `sgbm_mode` as `3way`,
+The strict `stereo.json` runtime control (`schema_version: 1`) accepts
+`algorithm` as `sgbm` (default), `bm`, or `census_sgm`, `sgbm_mode` as `3way`,
 `standard`, `hh4`, or `hh`, and `median_filter_size` as `0`, `3`, or `5`.
+When `algorithm` is `census_sgm` (reported in runtime health as
+`stereo_backend: "census_sgm_cpu"` and in wire metadata as
+`confidence_model: "binary_census_sgm_support_v1"`), `sgbm_mode` must be `3way`
+or `hh`, the fixed `9 x 7` Center-Symmetric Census footprint requires
+`min_disparity + search_range <= 720` at `728 x 544`, and `hh` 8-direction mode
+enforces a `64,000,000` hypothesis bound (`search_range <= 160` at `728 x 544`).
+Standalone `depthd` invocations without `--stereo-control` use the `daemon.yaml`
+`stereo.backend: cpu_sgbm` (`sgbm`) fallback.
 The mode controls how many SGBM path directions are aggregated; more paths
 reduce directional streaks at higher CPU and memory cost. The median is applied
 only to matcher-valid subpixel disparity, and the original invalid mask is

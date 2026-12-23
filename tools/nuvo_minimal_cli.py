@@ -58,7 +58,7 @@ def configure(root: Path, input_fn=input) -> dict:
     prompts = (('exposure', 'mode', 'Exposure mode (manual/auto)'),
                ('exposure', 'manual_exposure_us', 'Manual exposure, microseconds'),
                ('exposure', 'manual_analogue_gain', 'Manual analogue gain'),
-               ('stereo', 'algorithm', 'Stereo algorithm (sgbm/bm)'),
+               ('stereo', 'algorithm', 'Stereo algorithm (sgbm/bm/census_sgm)'),
                ('stereo', 'search_range', 'Disparity search range (multiple of 16)'),
                ('stereo', 'max_disparity', 'Maximum disparity'),
                ('stereo', 'block_size', 'Odd block size'),
@@ -68,6 +68,11 @@ def configure(root: Path, input_fn=input) -> dict:
         if answer:
             try: current[section][key] = json.loads(answer)
             except json.JSONDecodeError: current[section][key] = answer
+    if current['stereo'].get('algorithm') == 'census_sgm':
+        if current['stereo'].get('sgbm_mode') == 'standard':
+            current['stereo']['sgbm_mode'] = '3way'
+        elif current['stereo'].get('sgbm_mode') == 'hh4':
+            current['stereo']['sgbm_mode'] = 'hh'
     admin.validate_stereo(current['stereo'])
     admin.validate_exposure(current['exposure'])
     with admin.configuration_lock(root):

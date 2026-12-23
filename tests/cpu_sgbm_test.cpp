@@ -663,6 +663,194 @@ int main() {
     }
   }
 
+  // Verify 8-bit CS-Census SGM matcher: bit-exact SIMD vs. C++20 reference
+  // parity across eps={0,1,2}, 3way/hh, threads={1,2}, positive/negative/D=16
+  // disparities, non-multiple-of-16 grids, and padded input strides, plus
+  // runtime hot-reload, dormant-field normalization, and 64M hh memory bounds.
+  {
+    constexpr int pw = 100;  // 100 % 16 != 0 and 100 % 8 != 0 (tests scalar tails!)
+    constexpr int ph = 52;
+    cv::Mat p_left_pad(ph, pw + 17, CV_8UC1);
+    cv::Mat p_right_pad(ph, pw + 23, CV_8UC1);
+    cv::RNG prng(20261223);
+    prng.fill(p_left_pad, cv::RNG::UNIFORM, 0, 256);
+    prng.fill(p_right_pad, cv::RNG::UNIFORM, 0, 256);
+    const cv::Mat p_left = p_left_pad(cv::Rect(3, 0, pw, ph));
+    const cv::Mat p_right = p_right_pad(cv::Rect(5, 0, pw, ph));
+    p_left(cv::Rect(12, 0, pw - 12, ph))
+        .copyTo(p_right(cv::Rect(0, 0, pw - 12, ph)));
+
+    struct ParityCase {
+      int min_d;
+      int num_d;
+      const char* mode;
+      int eps;
+      int threads;
+      int uniq;
+      int lr_diff;
+    };
+    const ParityCase cases[] = {
+        {0, 16, "3way", 0, 1, 0, 1},
+        {0, 32, "3way", 1, 2, 0, 1},
+        {0, 32, "hh", 2, 2, 7, 0},
+        {8, 32, "3way", 1, 2, 5, 1},
+        {8, 32, "hh", 0, 1, 0, -1},
+        {-16, 32, "3way", 1, 2, 0, 1},
+        {-16, 32, "hh", 1, 2, 5, 1},
+    };
+    for (const auto& tc : cases) {
+      depthd::CpuSgbmConfig ccfg{};
+      ccfg.algorithm = depthd::CpuSgbmConfig::Algorithm::kCensusSgm;
+      ccfg.input_width = ccfg.working_width = static_cast<std::uint32_t>(pw);
+      ccfg.input_height = ccfg.working_height = static_cast<std::uint32_t>(ph);
+      ccfg.working_min_disparity = tc.min_d;
+      ccfg.working_disparities = tc.num_d;
+      ccfg.accepted_min_disparity_px = static_cast<float>(tc.min_d);
+      ccfg.accepted_max_disparity_px = static_cast<float>(tc.min_d + tc.num_d);
+      ccfg.sgbm_mode = tc.mode;
+      ccfg.census_epsilon = tc.eps;
+      ccfg.opencv_threads = tc.threads;
+      ccfg.uniqueness_ratio = tc.uniq;
+      ccfg.disparity_12_max_diff = tc.lr_diff;
+      ccfg.speckle_window_size = 20;
+      ccfg.speckle_range = 2;
+
+      std::vector<std::int16_t> disp_simd(static_cast<std::size_t>(pw * ph), -999);
+      std::vector<std::int16_t> disp_ref(static_cast<std::size_t>(pw * ph), -777);
+      depthd::compute_census_sgm_disparity(
+          p_left.ptr<std::uint8_t>(), p_left.step, p_right.ptr<std::uint8_t>(),
+          p_right.step, disp_simd.data(), static_cast<std::size_t>(pw), ccfg,
+          false);
+      depthd::compute_census_sgm_disparity(
+          p_left.ptr<std::uint8_t>(), p_left.step, p_right.ptr<std::uint8_t>(),
+          p_right.step, disp_ref.data(), static_cast<std::size_t>(pw), ccfg,
+          true);
+      if (disp_simd != disp_ref) {
+        return 43;
+      }
+    }
+
+    // Accuracy, backend identity, metadata_only parity, and immutability on 728x544.
+    for (const char* mode : {"3way", "hh"}) {
+      auto cfull = full;
+      cfull.control_file.clear();
+      cfull.algorithm = depthd::CpuSgbmConfig::Algorithm::kCensusSgm;
+      cfull.sgbm_mode = mode;
+      cfull.opencv_threads = 2;
+      cfull.uniqueness_ratio = 0;
+      auto c_backend = depthd::make_cpu_sgbm_native_backend(cfull);
+      auto c_meta_only = depthd::make_cpu_sgbm_metadata_backend(cfull);
+      if (c_backend->name() != "census_sgm_cpu" ||
+          c_backend->metadata().confidence_model !=
+              depthd::ConfidenceModel::kBinaryCensusSgmSupportV1 ||
+          c_backend->metadata().valid_roi.x != 131U ||
+          c_backend->metadata().valid_roi.y != 4U ||
+          c_backend->configuration_state().effective_revision !=
+              c_meta_only->configuration_state().effective_revision ||
+          c_backend->metadata().valid_roi.width !=
+              c_meta_only->metadata().valid_roi.width) {
+        return 44;
+      }
+      depthd::StereoBackendStats c_stats{};
+      c_backend->process_native(left_view, right_view, full_output, c_stats);
+      if (c_stats.searchable_valid_fraction < 0.70F ||
+          !std::isfinite(full_disparity[200U * width + 300U]) ||
+          std::abs(full_disparity[200U * width + 300U] - expected_disparity) >
+              0.5F ||
+          cv::norm(left, saved_left, cv::NORM_INF) != 0 ||
+          cv::norm(right, saved_right, cv::NORM_INF) != 0) {
+        return 45;
+      }
+    }
+
+    // Dormant census_* fields must never change SGBM or BM effective_revision.
+    {
+      auto sgbm_base = full;
+      sgbm_base.control_file.clear();
+      sgbm_base.algorithm = depthd::CpuSgbmConfig::Algorithm::kSgbm;
+      auto sgbm_alt = sgbm_base;
+      sgbm_alt.census_epsilon = 5;
+      sgbm_alt.census_p1 = 15;
+      sgbm_alt.census_p2 = 150;
+      const auto b1 = depthd::make_cpu_sgbm_metadata_backend(sgbm_base);
+      const auto b2 = depthd::make_cpu_sgbm_metadata_backend(sgbm_alt);
+      if (b1->configuration_state().effective_revision !=
+          b2->configuration_state().effective_revision) {
+        return 46;
+      }
+    }
+
+    // Bounds & hot-reload transitions: sgbm -> census_sgm (3way -> hh) -> sgbm.
+    {
+      auto bad_mode = full;
+      bad_mode.control_file.clear();
+      bad_mode.algorithm = depthd::CpuSgbmConfig::Algorithm::kCensusSgm;
+      bad_mode.sgbm_mode = "standard";
+      bool rejected = false;
+      try { (void)depthd::make_cpu_sgbm_metadata_backend(bad_mode); }
+      catch (const std::invalid_argument&) { rejected = true; }
+      if (!rejected) return 47;
+
+      auto bad_vol = full;
+      bad_vol.control_file.clear();
+      bad_vol.algorithm = depthd::CpuSgbmConfig::Algorithm::kCensusSgm;
+      bad_vol.sgbm_mode = "hh";
+      bad_vol.working_disparities = 176;
+      bad_vol.accepted_max_disparity_px = 176.0F;
+      rejected = false;
+      try { (void)depthd::make_cpu_sgbm_metadata_backend(bad_vol); }
+      catch (const std::invalid_argument&) { rejected = true; }
+      if (!rejected) return 48;
+
+      auto bad_roi = full;
+      bad_roi.control_file.clear();
+      bad_roi.algorithm = depthd::CpuSgbmConfig::Algorithm::kCensusSgm;
+      bad_roi.sgbm_mode = "3way";
+      bad_roi.working_min_disparity = 596;
+      bad_roi.working_disparities = 128;
+      bad_roi.accepted_min_disparity_px = 596.0F;
+      bad_roi.accepted_max_disparity_px = 724.0F;
+      rejected = false;
+      try { (void)depthd::make_cpu_sgbm_metadata_backend(bad_roi); }
+      catch (const std::invalid_argument&) { rejected = true; }
+      if (!rejected) return 49;
+
+      write_control("census_sgm", 128, 2);
+      std::filesystem::last_write_time(
+          control, std::filesystem::file_time_type::clock::now() +
+                       std::chrono::seconds(20));
+      selectable->refresh_configuration();
+      if (selectable->name() != "census_sgm_cpu" ||
+          !selectable->configuration_state().rejection_error.empty()) {
+        return 50;
+      }
+      const auto gen_before_dormant =
+          selectable->configuration_state().generation;
+      const auto rev_before_dormant =
+          selectable->configuration_state().effective_revision;
+      {
+        std::ifstream in(control);
+        std::string txt((std::istreambuf_iterator<char>(in)), {});
+        const auto pos = txt.find("\"block_size\":9");
+        if (pos == std::string::npos) return 51;
+        txt.replace(pos, std::string("\"block_size\":9").size(),
+                    "\"block_size\":15");
+        std::ofstream out(control, std::ios::trunc);
+        out << txt;
+      }
+      std::filesystem::last_write_time(
+          control, std::filesystem::file_time_type::clock::now() +
+                       std::chrono::seconds(25));
+      selectable->refresh_configuration();
+      if (selectable->configuration_state().generation != gen_before_dormant ||
+          selectable->configuration_state().effective_revision !=
+              rev_before_dormant ||
+          !selectable->configuration_state().rejection_error.empty()) {
+        return 52;
+      }
+    }
+  }
+
   std::filesystem::remove(control);
   return 0;
 }

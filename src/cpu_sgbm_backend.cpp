@@ -1,6 +1,7 @@
 #include "depthd/stereo_backend.hpp"
 #include "depthd/opencv_execution.hpp"
 #include "depthd/configuration_revision.hpp"
+#include "census_sgm_matcher.hpp"
 
 #include <algorithm>
 #include <array>
@@ -136,6 +137,34 @@ void validate_config(const CpuSgbmConfig& config) {
           "SGBM full hh mode volume exceeds the 40M hypothesis memory bound");
     }
   }
+  if (config.algorithm == CpuSgbmConfig::Algorithm::kCensusSgm) {
+    if (config.sgbm_mode != "3way" && config.sgbm_mode != "hh") {
+      throw std::invalid_argument(
+          "census_sgm requires sgbm_mode 3way or hh");
+    }
+    if (config.census_epsilon < 0 || config.census_epsilon > 15) {
+      throw std::invalid_argument(
+          "census_sgm epsilon must be in 0..15");
+    }
+    const int eff_p1 = config.census_p1 == 0 ? 14 : config.census_p1;
+    const int eff_p2 = config.census_p2 == 0 ? 140 : config.census_p2;
+    if (eff_p1 < 1 || eff_p1 > 255 || eff_p2 < eff_p1 || eff_p2 > 255) {
+      throw std::invalid_argument(
+          "invalid census_sgm smoothness penalties");
+    }
+    if (config.sgbm_mode == "hh") {
+      const auto pixels =
+          static_cast<std::uint64_t>(config.working_width) *
+          config.working_height;
+      const auto volume =
+          pixels * static_cast<std::uint64_t>(config.working_disparities);
+      if (pixels > 1'000'000ULL || volume > 64'000'000ULL) {
+        throw std::invalid_argument(
+            "census_sgm full hh mode exceeds the 64M hypothesis / 1M pixel "
+            "memory bound");
+      }
+    }
+  }
   const auto search_end =
       static_cast<std::int64_t>(config.working_min_disparity) +
       config.working_disparities;
@@ -143,6 +172,18 @@ void validate_config(const CpuSgbmConfig& config) {
       search_end >= static_cast<std::int64_t>(config.working_width)) {
     throw std::invalid_argument(
         "SGBM search interval leaves no non-border output region");
+  }
+  if (config.algorithm == CpuSgbmConfig::Algorithm::kCensusSgm) {
+    const cv::Rect census_roi = cv::getValidDisparityROI(
+        cv::Rect(0, 0, static_cast<int>(config.working_width),
+                 static_cast<int>(config.working_height)),
+        cv::Rect(0, 0, static_cast<int>(config.working_width),
+                 static_cast<int>(config.working_height)),
+        config.working_min_disparity, config.working_disparities, 9);
+    if (census_roi.width <= 0 || census_roi.height <= 0) {
+      throw std::invalid_argument(
+          "census_sgm search leaves no valid matcher ROI");
+    }
   }
   const auto invalid_sentinel_fixed =
       (static_cast<std::int64_t>(config.working_min_disparity) - 1) * 16;
@@ -161,17 +202,60 @@ void validate_config(const CpuSgbmConfig& config) {
   }
 }
 
+[[nodiscard]] CpuSgbmConfig normalize_effective_config(CpuSgbmConfig cfg) {
+  cfg.control_poll_interval_ms = 0U;
+  switch (cfg.algorithm) {
+    case CpuSgbmConfig::Algorithm::kSgbm:
+      cfg.bm_pre_filter_size = 0;
+      cfg.bm_texture_threshold = 0;
+      cfg.census_epsilon = 0;
+      cfg.census_p1 = 0;
+      cfg.census_p2 = 0;
+      break;
+    case CpuSgbmConfig::Algorithm::kBm:
+      cfg.sgbm_mode.clear();
+      cfg.census_epsilon = 0;
+      cfg.census_p1 = 0;
+      cfg.census_p2 = 0;
+      break;
+    case CpuSgbmConfig::Algorithm::kCensusSgm:
+      cfg.block_size = 9;
+      cfg.pre_filter_cap = 0;
+      cfg.bm_pre_filter_size = 0;
+      cfg.bm_texture_threshold = 0;
+      cfg.census_p1 = cfg.census_p1 == 0 ? 14 : cfg.census_p1;
+      cfg.census_p2 = cfg.census_p2 == 0 ? 140 : cfg.census_p2;
+      break;
+  }
+  return cfg;
+}
+
+[[nodiscard]] CensusSgmParameters make_census_parameters(
+    const CpuSgbmConfig& config, const bool force_scalar_reference = false) {
+  const int eff_p1 = config.census_p1 == 0 ? 14 : config.census_p1;
+  const int eff_p2 = config.census_p2 == 0 ? 140 : config.census_p2;
+  CensusSgmParameters params{};
+  params.width = config.working_width;
+  params.height = config.working_height;
+  params.min_disparity = config.working_min_disparity;
+  params.num_disparities = config.working_disparities;
+  params.eight_way = (config.sgbm_mode == "hh");
+  params.census_epsilon = config.census_epsilon;
+  params.p1 = static_cast<std::uint8_t>(eff_p1);
+  params.p2 = static_cast<std::uint8_t>(eff_p2);
+  params.uniqueness_ratio = config.uniqueness_ratio;
+  params.disparity_12_max_diff = config.disparity_12_max_diff;
+  params.speckle_window_size = config.speckle_window_size;
+  params.speckle_range = config.speckle_range;
+  params.num_threads = config.opencv_threads;
+  params.force_scalar_reference = force_scalar_reference;
+  return params;
+}
+
 [[nodiscard]] bool same_effective_configuration(CpuSgbmConfig left,
                                                   CpuSgbmConfig right) {
-  left.control_poll_interval_ms = right.control_poll_interval_ms = 0U;
-  if (left.algorithm != right.algorithm) return false;
-  if (left.algorithm == CpuSgbmConfig::Algorithm::kSgbm) {
-    left.bm_pre_filter_size = right.bm_pre_filter_size = 0;
-    left.bm_texture_threshold = right.bm_texture_threshold = 0;
-  } else {
-    left.sgbm_mode.clear(); right.sgbm_mode.clear();
-  }
-  return left == right;
+  return normalize_effective_config(std::move(left)) ==
+         normalize_effective_config(std::move(right));
 }
 
 [[nodiscard]] CpuSgbmConfig load_control_file(
@@ -243,6 +327,8 @@ void validate_config(const CpuSgbmConfig& config) {
     updated.algorithm = CpuSgbmConfig::Algorithm::kSgbm;
   } else if (algorithm == "bm") {
     updated.algorithm = CpuSgbmConfig::Algorithm::kBm;
+  } else if (algorithm == "census_sgm") {
+    updated.algorithm = CpuSgbmConfig::Algorithm::kCensusSgm;
   } else {
     throw std::invalid_argument("unknown stereo algorithm");
   }
@@ -1113,16 +1199,18 @@ class CpuSgbmBackend final : public NativeDisparityBackend {
         }
         const auto previous = config_;
         const auto previous_metadata = metadata_;
-        const auto previous_matcher = matcher_;
         config_ = std::move(updated);
         try {
           rebuild_matcher();
         } catch (...) {
           config_ = previous;
           metadata_ = previous_metadata;
-          matcher_ = previous_matcher;
-          const auto execution = opencv_execution::configuration_guard();
-          if (!metadata_only_) cv::setNumThreads(previous.opencv_threads);
+          try {
+            rebuild_matcher();
+          } catch (...) {
+            const auto execution = opencv_execution::configuration_guard();
+            if (!metadata_only_) cv::setNumThreads(previous.opencv_threads);
+          }
           throw;
         }
         ++configuration_state_.generation;
@@ -1145,25 +1233,40 @@ class CpuSgbmBackend final : public NativeDisparityBackend {
 
  private:
   void update_effective_revision() {
+    const CpuSgbmConfig effective =
+        config_.algorithm == CpuSgbmConfig::Algorithm::kCensusSgm
+            ? normalize_effective_config(config_)
+            : config_;
     std::ostringstream value;
     value.imbue(std::locale::classic());
     value << std::setprecision(std::numeric_limits<float>::max_digits10)
-          << static_cast<int>(config_.algorithm) << ':' << config_.input_width << ':'
-          << config_.input_height << ':' << config_.working_width << ':' << config_.working_height << ':'
-          << config_.working_min_disparity << ':' << config_.accepted_min_disparity_px << ':'
-          << config_.accepted_max_disparity_px << ':' << config_.working_disparities << ':'
-          << config_.block_size << ':' << config_.sgbm_mode << ':' << config_.uniqueness_ratio << ':'
-          << config_.speckle_window_size << ':' << config_.speckle_range << ':'
-          << config_.disparity_12_max_diff << ':' << config_.pre_filter_cap << ':'
-          << config_.bm_pre_filter_size << ':' << config_.bm_texture_threshold << ':'
-          << config_.specular_threshold << ':' << config_.median_filter_size << ':' << config_.opencv_threads;
+          << static_cast<int>(effective.algorithm) << ':' << effective.input_width << ':'
+          << effective.input_height << ':' << effective.working_width << ':' << effective.working_height << ':'
+          << effective.working_min_disparity << ':' << effective.accepted_min_disparity_px << ':'
+          << effective.accepted_max_disparity_px << ':' << effective.working_disparities << ':'
+          << effective.block_size << ':' << effective.sgbm_mode << ':' << effective.uniqueness_ratio << ':'
+          << effective.speckle_window_size << ':' << effective.speckle_range << ':'
+          << effective.disparity_12_max_diff << ':' << effective.pre_filter_cap << ':'
+          << effective.bm_pre_filter_size << ':' << effective.bm_texture_threshold << ':'
+          << effective.specular_threshold << ':' << effective.median_filter_size << ':' << effective.opencv_threads;
+    if (effective.algorithm == CpuSgbmConfig::Algorithm::kCensusSgm) {
+      value << ':' << effective.census_epsilon << ':' << effective.census_p1
+            << ':' << effective.census_p2;
+    }
     configuration_state_.effective_revision = revision::sha256_hex(value.str());
   }
 
  public:
   [[nodiscard]] std::string_view name() const noexcept override {
-    return config_.algorithm == CpuSgbmConfig::Algorithm::kBm
-               ? "opencv_bm_cpu" : "opencv_sgbm_cpu";
+    switch (config_.algorithm) {
+      case CpuSgbmConfig::Algorithm::kBm:
+        return "opencv_bm_cpu";
+      case CpuSgbmConfig::Algorithm::kCensusSgm:
+        return "census_sgm_cpu";
+      case CpuSgbmConfig::Algorithm::kSgbm:
+        break;
+    }
+    return "opencv_sgbm_cpu";
   }
 
   [[nodiscard]] DisparityMetadata metadata() const noexcept override {
@@ -1173,37 +1276,62 @@ class CpuSgbmBackend final : public NativeDisparityBackend {
  private:
   void rebuild_matcher() {
     const auto execution = opencv_execution::configuration_guard();
-    if (!metadata_only_) cv::setNumThreads(config_.opencv_threads);
-    metadata_.grid = native_grid_;
+    const int effective_block_size =
+        config_.algorithm == CpuSgbmConfig::Algorithm::kCensusSgm
+            ? 9
+            : config_.block_size;
+    DisparityMetadata next_metadata{};
+    next_metadata.grid = native_grid_;
     const cv::Rect matcher_roi = cv::getValidDisparityROI(
         cv::Rect(0, 0, static_cast<int>(config_.working_width),
                  static_cast<int>(config_.working_height)),
         cv::Rect(0, 0, static_cast<int>(config_.working_width),
                  static_cast<int>(config_.working_height)),
         config_.working_min_disparity, config_.working_disparities,
-        config_.block_size);
+        effective_block_size);
     if (matcher_roi.width <= 0 || matcher_roi.height <= 0) {
       throw std::invalid_argument("SGBM search has no valid matcher ROI");
     }
-    metadata_.valid_roi = {
+    next_metadata.valid_roi = {
         static_cast<std::uint32_t>(matcher_roi.x),
         static_cast<std::uint32_t>(matcher_roi.y),
         static_cast<std::uint32_t>(matcher_roi.width),
         static_cast<std::uint32_t>(matcher_roi.height)};
-    metadata_.accepted_min_disparity_px =
+    next_metadata.accepted_min_disparity_px =
         config_.accepted_min_disparity_px;
-    metadata_.accepted_max_disparity_px =
+    next_metadata.accepted_max_disparity_px =
         config_.accepted_max_disparity_px;
-    metadata_.algorithmic_quantization_px = 1.0F / 16.0F;
-    metadata_.confidence_model =
-        config_.algorithm == CpuSgbmConfig::Algorithm::kBm
-            ? ConfidenceModel::kBinaryBmSupportV1
-            : ConfidenceModel::kBinarySgbmSupportV1;
-    metadata_.derivation = DisparityDerivation::kNativeMatcherGrid;
-    validate(metadata_);
-    if (metadata_only_) return;
+    next_metadata.algorithmic_quantization_px = 1.0F / 16.0F;
+    switch (config_.algorithm) {
+      case CpuSgbmConfig::Algorithm::kBm:
+        next_metadata.confidence_model = ConfidenceModel::kBinaryBmSupportV1;
+        break;
+      case CpuSgbmConfig::Algorithm::kCensusSgm:
+        next_metadata.confidence_model =
+            ConfidenceModel::kBinaryCensusSgmSupportV1;
+        break;
+      case CpuSgbmConfig::Algorithm::kSgbm:
+        next_metadata.confidence_model = ConfidenceModel::kBinarySgbmSupportV1;
+        break;
+    }
+    next_metadata.derivation = DisparityDerivation::kNativeMatcherGrid;
+    validate(next_metadata);
+    metadata_ = next_metadata;
+    if (!metadata_only_) cv::setNumThreads(config_.opencv_threads);
+    if (metadata_only_) {
+      matcher_.release();
+      census_matcher_.reset();
+      return;
+    }
 
-    if (config_.algorithm == CpuSgbmConfig::Algorithm::kBm) {
+    if (config_.algorithm == CpuSgbmConfig::Algorithm::kCensusSgm) {
+      matcher_.release();
+      if (!census_matcher_) {
+        census_matcher_ = std::make_unique<CensusSgmMatcher>();
+      }
+      census_matcher_->configure(make_census_parameters(config_));
+    } else if (config_.algorithm == CpuSgbmConfig::Algorithm::kBm) {
+      census_matcher_.reset();
       auto bm = cv::StereoBM::create(config_.working_disparities,
                                       config_.block_size);
       bm->setMinDisparity(config_.working_min_disparity);
@@ -1216,6 +1344,7 @@ class CpuSgbmBackend final : public NativeDisparityBackend {
       bm->setDisp12MaxDiff(config_.disparity_12_max_diff);
       matcher_ = bm;
     } else {
+      census_matcher_.reset();
       const int window_area = config_.block_size * config_.block_size;
       const auto mode =
           config_.sgbm_mode == "standard"
@@ -1347,7 +1476,13 @@ class CpuSgbmBackend final : public NativeDisparityBackend {
     const auto right_input = prepare_working(right, right_gray_, right_working_, size);
     stages.preprocessed = Clock::now();
 
-    matcher_->compute(left_match_input_, right_input, disparity_fixed_);
+    if (config_.algorithm == CpuSgbmConfig::Algorithm::kCensusSgm) {
+      disparity_fixed_.create(size, CV_16SC1);
+      census_matcher_->compute(left_match_input_, right_input,
+                               disparity_fixed_);
+    } else {
+      matcher_->compute(left_match_input_, right_input, disparity_fixed_);
+    }
     stages.matched = Clock::now();
     return stages;
   }
@@ -1423,6 +1558,7 @@ class CpuSgbmBackend final : public NativeDisparityBackend {
   PixelGrid native_grid_{};
   DisparityMetadata metadata_{};
   cv::Ptr<cv::StereoMatcher> matcher_;
+  std::unique_ptr<CensusSgmMatcher> census_matcher_;
   cv::Mat left_gray_;
   cv::Mat right_gray_;
   cv::Mat left_working_;
@@ -1435,6 +1571,39 @@ class CpuSgbmBackend final : public NativeDisparityBackend {
 };
 
 }  // namespace
+
+void compute_census_sgm_disparity(
+    const std::uint8_t* const left, const std::size_t left_stride_bytes,
+    const std::uint8_t* const right, const std::size_t right_stride_bytes,
+    std::int16_t* const disparity_fixed,
+    const std::size_t disparity_stride_elements, const CpuSgbmConfig& config,
+    const bool force_scalar_reference) {
+  CpuSgbmConfig census_cfg = config;
+  census_cfg.algorithm = CpuSgbmConfig::Algorithm::kCensusSgm;
+  validate_config(census_cfg);
+  if (left == nullptr || right == nullptr || disparity_fixed == nullptr ||
+      left_stride_bytes < census_cfg.working_width ||
+      right_stride_bytes < census_cfg.working_width ||
+      disparity_stride_elements < census_cfg.working_width) {
+    throw std::invalid_argument("invalid census_sgm buffer pointers or strides");
+  }
+  const int w = static_cast<int>(census_cfg.working_width);
+  const int h = static_cast<int>(census_cfg.working_height);
+  const cv::Mat left_mat(h, w, CV_8UC1, const_cast<std::uint8_t*>(left),
+                         left_stride_bytes);
+  const cv::Mat right_mat(h, w, CV_8UC1, const_cast<std::uint8_t*>(right),
+                          right_stride_bytes);
+  cv::Mat out_mat;
+  CensusSgmMatcher matcher;
+  matcher.configure(make_census_parameters(census_cfg, force_scalar_reference));
+  matcher.compute(left_mat, right_mat, out_mat);
+  for (int y = 0; y < h; ++y) {
+    std::memcpy(
+        disparity_fixed + static_cast<std::size_t>(y) * disparity_stride_elements,
+        out_mat.ptr<std::int16_t>(y),
+        static_cast<std::size_t>(w) * sizeof(std::int16_t));
+  }
+}
 
 void filter_disparity_median_invalid_ignoring(
     const std::int16_t* const source, const std::size_t source_stride_elements,

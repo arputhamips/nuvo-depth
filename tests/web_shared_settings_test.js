@@ -10,6 +10,13 @@ for(const kind of ['exposure','algorithm','encoding']){
 }
 assert(D.validate('algorithm',{...configs.algorithm,opencv_threads:'2'}).has('algorithmThreads'));
 assert(D.validate('algorithm',{...configs.algorithm,search_range:64,max_disparity:128}).has('maxDisparity'));
+assert.equal(D.validate('algorithm',{...configs.algorithm,algorithm:'census_sgm',sgbm_mode:'3way',search_range:128,max_disparity:128}).size,0);
+assert.equal(D.validate('algorithm',{...configs.algorithm,algorithm:'census_sgm',sgbm_mode:'hh',search_range:128,max_disparity:128}).size,0);
+assert(D.validate('algorithm',{...configs.algorithm,algorithm:'census_sgm',sgbm_mode:'standard'}).has('sgbmMode'));
+assert(D.validate('algorithm',{...configs.algorithm,algorithm:'census_sgm',sgbm_mode:'hh4'}).has('sgbmMode'));
+assert(D.validate('algorithm',{...configs.algorithm,algorithm:'census_sgm',sgbm_mode:'hh',search_range:176,max_disparity:176}).has('searchRange'));
+assert(D.validate('algorithm',{...configs.algorithm,algorithm:'sgbm',sgbm_mode:'hh',search_range:128,max_disparity:128}).has('searchRange'));
+assert(D.validate('algorithm',{...configs.algorithm,algorithm:'census_sgm',min_disparity:500,search_range:224,max_disparity:724}).has('searchRange'));
 assert(D.validate('exposure',configs.exposure,{safeExposureUs:4000}).has('manualExposure'));
 assert(D.validate('encoding',{...configs.encoding,mode:''}).has('streamRawEnabled'));
 assert(D.validate('encoding',{...configs.encoding,width:320,height:0}).has('streamWidth'));

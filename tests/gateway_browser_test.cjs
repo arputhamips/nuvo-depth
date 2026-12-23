@@ -179,6 +179,15 @@ const update=value=>fs.writeFileSync(local(manifest.control_file),JSON.stringify
     await page.locator('#algorithmForm').evaluate(form=>form.requestSubmit());
     await page.waitForFunction(()=>document.querySelector('#algorithmError').textContent.length>0);
     assert.equal(await page.inputValue('#blockSize'),'7');
+    await page.locator('#algorithmReset').click();
+    await page.locator('#blockSize').fill('6');
+    await page.locator('#sgbmMode').selectOption('standard');
+    await page.locator('#algorithmType').selectOption('census_sgm');
+    assert.equal(await page.inputValue('#sgbmMode'),'3way','census_sgm coerces standard path mode to 3way');
+    assert.equal(await page.isDisabled('#blockSize'),true,'census_sgm disables dormant blockSize control');
+    assert.notEqual(await page.inputValue('#blockSize'),'6','census_sgm restores invalid hidden blockSize to valid baseline');
+    await page.locator('#algorithmReset').click();
+    checks.push('census_sgm mode coercion and dormant field recovery');
     update({state:'preview_enabled',run:3,gateway_restart:1});
     await page.waitForTimeout(1000);await page.reload();await page.waitForFunction(()=>document.querySelector('#connection').textContent==='Live');
     for(const width of [320,390])for(const theme of ['light','dark']){

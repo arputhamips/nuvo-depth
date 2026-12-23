@@ -92,6 +92,17 @@ int main(const int argc, char** argv) {
   assert(geometry_json.find("\"capture\":{\"sensor_delta_ns\":20") != std::string::npos);
   assert(geometry_json.find("\"reported_exposure_time_us\":7000") != std::string::npos);
   assert(geometry_message.payload == message.payload);
+  {
+    auto census_frame = frame();
+    census_frame.metadata.disparity.confidence_model =
+        depthd::ConfidenceModel::kBinaryCensusSgmSupportV1;
+    const auto census_msg = depthd::wire::make_frame_set_message(census_frame);
+    const std::string census_json(
+        reinterpret_cast<const char*>(census_msg.metadata.data()),
+        census_msg.metadata.size());
+    assert(census_json.find("\"confidence_model\":\"binary_census_sgm_support_v1\"") !=
+           std::string::npos);
+  }
   if (argc == 2) {
     // Export a physically consistent modern frame for the canonical SDK test;
     // the serializer assertions above deliberately exercise arbitrary samples.
