@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [v0.2.0-beta.3] - 2026-12-23
+
+### Added
+
+- Add an opt-in 8-bit ARM64 NEON 3-way L2-resident CS-Census SGM stereo matcher (`census_sgm`) with two-level vectorized uniqueness checks and overlapped stripe warm-up.
+- Add the non-default `optimized_10hz` matcher profile alongside `nuvoctl profile` (`list`, `show`, `set`) and `--depth-profile` on `install-nuvo-depth-minimal.sh` for co-hosted Raspberry Pi 5 robot workloads.
+- Add dynamic subscription updates (`set_demand`) and verified sealed local-socket frame decoding (`measurements_verified`) in the C++20 client SDK, plus `.nvr.gz` compressed recording support in the Python SDK.
+
+### Changed
+
+- Replace per-frame capture heap allocations with a fixed `CaptureLease` slot pool, persistent DMA mappings, fused L1 disparity-to-depth lookup tables, and 8-wide NEON invalid-ignoring `3x3` and `5x5` median filters.
+- Encode unrectified camera previews directly from planar YUV420, bound local frame-server wire caching to 24 MiB, and unify JSON configuration parsing on `nlohmann_json`.
+
+### Fixed
+
+- Enforce universal `cv::getValidDisparityROI` border invalidation across all stereo matchers and remove sentinel-bleeding internal disparity blurs.
+- Self-heal legacy calibration transaction journal ownership and permissions on startup while preserving existing validated per-unit calibration bundles across upgrades.
+- Harden gateway socket `accept4` error handling, preserve forward-predicted EMA history across knee-safe stereo auto-exposure steps, and remove unused GPU rectification and in-process IPC code.
+
 ## [v0.2.0-beta.2] - 2026-12-21
 
 ### Added
