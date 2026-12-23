@@ -8,8 +8,10 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
+#include <vector>
 
-#include <yaml-cpp/yaml.h>
+#include <nlohmann/json.hpp>
 
 namespace depthd::exposure {
 namespace {
@@ -21,19 +23,87 @@ constexpr double kAbsoluteMaximumGain = 3.0;
 constexpr std::uint32_t kConfirmationObservations = 3U;
 constexpr double kMaximumStepEv = 0.2;
 
-template <class Value>
-[[nodiscard]] Value required(const YAML::Node& root, const char* key) {
-  const auto node = root[key];
-  if (!node || !node.IsScalar()) {
+[[nodiscard]] nlohmann::json parse_strict_json(const std::string_view document,
+                                               const char* label) {
+  std::vector<std::unordered_set<std::string>> key_stack;
+  auto callback = [&](int, nlohmann::json::parse_event_t event,
+                      nlohmann::json& parsed) {
+    if (event == nlohmann::json::parse_event_t::object_start) {
+      key_stack.emplace_back();
+    } else if (event == nlohmann::json::parse_event_t::object_end) {
+      if (!key_stack.empty()) key_stack.pop_back();
+    } else if (event == nlohmann::json::parse_event_t::key) {
+      if (!key_stack.empty() &&
+          !key_stack.back().insert(parsed.get<std::string>()).second) {
+        throw std::invalid_argument(std::string("duplicate ") + label +
+                                    " JSON key");
+      }
+    }
+    return true;
+  };
+  try {
+    return nlohmann::json::parse(document.begin(), document.end(), callback,
+                                 true, false);
+  } catch (const nlohmann::json::exception& error) {
+    throw std::invalid_argument(std::string("invalid ") + label +
+                                " JSON: " + error.what());
+  }
+}
+
+[[nodiscard]] std::uint32_t required_u32(const nlohmann::json& root,
+                                         const char* key) {
+  const auto it = root.find(key);
+  if (it == root.end() || it->is_null()) {
     throw std::invalid_argument(std::string("exposure.") + key +
                                 " is required");
   }
-  try {
-    return node.as<Value>();
-  } catch (const YAML::Exception&) {
+  if (!it->is_number_integer()) {
     throw std::invalid_argument(std::string("exposure.") + key +
                                 " has the wrong type");
   }
+  if (it->is_number_unsigned()) {
+    const auto v = it->get<std::uint64_t>();
+    if (v > std::numeric_limits<std::uint32_t>::max()) {
+      throw std::invalid_argument(std::string("exposure.") + key +
+                                  " has the wrong type");
+    }
+    return static_cast<std::uint32_t>(v);
+  }
+  const auto v = it->get<std::int64_t>();
+  if (v < 0 || v > static_cast<std::int64_t>(
+                       std::numeric_limits<std::uint32_t>::max())) {
+    throw std::invalid_argument(std::string("exposure.") + key +
+                                " has the wrong type");
+  }
+  return static_cast<std::uint32_t>(v);
+}
+
+[[nodiscard]] double required_double(const nlohmann::json& root,
+                                     const char* key) {
+  const auto it = root.find(key);
+  if (it == root.end() || it->is_null()) {
+    throw std::invalid_argument(std::string("exposure.") + key +
+                                " is required");
+  }
+  if (!it->is_number()) {
+    throw std::invalid_argument(std::string("exposure.") + key +
+                                " has the wrong type");
+  }
+  return it->get<double>();
+}
+
+[[nodiscard]] std::string required_string(const nlohmann::json& root,
+                                          const char* key) {
+  const auto it = root.find(key);
+  if (it == root.end() || it->is_null()) {
+    throw std::invalid_argument(std::string("exposure.") + key +
+                                " is required");
+  }
+  if (!it->is_string()) {
+    throw std::invalid_argument(std::string("exposure.") + key +
+                                " has the wrong type");
+  }
+  return it->get<std::string>();
 }
 
 [[nodiscard]] Mode parse_mode(const std::string_view value) {
@@ -190,14 +260,8 @@ void validate(const Configuration& value) {
 }
 
 Configuration parse_configuration(const std::string_view document) {
-  YAML::Node root;
-  try {
-    root = YAML::Load(std::string(document));
-  } catch (const YAML::Exception& error) {
-    throw std::invalid_argument(std::string("invalid exposure JSON: ") +
-                                error.what());
-  }
-  if (!root.IsMap()) {
+  const auto root = parse_strict_json(document, "exposure");
+  if (!root.is_object()) {
     throw std::invalid_argument("exposure configuration must be an object");
   }
   constexpr std::array<std::string_view, 15> keys{
@@ -211,36 +275,32 @@ Configuration parse_configuration(const std::string_view document) {
     throw std::invalid_argument(
         "exposure configuration fields are incomplete or unknown");
   }
-  for (const auto& entry : root) {
-    const auto key = entry.first.as<std::string>();
+  for (const auto& [key, _] : root.items()) {
     if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
       throw std::invalid_argument("unknown exposure field: " + key);
     }
   }
   Configuration result;
-  result.schema_version = required<std::uint32_t>(root, "schema_version");
-  result.mode = parse_mode(required<std::string>(root, "mode"));
-  result.manual_exposure_us =
-      required<std::uint32_t>(root, "manual_exposure_us");
+  result.schema_version = required_u32(root, "schema_version");
+  result.mode = parse_mode(required_string(root, "mode"));
+  result.manual_exposure_us = required_u32(root, "manual_exposure_us");
   result.manual_analogue_gain =
-      required<double>(root, "manual_analogue_gain");
-  result.red_gain = required<double>(root, "red_gain");
-  result.blue_gain = required<double>(root, "blue_gain");
-  result.auto_target_median = required<double>(root, "auto_target_median");
-  result.auto_min_median = required<double>(root, "auto_min_median");
-  result.auto_max_median = required<double>(root, "auto_max_median");
-  result.auto_min_exposure_us =
-      required<std::uint32_t>(root, "auto_min_exposure_us");
-  result.auto_max_exposure_us =
-      required<std::uint32_t>(root, "auto_max_exposure_us");
+      required_double(root, "manual_analogue_gain");
+  result.red_gain = required_double(root, "red_gain");
+  result.blue_gain = required_double(root, "blue_gain");
+  result.auto_target_median = required_double(root, "auto_target_median");
+  result.auto_min_median = required_double(root, "auto_min_median");
+  result.auto_max_median = required_double(root, "auto_max_median");
+  result.auto_min_exposure_us = required_u32(root, "auto_min_exposure_us");
+  result.auto_max_exposure_us = required_u32(root, "auto_max_exposure_us");
   result.auto_min_analogue_gain =
-      required<double>(root, "auto_min_analogue_gain");
+      required_double(root, "auto_min_analogue_gain");
   result.auto_max_analogue_gain =
-      required<double>(root, "auto_max_analogue_gain");
+      required_double(root, "auto_max_analogue_gain");
   result.auto_update_interval_frames =
-      required<std::uint32_t>(root, "auto_update_interval_frames");
+      required_u32(root, "auto_update_interval_frames");
   result.auto_settle_frames_after_update =
-      required<std::uint32_t>(root, "auto_settle_frames_after_update");
+      required_u32(root, "auto_settle_frames_after_update");
   validate(result);
   return result;
 }

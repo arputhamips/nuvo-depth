@@ -92,15 +92,22 @@ def _session_base_budget(configuration: dict) -> int:
 
 class CalibrationStore(_SharedCalibrationStore):
     def recover_before_start(self):
-        recovered=super().recover_before_start()
-        if recovered:
-            for directory in (self.root / "calibration-sessions").glob("*"):
+        journal_recovered = bool(super().recover_before_start())
+        sessions_recovered = False
+        sessions_dir = self.root / "calibration-sessions"
+        if sessions_dir.is_dir():
+            for directory in sessions_dir.glob("*"):
                 if SESSION_ID.fullmatch(directory.name) and directory.is_dir():
                     try:
                         with try_lock(directory / ".operation.lock") as acquired:
-                            if acquired: _recover_session(directory)
-                    except FileNotFoundError: pass
-        return recovered
+                            if acquired:
+                                before = _session_status(directory).get("state")
+                                if before in BUSY_SESSION_STATES:
+                                    _recover_session(directory)
+                                    sessions_recovered = True
+                    except FileNotFoundError:
+                        pass
+        return journal_recovered or sessions_recovered
 
 
 def matrix_yaml(name: str, matrix) -> dict:

@@ -127,17 +127,29 @@ int main() {
     }
   }
 
-  auto backend = depthd::make_cpu_sgbm_backend(config);
+  auto full_native_config = config;
+  full_native_config.working_width = width;
+  full_native_config.working_height = height;
+  full_native_config.working_min_disparity = 16;
+  full_native_config.working_disparities = 128;
+  full_native_config.accepted_min_disparity_px = 16.0F;
+  full_native_config.accepted_max_disparity_px = 128.0F;
+  auto backend = depthd::make_cpu_sgbm_native_backend(full_native_config);
   if (backend->name() != std::string_view("opencv_sgbm_cpu")) {
     return 7;
   }
 
   std::vector<float> disparity(static_cast<std::size_t>(width * height),
                                std::numeric_limits<float>::quiet_NaN());
-  const depthd::MutableDisparityView output{disparity.data(), width, height,
-                                            width};
+  std::vector<std::uint8_t> disp_confidence(disparity.size());
+  std::vector<std::uint8_t> disp_validity(disparity.size());
+  const auto full_grid = backend->metadata().grid;
+  const depthd::MutableDisparityProductsView output{
+      {disparity.data(), full_grid, width},
+      {disp_confidence.data(), full_grid, width},
+      {disp_validity.data(), full_grid, width}};
   depthd::StereoBackendStats stats;
-  backend->process(left_view, right_view, output, stats);
+  backend->process_native(left_view, right_view, output, stats);
 
   std::vector<float> central;
   for (int y = 80; y < height - 80; ++y) {
@@ -366,13 +378,9 @@ int main() {
         {disparity.data(), grid, grid.width}, {confidence.data(), grid, grid.width}, {validity.data(), grid, grid.width}};
     mixed->process_native(left_view,right_view,output,bm_stats);
     const auto baseline = disparity; const auto baseline_validity = validity;
-    auto* compatible = dynamic_cast<depthd::StereoBackend*>(mixed.get());
-    if (!compatible) return 27;
     const depthd::ImageView color_l{color_left.data,width,height,color_left.step,depthd::ImageEncoding::kBgr8};
     const depthd::ImageView color_r{color_right.data,width,height,color_right.step,depthd::ImageEncoding::kBgr8};
     mixed->process_native(color_l,color_r,output,bm_stats);
-    std::vector<float> legacy(width * height);
-    compatible->process(color_l,color_r,{legacy.data(),width,height,width},bm_stats);
     mixed->process_native(left_view,right_view,output,bm_stats);
     if (validity != baseline_validity) return 28;
     for (std::size_t index = 0; index < disparity.size(); ++index)

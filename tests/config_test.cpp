@@ -201,8 +201,8 @@ int main() {
     return fail(18, "inconsistent disparity range was accepted");
   }
   if (!expect_validation(
-          replace_once(active_yaml, "metering_roi: [160, 96, 728, 420]",
-                       "metering_roi: [160, 96, 729, 420]"),
+          replace_once(active_yaml, "metering_roi: [146, 108, 582, 436]",
+                       "metering_roi: [146, 108, 729, 436]"),
           "capture.auto_exposure.metering_roi")) {
     return fail(19, "out-of-bounds metering ROI was accepted");
   }
@@ -260,32 +260,77 @@ int main() {
   if (depthd::config::load(without_median.path()).effective.stereo.median_filter_size != 0U) {
     return fail(28, "legacy schema-v1 smoothing default changed");
   }
-  // Frozen schema-v1 seeds stay loadable, while retired settings no longer
-  // affect native behavior or its effective configuration identity.
-  auto reduced_yaml = active_yaml;
-  for (const auto key : {"disparity_topic", "compressed_image_topic",
-                         "left_camera_info_topic", "diagnostics_topic",
-                         "obstacle_cloud_enabled", "obstacle_cloud_topic",
-                         "result_ring_path", "result_ring_slots",
-                         "result_ring_left_mono_enabled"}) {
-    const auto line = reduced_yaml.find(std::string("  ") + key + ":");
-    if (line == std::string::npos) return fail(29, "missing compatibility test key");
-    const auto end = reduced_yaml.find('\n', line);
-    reduced_yaml.erase(line, end - line + 1U);
+  // Experimental and half-resolution benchmark profiles must also validate cleanly.
+  if (depthd::config::load(
+          source_dir / "config/nuvo_pi5_depth_100mm_halfres_benchmark.yaml")
+              .effective.stereo.working_width != 364U ||
+      depthd::config::load(
+          source_dir / "config/nuvo_pi5_depth_100mm_60hz_experimental.yaml")
+              .effective.capture.target_hz != 60.0) {
+    return fail(29, "checked-in benchmark/experimental profiles failed to load");
   }
-  const TemporaryConfig reduced(reduced_yaml);
-  const TemporaryConfig ignored(replace_once(
-      replace_once(active_yaml, "result_ring_slots: 4", "result_ring_slots: 0"),
-      "disparity_topic: /camera/front/disparity", "disparity_topic: retired"));
-  if (depthd::config::load(reduced.path()).configuration_sha256 != loaded.configuration_sha256 ||
-      depthd::config::load(ignored.path()).configuration_sha256 != loaded.configuration_sha256 ||
+
+  // Legacy field daemon.yaml files carrying retired schema-v1 keys or
+  // deprecated egl_gl_dmabuf rectification normalize to the exact same
+  // effective configuration digest without failing startup.
+  auto legacy_field_yaml = active_yaml;
+  legacy_field_yaml = replace_once(
+      legacy_field_yaml, "  main_pixel_format: YUV420\n",
+      "  stream_profile: isp_luma_rgb_left\n"
+      "  main_pixel_format: YUV420\n"
+      "  depth_plane: Y\n"
+      "  left_color_stream: lores\n"
+      "  left_color_pixel_format: RGB888\n"
+      "  left_color_memory_order: BGR\n"
+      "  right_color_stream_enabled: false\n"
+      "  handoff: async_latest_pair\n"
+      "  zero_copy_camera_input: true\n");
+  legacy_field_yaml = replace_once(
+      legacy_field_yaml, "    driver_mode: external_xtrig\n",
+      "    driver_mode: external_xtrig\n"
+      "    requires_always_on_overlay: true\n");
+  legacy_field_yaml = replace_once(
+      legacy_field_yaml,
+      "  backend: cpu_opencv\n"
+      "  fallback_backend: cpu_opencv\n"
+      "  allow_fallback: false\n",
+      "  backend: cpu_opencv\n"
+      "  fallback_backend: egl_gl_dmabuf\n"
+      "  allow_fallback: true\n"
+      "  map_format: fixed_point\n"
+      "  depth_preprocessing: isp_luma_before_rectification\n"
+      "  color_rectification: on_preview_schedule\n");
+  legacy_field_yaml = replace_once(
+      legacy_field_yaml, "outputs:\n",
+      "outputs:\n"
+      "  disparity_hz: 10\n"
+      "  disparity_topic: /camera/front/disparity\n"
+      "  metric_depth_enabled: false\n"
+      "  compressed_image_topic: /camera/front/left/image_rect/compressed\n"
+      "  left_camera_info_topic: /camera/front/left/camera_info\n"
+      "  diagnostics_topic: /camera/front/depthd/diagnostics\n"
+      "  obstacle_cloud_enabled: false\n"
+      "  obstacle_cloud_topic: /camera/front/obstacles\n"
+      "  result_ring_path: /run/depthd/results.ring\n"
+      "  result_ring_slots: 4\n"
+      "  result_ring_left_mono_enabled: false\n");
+  const TemporaryConfig legacy_field(legacy_field_yaml);
+  const auto loaded_legacy = depthd::config::load(legacy_field.path());
+  if (loaded_legacy.configuration_sha256 != loaded.configuration_sha256 ||
+      loaded_legacy.warnings.empty() ||
+      loaded_legacy.warnings.front().path != "rig.calibration_status" ||
+      loaded_legacy.warnings.size() <= loaded.warnings.size() ||
       first_dump.find("legacy_ros_adapter") != std::string::npos ||
       first_dump.find("result_ring") != std::string::npos ||
-      first_dump.find("obstacle_cloud") != std::string::npos) {
+      first_dump.find("obstacle_cloud") != std::string::npos ||
+      first_dump.find("stream_profile") != std::string::npos ||
+      first_dump.find("disparity_hz") != std::string::npos) {
     return fail(30, "retired adapter settings leaked into the native configuration");
   }
-  if (!expect_validation(replace_once(active_yaml, "result_ring_slots:", "result_ring_slotz:"),
-                         "outputs.result_ring_slotz")) {
+  if (!expect_validation(
+          replace_once(legacy_field_yaml, "result_ring_slots:",
+                       "result_ring_slotz:"),
+          "outputs.result_ring_slotz")) {
     return fail(31, "unknown output keys must still fail closed");
   }
   return 0;

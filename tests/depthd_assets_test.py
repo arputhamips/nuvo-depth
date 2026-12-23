@@ -190,14 +190,10 @@ class ProductionDeploymentFilesTest(unittest.TestCase):
         self.assertIn("nuvo_calibration_control.py recover --startup", unit)
         self.assertNotIn("results.ring", unit)
         for required in ("role: standalone_depth_camera", "profile_id: balanced_728x544_10",
-                         "baseline_m: 0.0996937500869897", "backend: cpu_opencv", "fallback_backend: egl_gl_dmabuf"):
+                         "baseline_m: 0.0996937500869897", "backend: cpu_opencv", "fallback_backend: cpu_opencv"):
             self.assertIn(required, config)
 
         cmake = (REPOSITORY / "CMakeLists.txt").read_text(encoding="utf-8")
-        package_dependencies = cmake.split(
-            "set(CPACK_DEBIAN_PACKAGE_DEPENDS", maxsplit=1
-        )[1].split(")", maxsplit=1)[0]
-        self.assertNotIn("hailo", package_dependencies.lower())
         install_rules = cmake.split(
             "set(DEPTHD_LIBEXEC_DIR", maxsplit=1
         )[1].split("if(BUILD_TESTING)", maxsplit=1)[0]

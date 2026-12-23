@@ -472,38 +472,42 @@ int run(const Options& options, const std::vector<FramePaths>& frames) {
                             ? depthd::make_resampled_disparity_metadata(
                                   native_metadata, input_grid)
                             : native_metadata;
-  auto native_matcher = resampled
-                            ? std::unique_ptr<depthd::NativeDisparityBackend>{}
-                            : depthd::make_cpu_sgbm_native_backend(config);
-  auto legacy_matcher = resampled ? depthd::make_cpu_sgbm_backend(config)
-                                  : std::unique_ptr<depthd::StereoBackend>{};
+  auto native_matcher = std::move(metadata_probe);
+  const auto native_pixels =
+      static_cast<std::size_t>(native_metadata.grid.width) *
+      native_metadata.grid.height;
   const auto pixels = static_cast<std::size_t>(metadata.grid.width) *
                       metadata.grid.height;
   std::vector<float> disparity(pixels);
   std::vector<std::uint8_t> confidence(pixels);
   std::vector<std::uint8_t> validity(pixels);
+  std::vector<float> native_disparity(resampled ? native_pixels : 0U);
+  std::vector<std::uint8_t> native_confidence(resampled ? native_pixels : 0U);
+  std::vector<std::uint8_t> native_validity(resampled ? native_pixels : 0U);
+  const depthd::MutableDisparityProductsView native_output{
+      {resampled ? native_disparity.data() : disparity.data(),
+       native_metadata.grid, native_metadata.grid.width},
+      {resampled ? native_confidence.data() : confidence.data(),
+       native_metadata.grid, native_metadata.grid.width},
+      {resampled ? native_validity.data() : validity.data(),
+       native_metadata.grid, native_metadata.grid.width}};
   const depthd::MutableDisparityProductsView output{
       {disparity.data(), metadata.grid, metadata.grid.width},
       {confidence.data(), metadata.grid, metadata.grid.width},
       {validity.data(), metadata.grid, metadata.grid.width}};
   const auto process = [&](const PreparedFrame& frame,
                            depthd::StereoBackendStats& stats) {
+    native_matcher->process_native(view_of(frame.left), view_of(frame.right),
+                                   native_output, stats);
     if (resampled) {
-      const depthd::MutableDisparityView legacy_output{
-          disparity.data(), metadata.grid.width, metadata.grid.height,
-          metadata.grid.width};
-      legacy_matcher->process(view_of(frame.left), view_of(frame.right),
-                              legacy_output, stats);
-      std::transform(disparity.begin(), disparity.end(), validity.begin(),
-                     [](const float value) {
-                       return static_cast<std::uint8_t>(
-                           std::isfinite(value)
-                               ? depthd::ValidityCode::kValid
-                               : depthd::ValidityCode::kInconsistent);
-                     });
-    } else {
-      native_matcher->process_native(view_of(frame.left), view_of(frame.right),
-                                     output, stats);
+      depthd::resample_disparity_invalid_aware(
+          {native_disparity.data(), native_metadata.grid,
+           native_metadata.grid.width},
+          {native_confidence.data(), native_metadata.grid,
+           native_metadata.grid.width},
+          {native_validity.data(), native_metadata.grid,
+           native_metadata.grid.width},
+          output);
     }
   };
   for (std::size_t index = 0; index < std::min(options.warmup, frames.size()); ++index) {
@@ -561,9 +565,7 @@ int run(const Options& options, const std::vector<FramePaths>& frames) {
           << "  \"config_sha256\": \"" << loaded.configuration_sha256 << "\",\n"
           << "  \"stereo_control_sha256\": \""
           << control_sha256 << "\",\n"
-          << "  \"backend\": \""
-          << (resampled ? legacy_matcher->name() : native_matcher->name())
-          << "\",\n"
+          << "  \"backend\": \"" << native_matcher->name() << "\",\n"
           << "  \"input_width\": " << config.input_width << ",\n"
           << "  \"input_height\": " << config.input_height << ",\n"
           << "  \"matcher_width\": " << native_metadata.grid.width << ",\n"

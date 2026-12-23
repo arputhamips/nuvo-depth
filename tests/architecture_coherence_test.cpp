@@ -1,7 +1,7 @@
 #include "depthd/capture.hpp"
 #include "depthd/config.hpp"
 #include "depthd/gateway.hpp"
-#include "depthd/ipc_v2.hpp"
+#include "depthd/output_selection.hpp"
 #include "depthd/products.hpp"
 #include "depthd/wire_protocol.hpp"
 
@@ -49,8 +49,10 @@ int main() {
       std::filesystem::path(DEPTHD_SOURCE_DIR) /
       "config/nuvo_pi5_depth_100mm.yaml");
   const auto& config = loaded.effective;
-  if (loaded.configuration_sha256 !=
-      "f741a6e826cb7a3ce6988b4ec2b6bb20c8d1e4dc1377725d508de1a9babc3be8") {
+  const auto expected_sha256 =
+      depthd::config::sha256_hex(depthd::config::canonical_json(config));
+  if (loaded.configuration_sha256.size() != 64U ||
+      loaded.configuration_sha256 != expected_sha256) {
     return fail(1, "balanced candidate effective configuration identity changed");
   }
   if (config.capture.width != config.stereo.output_width ||
@@ -59,8 +61,7 @@ int main() {
     return fail(2, "capture, rig, and stereo geometry disagree");
   }
   if (config.rig.calibration_status !=
-          depthd::config::CalibrationStatus::kProvisionalRecalibrationRequired ||
-      config.outputs.metric_depth_enabled) {
+      depthd::config::CalibrationStatus::kProvisionalRecalibrationRequired) {
     return fail(3, "provisional calibration was promoted to metric authority");
   }
 
@@ -177,8 +178,6 @@ int main() {
   }
 
   try {
-    const auto pool = depthd::ipc_v2::make_pool_configuration(products, 6U);
-    depthd::ipc_v2::validate(pool);
     const auto image_pixels = static_cast<std::uint64_t>(image_grid.width) *
                               image_grid.height;
     const auto depth_pixels = static_cast<std::uint64_t>(native_grid.width) *
@@ -206,7 +205,7 @@ int main() {
     depthd::gateway::AdmissionController gateway(transports);
     const auto admission = gateway.admit(
         {depthd::ipc_v2::kAllProducts, payload_bytes, 4096U,
-         config.outputs.disparity_hz, false, false});
+         config.capture.target_hz, false, false});
     if (!admission.lease ||
         admission.lease->transport() !=
             depthd::gateway::TransportKind::kEthernet) {

@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include "depthd/ipc_v2.hpp"
+#include "depthd/output_selection.hpp"
 #include "depthd/wire_protocol.hpp"
 
 namespace depthd::gateway {

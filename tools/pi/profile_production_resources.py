@@ -307,14 +307,16 @@ def apply_case(case, originals):
     daemon,count=re.subn(r"(?m)^(\s*buffer_count:\s*)\d+",lambda m:m[1]+str(8 if case["capture_hz"]>30 else 4),daemon)
     assert count==1
     if case.get("rectifier"):
-        if case["rectifier"] not in {"cpu_opencv", "egl_gl_dmabuf"}:
+        if case["rectifier"] != "cpu_opencv":
             raise ValueError("unsupported rectifier")
         daemon,count=re.subn(r"(?m)(^rectification:\r?\n\s*backend:\s*)\S+",
-            lambda m:m[1]+case["rectifier"],daemon)
+            lambda m:m[1]+"cpu_opencv",daemon)
         assert count==1
-        fallback="cpu_opencv" if case["rectifier"]=="egl_gl_dmabuf" else "egl_gl_dmabuf"
         daemon,count=re.subn(r"(?m)^(\s*fallback_backend:\s*)\S+",
-            lambda m:m[1]+fallback,daemon)
+            lambda m:m[1]+"cpu_opencv",daemon)
+        assert count==1
+        daemon,count=re.subn(r"(?m)^(\s*allow_fallback:\s*)\S+",
+            lambda m:m[1]+"false",daemon)
         assert count==1
     atomic_bytes(ETC/"daemon.yaml",daemon.encode())
     stereo=json.loads(originals[ETC/"stereo.json"])

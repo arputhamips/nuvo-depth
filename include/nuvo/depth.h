@@ -30,7 +30,12 @@ NUVO_API void nuvo_stream_decoder_destroy(nuvo_stream_decoder* decoder);
 NUVO_API size_t nuvo_stream_decoder_feed(nuvo_stream_decoder* decoder,
                                          const uint8_t* bytes, size_t size);
 NUVO_API int nuvo_stream_decoder_ready(const nuvo_stream_decoder* decoder);
+NUVO_API uint16_t nuvo_stream_decoder_version_major(
+    const nuvo_stream_decoder* decoder);
+NUVO_API uint16_t nuvo_stream_decoder_version_minor(
+    const nuvo_stream_decoder* decoder);
 NUVO_API uint16_t nuvo_stream_decoder_kind(const nuvo_stream_decoder* decoder);
+NUVO_API uint16_t nuvo_stream_decoder_flags(const nuvo_stream_decoder* decoder);
 NUVO_API uint64_t nuvo_stream_decoder_sequence(
     const nuvo_stream_decoder* decoder);
 NUVO_API const uint8_t* nuvo_stream_decoder_metadata(

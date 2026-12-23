@@ -1,3 +1,4 @@
+#include "depthd/wire_protocol.hpp"
 #include "nuvo/stream_decoder.hpp"
 
 #include <array>

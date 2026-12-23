@@ -187,12 +187,18 @@ function serveStatic(request, response) {
 }
 
 function tunnelWebSocket(request, client, clientHead, retried = false) {
-  const allowed = new Set(['/api/v1/stream', '/api/v1/encoded/stream']);
-  const target = new URL(request.url, 'http://localhost').pathname;
-  if (!allowed.has(target)) {
+  const allowed = new Set([
+    '/api/v1/stream',
+    '/api/v1/frame/stream',
+    '/api/v1/encoded/stream',
+    '/api/v1/paired/stream',
+  ]);
+  const parsed = new URL(request.url, 'http://localhost');
+  if (!allowed.has(parsed.pathname)) {
     client.destroy();
     return;
   }
+  const target = parsed.pathname + parsed.search;
   const upstream = tls.connect({
     host: upstreamHost,
     port: upstreamPort,

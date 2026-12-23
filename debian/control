@@ -10,7 +10,6 @@ Build-Depends: debhelper-compat (= 13), cmake (>= 3.25), ninja-build,
  libavcodec-dev, libavutil-dev, libswscale-dev,
  libboost-dev (>= 1.74), nlohmann-json3-dev (>= 3.10), libssl-dev (>= 3.0),
  libc-ares-dev, libsystemd-dev,
- libegl-dev, libgles-dev,
  libcamera-dev (>= 0.7.2) [arm64],
  python3, python3-numpy, python3-opencv (>= 4.6), python3-yaml, python3-cryptography
 Standards-Version: 4.7.2

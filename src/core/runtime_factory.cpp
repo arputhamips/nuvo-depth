@@ -8,10 +8,6 @@
 #include "depthd/opencv_rectification_backend.hpp"
 #include "depthd/stereo_backend.hpp"
 
-#if defined(DEPTHD_RUNTIME_WITH_EGL_GL)
-#include "depthd/egl_gl_dmabuf_rectification_backend.hpp"
-#endif
-
 namespace depthd {
 namespace {
 
@@ -161,13 +157,6 @@ std::unique_ptr<NativeProcessingPipeline> make_native_pipeline(
 
   RectificationBackendRegistry rectifiers;
   register_opencv_rectification_backend(rectifiers);
-#if defined(DEPTHD_RUNTIME_WITH_EGL_GL)
-  EglGlDmabufRectificationOptions egl_options;
-  egl_options.allow_cpu_fallback =
-      configuration.rectification.allow_fallback &&
-      configuration.rectification.fallback_backend == "cpu_opencv";
-  register_egl_gl_dmabuf_rectification_backend(rectifiers, egl_options);
-#endif
   RectificationBackendConfig rectifier_configuration;
   rectifier_configuration.input_width = configuration.capture.width;
   rectifier_configuration.input_height = configuration.capture.height;

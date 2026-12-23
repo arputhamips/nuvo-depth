@@ -5,7 +5,6 @@
 #include "depthd/calibration_store.hpp"
 #include "depthd/exposure_control.hpp"
 #include "depthd/frame_wire.hpp"
-#include "depthd/ipc_v2.hpp"
 #include "depthd/native_capture_runner.hpp"
 #include "depthd/runtime_factory.hpp"
 #include "depthd/opencv_rectification_backend.hpp"

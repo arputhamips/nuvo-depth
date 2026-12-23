@@ -30,13 +30,6 @@ struct ImageView {
   ImageMemory memory{ImageMemory::kCpu};
 };
 
-struct MutableDisparityView {
-  float* data{};
-  std::uint32_t width{};
-  std::uint32_t height{};
-  std::size_t stride_elements{};
-};
-
 struct StereoBackendStats {
   double preprocess_ms{};
   double match_ms{};
@@ -46,18 +39,6 @@ struct StereoBackendStats {
   float searchable_valid_fraction{};
 };
 
-class StereoBackend {
- public:
-  virtual ~StereoBackend() = default;
-
-  [[nodiscard]] virtual std::string_view name() const noexcept = 0;
-  virtual void process(const ImageView& left, const ImageView& right,
-                       const MutableDisparityView& output,
-                       StereoBackendStats& stats) = 0;
-};
-
-// Native product interface for new runtime code. It intentionally lives beside
-// the legacy full-image disparity interface instead of changing that vtable.
 struct StereoConfigurationState {
   // Generation counts effective matcher changes, independently of formatting.
   std::uint64_t generation{1U};
@@ -122,8 +103,6 @@ struct CpuSgbmConfig {
   bool operator==(const CpuSgbmConfig&) const = default;
 };
 
-[[nodiscard]] std::unique_ptr<StereoBackend> make_cpu_sgbm_backend(
-    const CpuSgbmConfig& config);
 [[nodiscard]] std::unique_ptr<NativeDisparityBackend>
 make_cpu_sgbm_native_backend(const CpuSgbmConfig& config);
 // Configuration/metadata reader for an image worker. Allocates no matcher and

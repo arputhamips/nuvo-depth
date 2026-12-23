@@ -4,7 +4,7 @@
 #include <span>
 #include <vector>
 
-#include "depthd/ipc_v2.hpp"
+#include "depthd/output_selection.hpp"
 #include "depthd/runtime.hpp"
 #include "depthd/wire_protocol.hpp"
 

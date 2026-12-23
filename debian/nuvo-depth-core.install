@@ -1,5 +1,4 @@
 etc/nuvo-depth/daemon.yaml
-etc/nuvo-depth/appliance.yaml
 etc/nuvo-depth/encoding.json
 etc/nuvo-depth/stereo.json
 etc/nuvo-depth/exposure.json

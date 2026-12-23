@@ -16,7 +16,6 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
-#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -31,13 +30,12 @@
 #include <arpa/inet.h>
 #include <net/if.h>
 
-#include <boost/property_tree/json_parser.hpp>
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/beast.hpp>
 #include <boost/beast/ssl.hpp>
 #include <boost/beast/websocket.hpp>
-#include <boost/property_tree/json_parser.hpp>
+#include <nlohmann/json.hpp>
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
@@ -364,29 +362,70 @@ struct TransportPatch {
   throw std::invalid_argument("unknown transport preference");
 }
 
+using Json = nlohmann::json;
+
+[[nodiscard]] Json parse_json(const std::string_view document) {
+  std::vector<std::unordered_set<std::string>> key_stack;
+  auto callback = [&](int, Json::parse_event_t event, Json& parsed) {
+    if (event == Json::parse_event_t::object_start) {
+      key_stack.emplace_back();
+    } else if (event == Json::parse_event_t::object_end) {
+      if (!key_stack.empty()) key_stack.pop_back();
+    } else if (event == Json::parse_event_t::key) {
+      if (!key_stack.empty() &&
+          !key_stack.back().insert(parsed.get<std::string>()).second) {
+        throw std::invalid_argument("duplicate JSON field");
+      }
+    }
+    return true;
+  };
+  return Json::parse(document.begin(), document.end(), callback, true, false);
+}
+
+[[nodiscard]] std::string json_string_or(const Json& object, const char* key,
+                                         std::string fallback = {}) {
+  const auto it = object.find(key);
+  if (it == object.end() || !it->is_string()) return fallback;
+  return it->get<std::string>();
+}
+
+[[nodiscard]] std::uint64_t json_u64_or(const Json& object, const char* key,
+                                        const std::uint64_t fallback = 0U) {
+  const auto it = object.find(key);
+  if (it == object.end()) return fallback;
+  if (it->is_number_unsigned()) return it->get<std::uint64_t>();
+  if (it->is_number_integer()) {
+    const auto v = it->get<std::int64_t>();
+    return v >= 0 ? static_cast<std::uint64_t>(v) : fallback;
+  }
+  return fallback;
+}
+
+[[nodiscard]] std::string json_scalar_text(const Json& object,
+                                           const char* key) {
+  const auto it = object.find(key);
+  if (it == object.end()) return {};
+  if (it->is_string()) return it->get<std::string>();
+  if (it->is_number_unsigned()) return std::to_string(it->get<std::uint64_t>());
+  if (it->is_number_integer()) return std::to_string(it->get<std::int64_t>());
+  return {};
+}
+
 [[nodiscard]] TransportPatch parse_transport(const std::string_view body, const bool patch) {
-  const std::string text(body);
-  std::istringstream input(text);
-  boost::property_tree::ptree document;
-  boost::property_tree::read_json(input, document);
+  const auto document = parse_json(body);
+  if (!document.is_object()) throw std::invalid_argument("invalid transport object");
   TransportPatch result;
-  std::unordered_set<std::string> fields;
-  for (const auto& [key, value] : document) {
-    if (!fields.insert(key).second || !value.empty()) throw std::invalid_argument("invalid transport fields");
+  for (const auto& [key, value] : document.items()) {
+    if (value.is_object() || value.is_array()) throw std::invalid_argument("invalid transport fields");
     if (key == "preference") {
-      result.preference = value.get_value<std::string>();
+      if (!value.is_string()) throw std::invalid_argument("preference must be string");
+      result.preference = value.get<std::string>();
       (void)preference_kind(*result.preference);
     } else if (key == "wifi_enabled") {
-      // Property-tree erases scalar JSON types. Require the actual boolean
-      // token, so strings/numbers/null cannot enable a product transport.
-      static const std::regex boolean_token(R"("wifi_enabled"\s*:\s*(true|false)\s*[,}])");
-      if (!std::regex_search(text, boolean_token)) throw std::invalid_argument("wifi_enabled must be boolean");
-      const auto scalar = value.get_value<std::string>();
-      if (scalar != "true" && scalar != "false") throw std::invalid_argument("wifi_enabled must be boolean");
-      result.wifi_enabled = scalar == "true";
+      if (!value.is_boolean()) throw std::invalid_argument("wifi_enabled must be boolean");
+      result.wifi_enabled = value.get<bool>();
     } else if (key == "schema_version" && !patch) {
-      static const std::regex schema_token(R"("schema_version"\s*:\s*1\s*[,}])");
-      if (value.get_value<std::string>() != "1" || !std::regex_search(text, schema_token))
+      if (!value.is_number_integer() || value.get<std::int64_t>() != 1)
         throw std::invalid_argument("unsupported transport schema");
     } else {
       throw std::invalid_argument("unknown transport field");
@@ -547,33 +586,27 @@ class TransportPolicyCache final {
 }
 #endif
 
-using Json = boost::property_tree::ptree;
-
-[[nodiscard]] Json parse_json(const std::string_view document) {
-  std::istringstream input{std::string(document)};
-  Json result;
-  boost::property_tree::read_json(input, result);
-  return result;
-}
-
 [[nodiscard]] Json setup_agent(const Arguments& options, const std::string& operation,
                                const std::string& field = {}, const std::string& secret = {}) {
-  Json request;
-  request.put("operation", operation);
-  if (!field.empty()) request.put(field, secret);
-  std::ostringstream encoded;
-  boost::property_tree::write_json(encoded, request, false);
-  const auto reply = system_agent(options, encoded.str(), 10);
-  const auto result = parse_json(std::string(reply.begin(), reply.end()));
-  if (result.get<std::string>("status", "") != "ok") {
+  Json request = {{"operation", operation}};
+  if (!field.empty()) request[field] = secret;
+  const auto reply = system_agent(options, request.dump(), 10);
+  const auto result = parse_json(std::string_view(reinterpret_cast<const char*>(reply.data()), reply.size()));
+  if (!result.is_object() || json_string_or(result, "status") != "ok" ||
+      !result.contains("result") || !result.at("result").is_object()) {
     throw std::runtime_error("setup operation unavailable");
   }
-  return result.get_child("result");
+  return result.at("result");
 }
 
 [[nodiscard]] bool needs_owner_password(const Arguments& options) {
-  try { return setup_agent(options, "setup.status").get<bool>("needs_owner_password", false); }
-  catch (const std::exception&) { return false; } // Legacy installations have no setup state.
+  try {
+    const auto res = setup_agent(options, "setup.status");
+    const auto it = res.find("needs_owner_password");
+    return it != res.end() && it->is_boolean() && it->get<bool>();
+  } catch (const std::exception&) {
+    return false;  // Legacy installations have no setup state.
+  }
 }
 
 [[nodiscard]] depthd::ipc_v2::ProductMask product_mask(const std::string_view name) {
@@ -682,8 +715,10 @@ using FrameBytes = depthd::gateway::SerializedBytes;
       bytes.size() != depthd::wire::kHeaderBytes + header.metadata_bytes + header.payload_bytes) {
     throw std::invalid_argument("invalid frame-set length");
   }
-  return parse_json(std::string_view(reinterpret_cast<const char*>(bytes.data() +
+  auto parsed = parse_json(std::string_view(reinterpret_cast<const char*>(bytes.data() +
       depthd::wire::kHeaderBytes), header.metadata_bytes));
+  if (!parsed.is_object()) throw std::invalid_argument("frame metadata is not an object");
+  return parsed;
 }
 
 // Validate the NVE1 envelope before reading bounded metadata. Arrival over a
@@ -709,48 +744,33 @@ using FrameBytes = depthd::gateway::SerializedBytes;
     throw std::invalid_argument("invalid encoded frame bounds or header");
   const std::string_view document(reinterpret_cast<const char*>(prefix.data() + header_bytes), metadata_bytes);
   const auto metadata = parse_json(document);
-  std::unordered_set<std::string> fields, quoted_fields;
-  // property_tree stores JSON scalar types as strings. Preserve the literal
-  // type here so e.g. schema_version="1" cannot pass and then fail SDK decode.
-  const auto skip_space = [&](std::size_t position) { return document.find_first_not_of(" \t\r\n", position); };
-  const auto skip_string = [&](std::size_t position) {
-    if (position >= document.size() || document[position++] != '"')
-      throw std::invalid_argument("invalid encoded metadata object");
-    while (position < document.size()) {
-      const auto character = document[position++];
-      if (character == '\\') ++position;
-      else if (character == '"') return position;
-    }
-    throw std::invalid_argument("invalid encoded metadata string");
-  };
-  auto position = skip_space(0U);
-  if (position >= document.size() || document[position++] != '{')
+  if (!metadata.is_object()) {
     throw std::invalid_argument("encoded metadata is not an object");
-  for (const auto& [key, value] : metadata) {
-    if (key.empty() || !value.empty() || !fields.insert(key).second)
-      throw std::invalid_argument("encoded metadata must contain unique scalar fields");
-    position = skip_space(skip_string(skip_space(position)));
-    if (position >= document.size() || document[position++] != ':')
-      throw std::invalid_argument("invalid encoded metadata member");
-    position = skip_space(position);
-    if (position >= document.size() || document[position] == '{' || document[position] == '[')
-      throw std::invalid_argument("encoded metadata member is not scalar");
-    if (document[position] == '"') { quoted_fields.insert(key); position = skip_string(position); }
-    else position = document.find_first_of(",}", position);
-    position = skip_space(position);
-    if (position < document.size() && document[position] == ',') ++position;
   }
-  const auto positive = [&](const char* field) {
-    const auto value = metadata.get<std::string>(field);
-    std::uint64_t parsed{};
-    const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
-    if (quoted_fields.contains(field) || result.ec != std::errc{} || result.ptr != value.data() + value.size() || parsed == 0U)
+  for (const auto& [key, value] : metadata.items()) {
+    if (key.empty() || value.is_object() || value.is_array()) {
+      throw std::invalid_argument("encoded metadata must contain unique scalar fields");
+    }
+  }
+  const auto positive = [&](const char* field) -> std::uint64_t {
+    const auto it = metadata.find(field);
+    if (it == metadata.end() || !it->is_number_integer()) {
       throw std::invalid_argument("invalid encoded metadata integer");
-    return parsed;
+    }
+    if (it->is_number_unsigned()) {
+      const auto parsed = it->get<std::uint64_t>();
+      if (parsed == 0U) throw std::invalid_argument("invalid encoded metadata integer");
+      return parsed;
+    }
+    const auto signed_val = it->get<std::int64_t>();
+    if (signed_val <= 0) throw std::invalid_argument("invalid encoded metadata integer");
+    return static_cast<std::uint64_t>(signed_val);
   };
   const auto valid_uuid = [&](const char* field) {
-    const auto value = metadata.get<std::string>(field);
-    if (!quoted_fields.contains(field) || (value.size() != 32U && value.size() != 36U)) return false;
+    const auto it = metadata.find(field);
+    if (it == metadata.end() || !it->is_string()) return false;
+    const auto value = it->get<std::string>();
+    if (value.size() != 32U && value.size() != 36U) return false;
     bool nonzero{};
     for (std::size_t index = 0; index < value.size(); ++index) {
       if (value.size() == 36U && (index == 8U || index == 13U || index == 18U || index == 23U)) {
@@ -762,21 +782,30 @@ using FrameBytes = depthd::gateway::SerializedBytes;
     }
     return nonzero;
   };
-  const auto keyframe = metadata.get<std::string>("keyframe");
-  const auto source = metadata.get<std::string>("source");
+  const auto required_str = [&](const char* field) -> std::string {
+    const auto it = metadata.find(field);
+    if (it == metadata.end() || !it->is_string()) {
+      throw std::invalid_argument("invalid encoded frame metadata");
+    }
+    return it->get<std::string>();
+  };
+  const auto kf_it = metadata.find("keyframe");
+  if (kf_it == metadata.end() || !kf_it->is_boolean()) {
+    throw std::invalid_argument("invalid encoded frame metadata");
+  }
+  const bool keyframe = kf_it->get<bool>();
+  const auto source = required_str("source");
   constexpr std::array sources{"left_rectified", "right_rectified", "left_color", "right_color",
       "left_mono", "right_mono", "left_rgb", "right_rgb", "left_rectified_rgb", "right_rectified_rgb",
       "rectified_stereo", "rectified_stereo_rgb", "raw_stereo", "disparity", "depth"};
-  const auto codec = metadata.get<std::string>("codec"), mime = metadata.get<std::string>("mime_type");
+  const auto codec = required_str("codec"), mime = required_str("mime_type");
   for (const auto* field : {"capture_epoch", "capture_sequence", "configuration_epoch"}) (void)positive(field);
   if (positive("schema_version") != 1U || positive("capture_clock") != 1U ||
       !valid_uuid("device_uuid") || !valid_uuid("run_uuid") ||
       positive("width") > 32768U || positive("height") > 32768U ||
-      !quoted_fields.contains("source") || !quoted_fields.contains("codec") || !quoted_fields.contains("mime_type") ||
       std::find(sources.begin(), sources.end(), source) == sources.end() ||
       !((codec == "jpeg" && mime == "image/jpeg") || (codec == "h264" && mime == "video/h264")) ||
-      quoted_fields.contains("keyframe") || (keyframe != "true" && keyframe != "false") ||
-      (keyframe == "true") != ((flags & 1U) != 0U))
+      keyframe != ((flags & 1U) != 0U))
     throw std::invalid_argument("invalid encoded frame metadata");
   (void)positive("capture_time_ns");
   return metadata;
@@ -785,12 +814,12 @@ using FrameBytes = depthd::gateway::SerializedBytes;
 [[nodiscard]] std::string capture_identity(const Json& metadata) {
   std::string result;
   for (const auto* key : {"device_uuid", "run_uuid"}) {
-    for (const auto character : metadata.get<std::string>(key))
+    for (const auto character : metadata.at(key).get<std::string>())
       if (character != '-') result += static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
     result += ':';
   }
-  return result + metadata.get<std::string>("capture_epoch") + ':' +
-      metadata.get<std::string>("capture_sequence");
+  return result + json_scalar_text(metadata, "capture_epoch") + ':' +
+      json_scalar_text(metadata, "capture_sequence");
 }
 
 [[nodiscard]] bool fresh_capture(const std::uint64_t captured) {
@@ -835,23 +864,27 @@ using FrameBytes = depthd::gateway::SerializedBytes;
   std::vector<std::span<const std::byte>> slices;
   std::size_t total{};
   depthd::ipc_v2::ProductMask found{};
-  for (const auto& item : metadata.get_child("products")) {
-    const auto& product = item.second;
-    const auto name = product.get<std::string>("kind");
+  const auto products_it = metadata.find("products");
+  if (products_it == metadata.end() || !products_it->is_array()) {
+    throw std::invalid_argument("missing product metadata");
+  }
+  for (const auto& product : *products_it) {
+    if (!product.is_object()) throw std::invalid_argument("invalid product descriptor");
+    const auto name = product.at("kind").get<std::string>();
     const auto bit = product_mask(name);
-    const auto offset = product.get<std::size_t>("offset");
-    const auto length = product.get<std::size_t>("length");
+    const auto offset = product.at("offset").get<std::size_t>();
+    const auto length = product.at("length").get<std::size_t>();
     if (offset > payload.size() || length > payload.size() - offset) throw std::invalid_argument("product outside payload");
     if ((bit & mask) == 0U) continue;
     if ((found & bit) != 0U) throw std::invalid_argument("duplicate frame product");
-    const auto format = product.get<std::string>("format");
+    const auto format = product.at("format").get<std::string>();
     if (format != "gray8" && format != "bgr8" && format != "rgb8" &&
         format != "float32_le" && format != "uint8") throw std::invalid_argument("unsupported product format");
     if (found != 0U) selected << ',';
     selected << "{\"kind\":\"" << name << "\",\"format\":\"" << format
              << "\",\"offset\":" << total << ",\"length\":" << length
-             << ",\"width\":" << product.get<std::uint32_t>("width")
-             << ",\"height\":" << product.get<std::uint32_t>("height") << '}';
+             << ",\"width\":" << product.at("width").get<std::uint32_t>()
+             << ",\"height\":" << product.at("height").get<std::uint32_t>() << '}';
     found |= bit;
     slices.push_back(payload.subspan(offset, length));
     total += length;
@@ -859,7 +892,8 @@ using FrameBytes = depthd::gateway::SerializedBytes;
   if (found != mask) throw std::invalid_argument("requested product unavailable");
   selected << ']';
   document.replace(first, last - first + 1U, selected.str());
-  if (metadata.get_optional<unsigned>("selected_products")) {
+  if (const auto sel_it = metadata.find("selected_products");
+      sel_it != metadata.end() && sel_it->is_number_integer()) {
     const auto key = document.find("\"selected_products\"");
     auto start = document.find(':', key) + 1U;
     start = document.find_first_not_of(" \t\r\n", start);
@@ -1136,7 +1170,7 @@ class FrameSource final {
     std::uint64_t capture_time{}; std::string scope, capture_key;
     if (encoded) {
       try { const auto metadata = encoded_capture_metadata(bytes);
-        capture_time = metadata.get<std::uint64_t>("capture_time_ns"); capture_key = capture_identity(metadata); }
+        capture_time = metadata.at("capture_time_ns").get<std::uint64_t>(); capture_key = capture_identity(metadata); }
       catch (const std::exception&) { return; }
       // read_encoded has already advanced its cursor. Skipping a stale or
       // malformed cached packet must preserve demand until a fresh one arrives.
@@ -1144,20 +1178,24 @@ class FrameSource final {
     } else {
       const auto metadata = frame_metadata(bytes);
       capture_key = capture_identity(metadata);
-      capture_time = metadata.get<std::uint64_t>("capture_time_ns", 0U);
-      scope = metadata.get<std::string>("run_uuid", "") + ":" +
-          metadata.get<std::string>("capture_epoch", "") + ":" + metadata.get<std::string>("configuration_epoch", "");
+      capture_time = json_u64_or(metadata, "capture_time_ns", 0U);
+      scope = json_string_or(metadata, "run_uuid") + ":" +
+          json_scalar_text(metadata, "capture_epoch") + ":" +
+          json_scalar_text(metadata, "configuration_epoch");
       // A freshly retrieved cached memfd may still describe an old capture.
       // Native timestamps use CLOCK_BOOTTIME, so reject stale publications
       // before they can satisfy a new consumer's first-frame wait.
-      if (metadata.get<std::string>("capture_clock", "") == "boottime") {
+      if (json_string_or(metadata, "capture_clock") == "boottime") {
         // Keep the subscription and its advanced cursor while dropping old
         // captures. Reconnecting would fetch the same cached frame again and
         // withdraw demand before an idle producer can capture a fresh pair.
         if (!fresh_capture(capture_time)) return;
       }
-      for (const auto& item : metadata.get_child("products")) {
-        products |= product_mask(item.second.get<std::string>("kind"));
+      if (const auto prod_it = metadata.find("products");
+          prod_it != metadata.end() && prod_it->is_array()) {
+        for (const auto& item : *prod_it) {
+          products |= product_mask(item.at("kind").get<std::string>());
+        }
       }
     }
     auto value = std::make_shared<const Bytes>(std::move(bytes));
@@ -1445,16 +1483,25 @@ class NetworkInventory final {
     try {
       const auto reply = system_agent(options_, "{\"operation\":\"usb.status\"}", 2);
       if (agent_succeeded(reply)) {
-        const auto document = parse_json(std::string(reply.begin(), reply.end()));
-        const auto field = [&](const char* name) -> std::optional<bool> {
-          const auto value = document.get<std::string>(std::string("result.") + name, "null");
-          if (value == "true") return true;
-          if (value == "false") return false;
-          return {};
-        };
-        provisioned = field("provisioned"); controller = field("controller_present");
-        bound = field("bound"); connected = field("host_connected");
-        if (bound == true) for (const auto& entry : document.get_child("result.interfaces")) names.insert(entry.second.get_value<std::string>());
+        const auto document = parse_json(std::string_view(reinterpret_cast<const char*>(reply.data()), reply.size()));
+        const auto res_it = document.find("result");
+        if (res_it != document.end() && res_it->is_object()) {
+          const auto field = [&](const char* name) -> std::optional<bool> {
+            const auto it = res_it->find(name);
+            if (it != res_it->end() && it->is_boolean()) return it->get<bool>();
+            return {};
+          };
+          provisioned = field("provisioned"); controller = field("controller_present");
+          bound = field("bound"); connected = field("host_connected");
+          if (bound == true) {
+            const auto if_it = res_it->find("interfaces");
+            if (if_it != res_it->end() && if_it->is_array()) {
+              for (const auto& entry : *if_it) {
+                if (entry.is_string()) names.insert(entry.get<std::string>());
+              }
+            }
+          }
+        }
       }
     } catch (const std::exception&) {}
     std::lock_guard lock(mutex_);
@@ -1673,29 +1720,31 @@ class StreamAdmission final {
  private:
   [[nodiscard]] static std::string identity(const Json& metadata,
                                            const depthd::ipc_v2::ProductMask mask) {
-    auto result = metadata.get<std::string>("calibration_sha256", "") + ":" +
-        metadata.get<std::string>("stereo_applied_revision", "") + ":" +
-        metadata.get<std::string>("stereo_requested_revision", "") + ":" +
-        metadata.get<std::string>("stereo_configuration_error", "") + ":" +
-        metadata.get<std::string>("configuration_epoch", "");
-    for (const auto& item : metadata.get_child("products")) {
-      const auto& product = item.second;
-      const auto name = product.get<std::string>("kind");
-      if ((product_mask(name) & mask) == 0U) continue;
-      result += ":" + name + ":" + product.get<std::string>("format") + ":" +
-          product.get<std::string>("width") + ":" + product.get<std::string>("height") +
-          ":" + product.get<std::string>("length");
+    auto result = json_string_or(metadata, "calibration_sha256") + ":" +
+        json_string_or(metadata, "stereo_applied_revision") + ":" +
+        json_string_or(metadata, "stereo_requested_revision") + ":" +
+        json_string_or(metadata, "stereo_configuration_error") + ":" +
+        json_scalar_text(metadata, "configuration_epoch");
+    if (const auto prod_it = metadata.find("products");
+        prod_it != metadata.end() && prod_it->is_array()) {
+      for (const auto& product : *prod_it) {
+        const auto name = product.at("kind").get<std::string>();
+        if ((product_mask(name) & mask) == 0U) continue;
+        result += ":" + name + ":" + product.at("format").get<std::string>() + ":" +
+            json_scalar_text(product, "width") + ":" + json_scalar_text(product, "height") +
+            ":" + json_scalar_text(product, "length");
+      }
     }
     return result;
   }
   [[nodiscard]] bool matches(const Json& metadata) const {
-    const auto authority = metadata.get<unsigned>("calibration_authority", 0U);
+    const auto authority = json_u64_or(metadata, "calibration_authority", 0U);
     return !source_revision_.empty() && authority >= 1U && authority <= 2U &&
-        metadata.get<std::string>("stereo_applied_revision", "") == source_revision_ &&
-        metadata.get<std::string>("stereo_requested_revision", "") == source_revision_ &&
-        metadata.get<std::string>("stereo_configuration_error", "").empty() &&
-        metadata.get<std::string>("calibration_sha256", "") == source_calibration_ &&
-        metadata.get<std::uint64_t>("configuration_epoch", 0U) == source_epoch_;
+        json_string_or(metadata, "stereo_applied_revision") == source_revision_ &&
+        json_string_or(metadata, "stereo_requested_revision") == source_revision_ &&
+        json_string_or(metadata, "stereo_configuration_error").empty() &&
+        json_string_or(metadata, "calibration_sha256") == source_calibration_ &&
+        json_u64_or(metadata, "configuration_epoch", 0U) == source_epoch_;
   }
   [[nodiscard]] bool qualification_current() const {
     try {
@@ -1711,14 +1760,23 @@ class StreamAdmission final {
     const auto bytes = read_file(options.qualification_file, 8192U);
     qualification_document_.assign(bytes.begin(), bytes.end());
     const auto document = parse_json(qualification_document_);
-    if (!document.get<bool>("enabled", true)) return result;
-    if (document.get<unsigned>("schema_version") != 1U ||
-        document.get<std::string>("measurement_id").empty()) throw std::invalid_argument("invalid gateway qualification evidence");
-    source_revision_ = document.get<std::string>("source.stereo_applied_revision");
-    source_calibration_ = document.get<std::string>("source.calibration_sha256");
-    source_epoch_ = document.get<std::uint64_t>("source.configuration_epoch");
-    source_cadence_ = document.get<double>("source.minimum_cadence_hz");
-    source_maximum_frame_ = document.get<std::size_t>("source.maximum_frame_bytes");
+    if (!document.is_object()) throw std::invalid_argument("invalid gateway qualification evidence");
+    if (const auto en = document.find("enabled"); en != document.end()) {
+      if (!en->is_boolean()) throw std::invalid_argument("invalid gateway qualification evidence");
+      if (!en->get<bool>()) return result;
+    }
+    if (!document.contains("schema_version") || !document.at("schema_version").is_number_integer() ||
+        document.at("schema_version").get<std::int64_t>() != 1 ||
+        json_string_or(document, "measurement_id").empty() ||
+        !document.contains("source") || !document.at("source").is_object()) {
+      throw std::invalid_argument("invalid gateway qualification evidence");
+    }
+    const auto& src = document.at("source");
+    source_revision_ = src.at("stereo_applied_revision").get<std::string>();
+    source_calibration_ = src.at("calibration_sha256").get<std::string>();
+    source_epoch_ = src.at("configuration_epoch").get<std::uint64_t>();
+    source_cadence_ = src.at("minimum_cadence_hz").get<double>();
+    source_maximum_frame_ = src.at("maximum_frame_bytes").get<std::size_t>();
     const auto hash = [](const std::string& value) {
       return value.size() == 64U && std::all_of(value.begin(), value.end(), [](char byte) {
         return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
@@ -1731,16 +1789,20 @@ class StreamAdmission final {
             depthd::wire::kHardMaximumPayloadBytes) throw std::invalid_argument("invalid qualified source bounds");
     const auto transport = [&](const char* name, std::string& interface) {
       depthd::gateway::QualifiedTransport value;
-      if (!document.get<bool>(std::string(name) + ".enabled", false)) return value;
-      interface = document.get<std::string>(std::string(name) + ".interface");
+      const auto tr_it = document.find(name);
+      if (tr_it == document.end() || !tr_it->is_object()) return value;
+      const auto& tr = *tr_it;
+      const auto en_it = tr.find("enabled");
+      if (en_it == tr.end() || !en_it->is_boolean() || !en_it->get<bool>()) return value;
+      interface = tr.at("interface").get<std::string>();
       if (interface.empty() || interface.size() > 15U || interface.find_first_not_of(
           "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string::npos) {
         throw std::invalid_argument("invalid qualified interface");
       }
       value.enabled = true;
-      value.qualified_payload_bytes_per_second = document.get<std::uint64_t>(std::string(name) + ".payload_bytes_per_second");
-      value.maximum_frame_bytes = document.get<std::uint64_t>(std::string(name) + ".maximum_frame_bytes");
-      value.maximum_sessions = document.get<std::size_t>(std::string(name) + ".maximum_sessions");
+      value.qualified_payload_bytes_per_second = tr.at("payload_bytes_per_second").get<std::uint64_t>();
+      value.maximum_frame_bytes = tr.at("maximum_frame_bytes").get<std::uint64_t>();
+      value.maximum_sessions = tr.at("maximum_sessions").get<std::size_t>();
       return value;
     };
     result.ethernet = transport("ethernet", ethernet_interface_);
@@ -2304,8 +2366,9 @@ class CalibrationDetectWorker {
         std::string secret;
         if (!request.body().empty() && request.body().size() <= 2048U) {
           const auto body = parse_json(request.body());
-          if (body.size() == 1U && body.front().first == "secret" && body.front().second.empty()) {
-            secret = body.get<std::string>("secret");
+          if (body.is_object() && body.size() == 1U && body.contains("secret") &&
+              body.at("secret").is_string()) {
+            secret = body.at("secret").get<std::string>();
           }
         } else {
           const std::string authorization(request[http::field::authorization]);
@@ -2317,8 +2380,8 @@ class CalibrationDetectWorker {
             needs_password = needs_owner_password(options);
           } else {
             const auto result = setup_agent(options, "setup.authenticate", "secret", secret);
-            accepted = result.get<bool>("authenticated", false);
-            needs_password = result.get<bool>("needs_owner_password", false);
+            accepted = result.value("authenticated", false);
+            needs_password = result.value("needs_owner_password", false);
           }
         }
       } catch (const std::exception&) { accepted = false; }
@@ -2383,10 +2446,11 @@ class CalibrationDetectWorker {
   if (request.method() == http::verb::post && target == "/api/v1/setup/owner") {
     try {
       const auto body = parse_json(request.body());
-      if (body.size() != 1U || body.front().first != "password" || !body.front().second.empty()) {
+      if (!body.is_object() || body.size() != 1U || !body.contains("password") ||
+          !body.at("password").is_string()) {
         throw std::invalid_argument("invalid owner password request");
       }
-      const auto password = body.get<std::string>("password");
+      const auto password = body.at("password").get<std::string>();
       if (password.size() < 12U || password.size() > 1024U) throw std::invalid_argument("invalid password length");
       (void)setup_agent(options, "setup.owner", "password", password);
       return text_response(http::status::ok, "application/json", "{\"owner_configured\":true}\n", request.version());
@@ -2400,17 +2464,19 @@ class CalibrationDetectWorker {
     try {
       const auto reply = system_agent(options, "{\"operation\":\"transport.status\"}", 2);
       if (agent_succeeded(reply)) {
-        Json document;
-        std::istringstream input(std::string(reply.begin(), reply.end()));
-        boost::property_tree::read_json(input, document);
-        const auto status = document.get<std::string>("result.status");
-        if (status == "no_pending_change" || status == "pending" || status == "expired" ||
-            status == "confirmed" || status == "rolled_back") {
-          transaction = "{\"status\":\"" + status + "\"";
-          if (const auto expires = document.get_optional<std::uint64_t>("result.expires_unix_ns")) {
-            transaction += ",\"expires_unix_ns\":" + std::to_string(*expires);
+        const auto document = parse_json(std::string_view(reinterpret_cast<const char*>(reply.data()), reply.size()));
+        if (document.is_object() && document.contains("result") && document.at("result").is_object()) {
+          const auto& res = document.at("result");
+          const auto status = json_string_or(res, "status");
+          if (status == "no_pending_change" || status == "pending" || status == "expired" ||
+              status == "confirmed" || status == "rolled_back") {
+            transaction = "{\"status\":\"" + status + "\"";
+            if (const auto exp_it = res.find("expires_unix_ns");
+                exp_it != res.end() && exp_it->is_number_unsigned()) {
+              transaction += ",\"expires_unix_ns\":" + std::to_string(exp_it->get<std::uint64_t>());
+            }
+            transaction += "}";
           }
-          transaction += "}";
         }
       }
     } catch (const std::exception&) {
@@ -2474,16 +2540,15 @@ class CalibrationDetectWorker {
         const auto reply = system_agent(options,
             "{\"operation\":\"" + std::string(kind) + ".update\",\"expected_revision\":\"\\\"" +
             expected.substr(1U, 64U) + "\\\"\",\"configuration\":" + request.body() + "}");
-        boost::property_tree::ptree document;
-        std::istringstream input(std::string(reply.begin(), reply.end()));
-        boost::property_tree::read_json(input, document);
-        if (document.get<std::string>("status") != "ok") {
-          return response(document.get<std::string>("error_code", "") == "precondition_failed"
+        const auto document = parse_json(std::string_view(reinterpret_cast<const char*>(reply.data()), reply.size()));
+        if (!document.is_object() || json_string_or(document, "status") != "ok") {
+          return response(json_string_or(document, "error_code") == "precondition_failed"
                               ? http::status::precondition_failed : http::status::bad_request,
                           "application/json", reply, request.version());
         }
-        const auto saved = document.get<std::string>("result.configuration_json");
-        const auto saved_revision = document.get<std::string>("result.requested_revision");
+        const auto& res = document.at("result");
+        const auto saved = res.at("configuration_json").get<std::string>();
+        const auto saved_revision = res.at("requested_revision").get<std::string>();
         if (depthd::revision::sha256_hex(saved) != saved_revision) {
           throw std::runtime_error("invalid configuration receipt");
         }
@@ -2733,7 +2798,7 @@ class CalibrationDetectWorker {
     file = options.web_root / "index.html";
     type = "text/html; charset=utf-8";
   } else if (target == "/app.js" || target == "/device-settings.js" ||
-             target == "/frame-codec.js" || target == "/first-use.js") {
+             target == "/frame-codec.js") {
     file = options.web_root / std::string(target.substr(1));
     type = "text/javascript; charset=utf-8";
   } else if (target == "/styles.css") {

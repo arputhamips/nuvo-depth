@@ -57,7 +57,7 @@ jobs:
         env:
           PROBE: ${{ inputs.inject_failure || 'none' }}
         run: |
-          if [ "$PROBE" = native ]; then echo '#error deliberate-native-CI-qualification' >> src/contract.cpp; fi
+          if [ "$PROBE" = native ]; then echo '#error deliberate-native-CI-qualification' >> src/products.cpp; fi
           if [ "$PROBE" = sdk ]; then sed -i '1i raise RuntimeError("deliberate SDK CI qualification")' sdk/python/nuvo_depth/__init__.py; fi
       - run: cmake --preset ${{ matrix.preset }}
       - run: cmake --build --preset ${{ matrix.preset }} -j 2

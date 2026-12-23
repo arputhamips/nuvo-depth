@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -167,44 +168,76 @@ void validate_config(const CpuSgbmConfig& config) {
 
 [[nodiscard]] CpuSgbmConfig load_control_file(
     const std::string& document, const CpuSgbmConfig& base) {
-  cv::FileStorage storage(document, cv::FileStorage::READ |
-                                       cv::FileStorage::MEMORY |
-                                       cv::FileStorage::FORMAT_JSON);
-  if (!storage.isOpened() || !storage.root().isMap()) {
+  std::vector<std::set<std::string>> seen_stack;
+  const nlohmann::json::parser_callback_t callback =
+      [&](int /*depth*/, nlohmann::json::parse_event_t event,
+          nlohmann::json& parsed) {
+        if (event == nlohmann::json::parse_event_t::object_start) {
+          seen_stack.emplace_back();
+        } else if (event == nlohmann::json::parse_event_t::object_end) {
+          if (!seen_stack.empty()) {
+            seen_stack.pop_back();
+          }
+        } else if (event == nlohmann::json::parse_event_t::key) {
+          if (!seen_stack.empty() &&
+              !seen_stack.back().insert(parsed.get<std::string>()).second) {
+            throw std::invalid_argument(
+                "unknown or duplicate stereo field: " +
+                parsed.get<std::string>());
+          }
+        }
+        return true;
+      };
+  nlohmann::json root;
+  try {
+    root = nlohmann::json::parse(document.begin(), document.end(), callback,
+                                 true, false);
+  } catch (const nlohmann::json::exception&) {
     throw std::invalid_argument("stereo control file is not a JSON object");
   }
-  const auto root = storage.root();
+  if (!root.is_object()) {
+    throw std::invalid_argument("stereo control file is not a JSON object");
+  }
   const std::set<std::string> allowed{
-      "schema_version","algorithm","sgbm_mode","min_disparity","search_range",
-      "max_disparity","block_size","uniqueness_ratio","speckle_window_size",
-      "speckle_range","disparity_12_max_diff","pre_filter_cap",
-      "bm_pre_filter_size","bm_texture_threshold","specular_threshold",
-      "median_filter_size","opencv_threads"};
-  std::set<std::string> seen;
-  for (const auto& key : root.keys()) {
-    if (!allowed.contains(key) || !seen.insert(key).second) {
+      "schema_version",      "algorithm",          "sgbm_mode",
+      "min_disparity",       "search_range",       "max_disparity",
+      "block_size",          "uniqueness_ratio",   "speckle_window_size",
+      "speckle_range",       "disparity_12_max_diff", "pre_filter_cap",
+      "bm_pre_filter_size",  "bm_texture_threshold", "specular_threshold",
+      "median_filter_size",  "opencv_threads"};
+  for (const auto& [key, _] : root.items()) {
+    if (!allowed.contains(key)) {
       throw std::invalid_argument("unknown or duplicate stereo field: " + key);
     }
   }
-  const auto required_int = [&](const char* key) {
-    const auto node = root[key];
-    if (node.empty() || !node.isInt()) {
+  const auto required_int = [&](const char* key) -> int {
+    const auto it = root.find(key);
+    if (it == root.end() || it->is_boolean() || !it->is_number_integer()) {
       throw std::invalid_argument(std::string("invalid stereo field: ") + key);
     }
-    return static_cast<int>(node);
+    const auto value = it->get<std::int64_t>();
+    if (value < std::numeric_limits<int>::min() ||
+        value > std::numeric_limits<int>::max()) {
+      throw std::invalid_argument(std::string("invalid stereo field: ") + key);
+    }
+    return static_cast<int>(value);
   };
   if (required_int("schema_version") != 1) {
     throw std::invalid_argument("unsupported stereo control schema");
   }
-  const auto algorithm_node = root["algorithm"];
-  if (algorithm_node.empty() || !algorithm_node.isString()) {
+  const auto algorithm_it = root.find("algorithm");
+  if (algorithm_it == root.end() || !algorithm_it->is_string()) {
     throw std::invalid_argument("invalid stereo algorithm");
   }
-  const auto algorithm = static_cast<std::string>(algorithm_node);
+  const auto& algorithm = algorithm_it->get_ref<const std::string&>();
   CpuSgbmConfig updated = base;
-  if (algorithm == "sgbm") updated.algorithm = CpuSgbmConfig::Algorithm::kSgbm;
-  else if (algorithm == "bm") updated.algorithm = CpuSgbmConfig::Algorithm::kBm;
-  else throw std::invalid_argument("unknown stereo algorithm");
+  if (algorithm == "sgbm") {
+    updated.algorithm = CpuSgbmConfig::Algorithm::kSgbm;
+  } else if (algorithm == "bm") {
+    updated.algorithm = CpuSgbmConfig::Algorithm::kBm;
+  } else {
+    throw std::invalid_argument("unknown stereo algorithm");
+  }
   updated.working_min_disparity = required_int("min_disparity");
   updated.working_disparities = required_int("search_range");
   updated.accepted_min_disparity_px =
@@ -212,13 +245,13 @@ void validate_config(const CpuSgbmConfig& config) {
   updated.accepted_max_disparity_px =
       static_cast<float>(required_int("max_disparity"));
   updated.block_size = required_int("block_size");
-  const auto mode_node = root["sgbm_mode"];
-  if (mode_node.empty()) {
+  const auto mode_it = root.find("sgbm_mode");
+  if (mode_it == root.end()) {
     updated.sgbm_mode = "3way";
-  } else if (!mode_node.isString()) {
+  } else if (!mode_it->is_string()) {
     throw std::invalid_argument("invalid stereo field: sgbm_mode");
   } else {
-    updated.sgbm_mode = static_cast<std::string>(mode_node);
+    updated.sgbm_mode = mode_it->get<std::string>();
   }
   updated.uniqueness_ratio = required_int("uniqueness_ratio");
   updated.speckle_window_size = required_int("speckle_window_size");
@@ -228,17 +261,15 @@ void validate_config(const CpuSgbmConfig& config) {
   updated.bm_pre_filter_size = required_int("bm_pre_filter_size");
   updated.bm_texture_threshold = required_int("bm_texture_threshold");
   updated.specular_threshold = required_int("specular_threshold");
-  const auto median_filter_node = root["median_filter_size"];
-  updated.median_filter_size = median_filter_node.empty()
-                                   ? 0
-                                   : required_int("median_filter_size");
+  const auto median_it = root.find("median_filter_size");
+  updated.median_filter_size =
+      median_it == root.end() ? 0 : required_int("median_filter_size");
   updated.opencv_threads = required_int("opencv_threads");
   validate_config(updated);
   return updated;
 }
 
-class CpuSgbmBackend final : public StereoBackend,
-                             public NativeDisparityBackend {
+class CpuSgbmBackend final : public NativeDisparityBackend {
  public:
   explicit CpuSgbmBackend(const CpuSgbmConfig& config, const bool metadata_only = false)
       : base_config_(config), config_(config), metadata_only_(metadata_only) {
@@ -435,56 +466,6 @@ class CpuSgbmBackend final : public StereoBackend,
     finish_native_stats(stages, Clock::now(), valid_pixels, stats);
   }
 
-  void process(const ImageView& left, const ImageView& right,
-               const MutableDisparityView& output,
-               StereoBackendStats& stats) override {
-    if (metadata_only_) throw std::logic_error("image-only backend cannot run stereo matching");
-    refresh_configuration();
-    validate_input_views(left, right);
-    const auto execution = opencv_execution::compute_guard();
-    validate_legacy_output(output);
-    const cv::Size working_size(static_cast<int>(native_grid_.width), static_cast<int>(native_grid_.height));
-    const cv::Size input_size(static_cast<int>(input_grid_.width), static_cast<int>(input_grid_.height));
-    disparity_working_.create(working_size, CV_32FC1);
-    confidence_working_.create(working_size, CV_8UC1);
-    validity_working_.create(working_size, CV_8UC1);
-    legacy_confidence_.create(input_size, CV_8UC1);
-    legacy_validity_.create(input_size, CV_8UC1);
-    const auto stages = compute_match(left, right);
-
-    const MutableDisparityProductsView native_scratch{
-        {disparity_working_.ptr<float>(), native_grid_,
-         disparity_working_.step1()},
-        {confidence_working_.ptr<std::uint8_t>(), native_grid_,
-         confidence_working_.step1()},
-        {validity_working_.ptr<std::uint8_t>(), native_grid_,
-         validity_working_.step1()}};
-    (void)classify_native_disparity(native_scratch);
-
-    const FloatPlaneView source_disparity{
-        disparity_working_.ptr<float>(), native_grid_,
-        disparity_working_.step1()};
-    const BytePlaneView source_confidence{
-        confidence_working_.ptr<std::uint8_t>(), native_grid_,
-        confidence_working_.step1()};
-    const BytePlaneView source_validity{
-        validity_working_.ptr<std::uint8_t>(), native_grid_,
-        validity_working_.step1()};
-    MutableDisparityProductsView target;
-    target.disparity = {output.data, input_grid_, output.stride_elements};
-    target.confidence = {legacy_confidence_.ptr<std::uint8_t>(), input_grid_,
-                         legacy_confidence_.step1()};
-    target.validity = {legacy_validity_.ptr<std::uint8_t>(), input_grid_,
-                       legacy_validity_.step1()};
-    resample_disparity_invalid_aware(
-        source_disparity, source_confidence, source_validity, target);
-
-    const auto legacy_metadata =
-        make_resampled_disparity_metadata(metadata_, input_grid_);
-    finish_stats(stages, Clock::now(), legacy_validity_,
-                 legacy_metadata.valid_roi, stats);
-  }
-
  private:
   [[nodiscard]] StageTimes compute_match(const ImageView& left,
                                          const ImageView& right) {
@@ -599,37 +580,6 @@ class CpuSgbmBackend final : public StereoBackend,
                            metadata_.valid_roi.height);
   }
 
-  static void finish_stats(const StageTimes& stages,
-                           const Clock::time_point finished,
-                           const cv::Mat& validity, const RegionU32& valid_roi,
-                           StereoBackendStats& stats) {
-    std::size_t valid_pixels = 0U;
-    std::size_t searchable_valid_pixels = 0U;
-    for (int y = 0; y < validity.rows; ++y) {
-      const auto* row = validity.ptr<std::uint8_t>(y);
-      for (int x = 0; x < validity.cols; ++x) {
-        if (row[x] == code(ValidityCode::kValid)) {
-          ++valid_pixels;
-          if (x >= static_cast<int>(valid_roi.x) &&
-              x < static_cast<int>(valid_roi.x + valid_roi.width) &&
-              y >= static_cast<int>(valid_roi.y) &&
-              y < static_cast<int>(valid_roi.y + valid_roi.height)) {
-            ++searchable_valid_pixels;
-          }
-        }
-      }
-    }
-    stats.preprocess_ms = elapsed_ms(stages.started, stages.preprocessed);
-    stats.match_ms = elapsed_ms(stages.preprocessed, stages.matched);
-    stats.postprocess_ms = elapsed_ms(stages.matched, finished);
-    stats.total_ms = elapsed_ms(stages.started, finished);
-    stats.valid_fraction = static_cast<float>(valid_pixels) /
-                           static_cast<float>(validity.total());
-    stats.searchable_valid_fraction =
-        static_cast<float>(searchable_valid_pixels) /
-        static_cast<float>(valid_roi.width * valid_roi.height);
-  }
-
   void validate_input_views(const ImageView& left,
                             const ImageView& right) const {
     const auto validate_input = [&](const ImageView& view,
@@ -646,14 +596,6 @@ class CpuSgbmBackend final : public StereoBackend,
     };
     validate_input(left, "left");
     validate_input(right, "right");
-  }
-
-  void validate_legacy_output(const MutableDisparityView& output) const {
-    if (output.data == nullptr || output.width != config_.input_width ||
-        output.height != config_.input_height ||
-        output.stride_elements < output.width) {
-      throw std::invalid_argument("disparity output geometry is invalid");
-    }
   }
 
   static cv::Mat prepare_working(const ImageView& view, cv::Mat& gray_scratch,
@@ -698,20 +640,10 @@ class CpuSgbmBackend final : public StereoBackend,
   cv::Mat left_match_input_;
   cv::Mat disparity_fixed_;
   cv::Mat disparity_filtered_;
-  cv::Mat disparity_working_;
-  cv::Mat confidence_working_;
-  cv::Mat validity_working_;
   std::vector<std::size_t> valid_pixels_by_row_;
-  cv::Mat legacy_confidence_;
-  cv::Mat legacy_validity_;
 };
 
 }  // namespace
-
-std::unique_ptr<StereoBackend> make_cpu_sgbm_backend(
-    const CpuSgbmConfig& config) {
-  return std::make_unique<CpuSgbmBackend>(config);
-}
 
 std::unique_ptr<NativeDisparityBackend> make_cpu_sgbm_native_backend(
     const CpuSgbmConfig& config) {

@@ -1,4 +1,3 @@
-#include "depthd/contract.hpp"
 #include "depthd/stereo_backend.hpp"
 
 #include <fstream>
@@ -40,41 +39,28 @@ int main() {
       sgbm.pre_filter_cap != 31 || sgbm.opencv_threads != 1) {
     return 1;
   }
-  if (depthd::kImageWidth != 728 || depthd::kImageHeight != 544 ||
-      depthd::kRectifiedFocalLengthPx != 493.542046188F ||
-      depthd::kBaselineM != 0.100F ||
-      depthd::kLeftOpticalFrame != "camera_front_left_optical" ||
-      depthd::kRightOpticalFrame != "camera_front_right_optical") {
-    return 2;
-  }
   const std::string config =
       read_file(std::string(DEPTHD_SOURCE_DIR) +
                 "/config/nuvo_pi5_depth_100mm.yaml");
   if (!contains_all(
           config,
           {"left_camera_index: 0", "right_camera_index: 1", "width: 728",
-           "height: 544", "stream_profile: isp_luma_rgb_left",
-           "main_pixel_format: YUV420", "depth_plane: Y",
-           "left_color_stream: lores", "left_color_pixel_format: RGB888",
-           "right_color_stream_enabled: false", "colour_space: sYCC",
+           "height: 544", "main_pixel_format: YUV420", "colour_space: sYCC",
            "orientation_degrees: 180", "target_hz: 10", "buffer_count: 4",
            "line: 17", "pulse_width_us: 8000", "pair_tolerance_us: 500",
            "auto_exposure:", "enabled: false",
+           "metering_roi: [146, 108, 582, 436]",
            "max_shutter_us: 8000", "max_analogue_gain: 3.0",
-           "backend: cpu_opencv", "fallback_backend: egl_gl_dmabuf",
+           "backend: cpu_opencv", "fallback_backend: cpu_opencv",
+           "allow_fallback: false",
            "left_calibration: /var/lib/nuvo-depthd/current/config/calibration/nuvo_depth_100mm/front_left.yaml",
            "right_calibration: /var/lib/nuvo-depthd/current/config/calibration/nuvo_depth_100mm/front_right.yaml",
-           "depth_preprocessing: isp_luma_before_rectification",
            "backend: cpu_sgbm", "max_disparity: 128",
            "working_width: 728", "working_height: 544",
            "working_disparities: 128", "block_size: 5", "mode: sgbm_3way",
            "uniqueness_ratio: 0", "median_filter_size: 0", "speckle_window_size: 30",
            "speckle_range: 2", "opencv_threads: 2",
-           "disparity_hz: 10", "metric_depth_enabled: false",
            "compressed_image_hz: 2", "jpeg_quality: 75",
-           "result_ring_path: /run/depthd/results.ring",
-           "result_ring_slots: 4", "obstacle_cloud_enabled: false",
-           "obstacle_cloud_topic: /camera/front/obstacles",
            "role: standalone_depth_camera", "profile_id: balanced_728x544_10",
            "baseline_m: 0.0996937500869897",
            "rectified_focal_length_px: 441.79166212006197",

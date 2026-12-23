@@ -13,6 +13,7 @@
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+#include <nlohmann/json.hpp>
 #include <yaml-cpp/yaml.h>
 
 #include "depthd/config.hpp"
@@ -184,13 +185,51 @@ template <std::size_t Count>
   throw std::invalid_argument("unknown calibration authority");
 }
 
-void require_nonempty_scalar(const YAML::Node& manifest, const char* key,
-                             const std::filesystem::path& path) {
-  if (!manifest[key] || !manifest[key].IsScalar() ||
-      manifest[key].as<std::string>().empty()) {
+[[nodiscard]] nlohmann::json parse_strict_json_object(
+    const std::string_view text, const std::filesystem::path& path,
+    const std::string_view label) {
+  std::vector<std::set<std::string>> seen_stack;
+  const nlohmann::json::parser_callback_t callback =
+      [&](int /*depth*/, nlohmann::json::parse_event_t event,
+          nlohmann::json& parsed) {
+        if (event == nlohmann::json::parse_event_t::object_start) {
+          seen_stack.emplace_back();
+        } else if (event == nlohmann::json::parse_event_t::object_end) {
+          if (!seen_stack.empty()) {
+            seen_stack.pop_back();
+          }
+        } else if (event == nlohmann::json::parse_event_t::key) {
+          if (!seen_stack.empty() &&
+              !seen_stack.back().insert(parsed.get<std::string>()).second) {
+            throw std::invalid_argument(path.string() + ": duplicate JSON key '" +
+                                        parsed.get<std::string>() + "'");
+          }
+        }
+        return true;
+      };
+  nlohmann::json document;
+  try {
+    document = nlohmann::json::parse(text.begin(), text.end(), callback, true,
+                                     false);
+  } catch (const nlohmann::json::exception& error) {
+    throw std::invalid_argument(std::string(label) + ": " + error.what());
+  }
+  if (!document.is_object()) {
+    throw std::invalid_argument(path.string() + ": root must be a JSON object");
+  }
+  return document;
+}
+
+[[nodiscard]] std::string require_nonempty_json_string(
+    const nlohmann::json& manifest, const char* key,
+    const std::filesystem::path& path) {
+  const auto it = manifest.find(key);
+  if (it == manifest.end() || !it->is_string() ||
+      it->get_ref<const std::string&>().empty()) {
     throw std::invalid_argument(path.string() + ": missing bundle field '" +
                                 key + "'");
   }
+  return it->get<std::string>();
 }
 
 template <std::size_t Rows, std::size_t Cols>
@@ -308,25 +347,29 @@ PreparedStereoCalibration load_and_prepare_active_calibration(
     const std::uint32_t matching_width,
     const std::uint32_t matching_height) {
   const auto manifest_path = bundle_path / "manifest.json";
-  YAML::Node manifest;
-  try {
-    manifest = YAML::Load(read_file(manifest_path));
-  } catch (const YAML::Exception& error) {
-    throw std::invalid_argument("calibration manifest error: " +
-                                std::string(error.what()));
-  }
-  if (!manifest.IsMap() || !manifest["schema_version"] ||
-      manifest["schema_version"].as<std::uint32_t>() != 1U ||
-      !manifest["assets"] || !manifest["assets"].IsMap() ||
-      manifest["assets"].size() != 3U) {
+  const auto manifest = parse_strict_json_object(
+      read_file(manifest_path), manifest_path, "calibration manifest error");
+  const auto schema_it = manifest.find("schema_version");
+  const auto assets_it = manifest.find("assets");
+  if (schema_it == manifest.end() || schema_it->is_boolean() ||
+      !schema_it->is_number_integer() || schema_it->get<std::int64_t>() != 1 ||
+      assets_it == manifest.end() || !assets_it->is_object() ||
+      assets_it->size() != 3U) {
     throw std::invalid_argument(manifest_path.string() +
                                 ": invalid bundle schema or asset manifest");
   }
-  for (const auto* key : {"bundle_id", "unit_id", "left_camera_id",
-                          "right_camera_id", "preset_id", "authority"}) {
-    require_nonempty_scalar(manifest, key, manifest_path);
-  }
-  const auto bundle_id = manifest["bundle_id"].as<std::string>();
+  const auto bundle_id =
+      require_nonempty_json_string(manifest, "bundle_id", manifest_path);
+  const auto unit_id =
+      require_nonempty_json_string(manifest, "unit_id", manifest_path);
+  const auto left_camera_id =
+      require_nonempty_json_string(manifest, "left_camera_id", manifest_path);
+  const auto right_camera_id =
+      require_nonempty_json_string(manifest, "right_camera_id", manifest_path);
+  const auto preset_id =
+      require_nonempty_json_string(manifest, "preset_id", manifest_path);
+  const auto manifest_authority =
+      require_nonempty_json_string(manifest, "authority", manifest_path);
   (void)calibration_identity_from_sha256(bundle_id);
   const auto canonical = std::filesystem::canonical(bundle_path);
   if (canonical.filename() != bundle_id) {
@@ -334,32 +377,31 @@ PreparedStereoCalibration load_and_prepare_active_calibration(
         "activated calibration directory does not match its bundle identity");
   }
   const auto expected_name = authority_name(expected_authority);
-  if (manifest["authority"].as<std::string>() != expected_name) {
+  if (manifest_authority != expected_name) {
     throw std::invalid_argument(
         "activated calibration namespace and authority disagree");
   }
   for (const auto* name : {"front_left.yaml", "front_right.yaml",
                            "validation.json"}) {
-    const auto expected = manifest["assets"][name];
-    if (!expected || !expected.IsScalar()) {
+    const auto expected = assets_it->find(name);
+    if (expected == assets_it->end() || !expected->is_string() ||
+        expected->get_ref<const std::string&>().empty()) {
       throw std::invalid_argument(manifest_path.string() +
                                   ": missing asset hash for " + name);
     }
     const auto actual = config::sha256_hex(read_file(bundle_path / name));
-    if (actual != expected.as<std::string>()) {
+    if (actual != expected->get_ref<const std::string&>()) {
       throw std::invalid_argument("activated calibration asset hash mismatch: " +
                                   std::string(name));
     }
   }
-  YAML::Node validation;
-  try {
-    validation = YAML::Load(read_file(bundle_path / "validation.json"));
-  } catch (const YAML::Exception& error) {
-    throw std::invalid_argument("calibration validation record error: " +
-                                std::string(error.what()));
-  }
-  if (!validation.IsMap() || !validation["status"] ||
-      validation["status"].as<std::string>() != "pass") {
+  const auto validation_path = bundle_path / "validation.json";
+  const auto validation = parse_strict_json_object(
+      read_file(validation_path), validation_path,
+      "calibration validation record error");
+  const auto status_it = validation.find("status");
+  if (status_it == validation.end() || !status_it->is_string() ||
+      status_it->get_ref<const std::string&>() != "pass") {
     throw std::invalid_argument(
         "activated calibration validation record did not pass");
   }
@@ -371,10 +413,10 @@ PreparedStereoCalibration load_and_prepare_active_calibration(
         "calibration documents and bundle authority disagree");
   }
   result.bundle_id = bundle_id;
-  result.unit_id = manifest["unit_id"].as<std::string>();
-  result.left_camera_id = manifest["left_camera_id"].as<std::string>();
-  result.right_camera_id = manifest["right_camera_id"].as<std::string>();
-  result.preset_id = manifest["preset_id"].as<std::string>();
+  result.unit_id = unit_id;
+  result.left_camera_id = left_camera_id;
+  result.right_camera_id = right_camera_id;
+  result.preset_id = preset_id;
   result.identity = calibration_identity_from_sha256(bundle_id);
   result.image_view.identity = result.identity;
   result.matching_view.identity = result.identity;

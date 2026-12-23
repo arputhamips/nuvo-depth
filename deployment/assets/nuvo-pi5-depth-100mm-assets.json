@@ -12,8 +12,8 @@
       "source_group": "package",
       "source": "config/nuvo_pi5_depth_100mm.yaml",
       "destination": "config/nuvo_pi5_depth_100mm.yaml",
-      "bytes": 3409,
-      "sha256": "0698563377e3375502e20ad0dd4b98bf3891661d3f52c7cdf1b27c5b18953b81"
+      "bytes": 2551,
+      "sha256": "2768e2b42c3596bc3a35d6596536663c395073383b737a0d75ce98373eae0562"
     },
     {
       "source_group": "package",

@@ -1,5 +1,4 @@
 #include "depthd/stereo_backend.hpp"
-#include "depthd/contract.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -26,6 +25,8 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
+constexpr float kRectifiedFocalLengthPx = 441.79166212F;
+constexpr float kBaselineM = 0.09969375F;
 
 struct Options {
   std::filesystem::path left;
@@ -181,7 +182,7 @@ void save_outputs(const std::filesystem::path& directory, const cv::Mat& left,
                 cv::Scalar(std::numeric_limits<float>::quiet_NaN()));
   const cv::Mat depth_valid =
       valid & (disparity_mat < static_cast<float>(full_disparity_limit));
-  cv::divide(depthd::kRectifiedFocalLengthPx * depthd::kBaselineM,
+  cv::divide(kRectifiedFocalLengthPx * kBaselineM,
              disparity_mat, depth, 1.0, CV_32F);
   depth.setTo(std::numeric_limits<float>::quiet_NaN(), depth_valid == 0);
   std::ofstream depth_raw(directory / "depth_m_float32.bin", std::ios::binary);
@@ -189,7 +190,7 @@ void save_outputs(const std::filesystem::path& directory, const cv::Mat& left,
                   static_cast<std::streamsize>(depth.total() * sizeof(float)));
 
   const float minimum_depth_m =
-      depthd::kRectifiedFocalLengthPx * depthd::kBaselineM /
+      kRectifiedFocalLengthPx * kBaselineM /
       static_cast<float>(full_disparity_limit);
   constexpr float maximum_depth_m = 8.0F;
   cv::Mat depth_normalized = cv::Mat::zeros(depth.size(), CV_8UC1);
@@ -245,17 +246,52 @@ int main(int argc, char** argv) {
     config.uniqueness_ratio = options.uniqueness_ratio;
     config.speckle_window_size = options.speckle_window_size;
     config.speckle_range = options.speckle_range;
-    auto backend = depthd::make_cpu_sgbm_backend(config);
+    auto backend = depthd::make_cpu_sgbm_native_backend(config);
+    const auto native_metadata = backend->metadata();
+    const auto native_pixels =
+        static_cast<std::size_t>(native_metadata.grid.width) *
+        native_metadata.grid.height;
+    const auto input_grid = depthd::make_reference_grid(
+        static_cast<std::uint32_t>(left.cols),
+        static_cast<std::uint32_t>(left.rows));
+    const bool resampled =
+        !depthd::same_grid(native_metadata.grid, input_grid);
     std::vector<float> disparity(static_cast<std::size_t>(left.total()),
                                  std::numeric_limits<float>::quiet_NaN());
-    const depthd::MutableDisparityView output{
-        disparity.data(), static_cast<std::uint32_t>(left.cols),
-        static_cast<std::uint32_t>(left.rows),
-        static_cast<std::size_t>(left.cols)};
+    std::vector<std::uint8_t> confidence(static_cast<std::size_t>(left.total()));
+    std::vector<std::uint8_t> validity(static_cast<std::size_t>(left.total()));
+    std::vector<float> native_disparity(resampled ? native_pixels : 0U);
+    std::vector<std::uint8_t> native_confidence(resampled ? native_pixels : 0U);
+    std::vector<std::uint8_t> native_validity(resampled ? native_pixels : 0U);
+    const depthd::MutableDisparityProductsView native_output{
+        {resampled ? native_disparity.data() : disparity.data(),
+         native_metadata.grid, native_metadata.grid.width},
+        {resampled ? native_confidence.data() : confidence.data(),
+         native_metadata.grid, native_metadata.grid.width},
+        {resampled ? native_validity.data() : validity.data(),
+         native_metadata.grid, native_metadata.grid.width}};
+    const depthd::MutableDisparityProductsView full_output{
+        {disparity.data(), input_grid, input_grid.width},
+        {confidence.data(), input_grid, input_grid.width},
+        {validity.data(), input_grid, input_grid.width}};
+    const auto run_once = [&](depthd::StereoBackendStats& out_stats) {
+      backend->process_native(view_of(left), view_of(right), native_output,
+                              out_stats);
+      if (resampled) {
+        depthd::resample_disparity_invalid_aware(
+            {native_disparity.data(), native_metadata.grid,
+             native_metadata.grid.width},
+            {native_confidence.data(), native_metadata.grid,
+             native_metadata.grid.width},
+            {native_validity.data(), native_metadata.grid,
+             native_metadata.grid.width},
+            full_output);
+      }
+    };
 
     depthd::StereoBackendStats stats;
     for (int index = 0; index < options.warmup; ++index) {
-      backend->process(view_of(left), view_of(right), output, stats);
+      run_once(stats);
     }
 
     std::vector<double> preprocess;
@@ -273,7 +309,7 @@ int main(int argc, char** argv) {
     const std::clock_t cpu_started = std::clock();
     int deadline_misses = 0;
     for (int index = 0; index < options.iterations; ++index) {
-      backend->process(view_of(left), view_of(right), output, stats);
+      run_once(stats);
       preprocess.push_back(stats.preprocess_ms);
       match.push_back(stats.match_ms);
       postprocess.push_back(stats.postprocess_ms);

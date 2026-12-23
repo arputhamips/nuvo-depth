@@ -13,8 +13,6 @@ option(DEPTHD_WITH_CONFIG
   "Build the native yaml-cpp configuration preflight" OFF)
 option(DEPTHD_WITH_PI5_CAPTURE
   "Build the native Raspberry Pi 5 libcamera/GPIO capture smoke path" OFF)
-option(DEPTHD_WITH_EGL_GL_DMABUF_RECTIFICATION
-  "Build the Pi EGL/OpenGL ES DMABUF rectification backend" OFF)
 option(DEPTHD_WITH_GATEWAY
   "Build the native HTTPS gateway" OFF)
 option(DEPTHD_WITH_FFMPEG_ENCODER
@@ -34,23 +32,21 @@ endif()
 
 if(DEPTHD_MINIMAL_PACKAGE)
   if(NOT DEPTHD_WITH_CONFIG OR NOT DEPTHD_WITH_OPENCV OR
-     NOT DEPTHD_WITH_PI5_CAPTURE OR DEPTHD_WITH_EGL_GL_DMABUF_RECTIFICATION OR
+     NOT DEPTHD_WITH_PI5_CAPTURE OR
      NOT DEPTHD_WITH_SYSTEMD OR DEPTHD_WITH_GATEWAY OR
      DEPTHD_WITH_FFMPEG_ENCODER OR DEPTHD_PRODUCTION_BUILD)
-    message(FATAL_ERROR "Minimal Pi packages require config, OpenCV, Pi capture and systemd; GPU rectification, gateway, encoder and appliance production mode must be OFF")
+    message(FATAL_ERROR "Minimal Pi packages require config, OpenCV, Pi capture and systemd; gateway, encoder and appliance production mode must be OFF")
   endif()
 endif()
 
 if(DEPTHD_PRODUCTION_BUILD)
   if(NOT DEPTHD_WITH_CONFIG OR NOT DEPTHD_WITH_OPENCV OR
      NOT DEPTHD_WITH_PI5_CAPTURE OR
-     NOT DEPTHD_WITH_EGL_GL_DMABUF_RECTIFICATION OR
      NOT DEPTHD_WITH_GATEWAY OR NOT DEPTHD_WITH_FFMPEG_ENCODER OR
      NOT DEPTHD_WITH_SYSTEMD)
     message(FATAL_ERROR
       "DEPTHD_PRODUCTION_BUILD requires config, OpenCV, Pi 5 capture, "
-      "EGL/GLES DMABUF rectification, FFmpeg encoding, HTTPS gateway, "
-      "and systemd support")
+      "FFmpeg encoding, HTTPS gateway, and systemd support")
   endif()
 endif()
 
@@ -67,6 +63,10 @@ function(depthd_enable_warnings target)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
   endif()
 endfunction()
+
+if(DEPTHD_WITH_OPENCV OR DEPTHD_WITH_CONFIG OR DEPTHD_WITH_GATEWAY OR DEPTHD_WITH_FFMPEG_ENCODER)
+  find_package(nlohmann_json 3.10 REQUIRED)
+endif()
 
 if(DEPTHD_WITH_CONFIG)
   find_package(yaml-cpp CONFIG QUIET)
@@ -107,11 +107,6 @@ if(DEPTHD_WITH_CONFIG)
   depthd_enable_warnings(depthd)
 endif()
 
-add_library(depthd_contract STATIC
-  src/contract.cpp
-)
-add_library(depthd::contract ALIAS depthd_contract)
-
 add_library(depthd_products STATIC
   src/products.cpp
   src/depth_conversion.cpp
@@ -120,7 +115,6 @@ add_library(depthd::products ALIAS depthd_products)
 
 add_library(depthd_rectification STATIC
   src/rectification_backend.cpp
-  src/egl_gl_dmabuf_rectification_backend.cpp
 )
 add_library(depthd::rectification ALIAS depthd_rectification)
 
@@ -168,8 +162,9 @@ if(DEPTHD_WITH_CONFIG)
       $<INSTALL_INTERFACE:include>
   )
   target_compile_features(depthd_exposure_control PUBLIC cxx_std_20)
-  target_link_libraries(depthd_exposure_control PUBLIC
-    depthd::runtime ${DEPTHD_YAML_CPP_TARGET}
+  target_link_libraries(depthd_exposure_control
+    PUBLIC depthd::runtime
+    PRIVATE nlohmann_json::nlohmann_json
   )
   depthd_enable_warnings(depthd_exposure_control)
   if(TARGET depthd)
@@ -193,9 +188,9 @@ if(DEPTHD_WITH_FFMPEG_ENCODER)
       $<INSTALL_INTERFACE:include>
   )
   target_compile_features(depthd_image_encoder PUBLIC cxx_std_20)
-  target_link_libraries(depthd_image_encoder PUBLIC
-    depthd::runtime ${DEPTHD_YAML_CPP_TARGET}
-    PRIVATE PkgConfig::DEPTHD_FFMPEG Threads::Threads
+  target_link_libraries(depthd_image_encoder
+    PUBLIC depthd::runtime
+    PRIVATE PkgConfig::DEPTHD_FFMPEG Threads::Threads nlohmann_json::nlohmann_json
   )
   depthd_enable_warnings(depthd_image_encoder)
   if(TARGET depthd)
@@ -205,7 +200,6 @@ if(DEPTHD_WITH_FFMPEG_ENCODER)
 endif()
 
 add_library(depthd_ipc_v2 STATIC
-  src/ipc_v2.cpp
   platform/linux/local_ipc.cpp
 )
 add_library(depthd::ipc_v2 ALIAS depthd_ipc_v2)
@@ -296,6 +290,7 @@ if(DEPTHD_WITH_GATEWAY)
   target_compile_features(nuvo-gateway PRIVATE cxx_std_20)
   target_link_libraries(nuvo-gateway PRIVATE
     Boost::headers OpenSSL::SSL OpenSSL::Crypto Threads::Threads
+    nlohmann_json::nlohmann_json
     depthd::local_frame_server
     depthd::gateway
   )
@@ -334,14 +329,6 @@ if(DEPTHD_WITH_SYSTEMD)
   target_link_libraries(depthd PRIVATE PkgConfig::DEPTHD_SYSTEMD)
   target_compile_definitions(depthd PRIVATE DEPTHD_WITH_SYSTEMD=1)
 endif()
-
-target_include_directories(depthd_contract
-  PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
-)
-target_compile_features(depthd_contract PUBLIC cxx_std_20)
-depthd_enable_warnings(depthd_contract)
 
 target_include_directories(depthd_products
   PUBLIC
@@ -391,9 +378,9 @@ if(DEPTHD_WITH_OPENCV)
     )
     target_compile_features(depthd_cpu_sgbm PUBLIC cxx_std_20)
     target_include_directories(depthd_cpu_sgbm SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
-    target_link_libraries(depthd_cpu_sgbm PUBLIC
-      depthd::contract depthd::products
-      PRIVATE ${OpenCV_LIBS}
+    target_link_libraries(depthd_cpu_sgbm
+      PUBLIC depthd::products
+      PRIVATE ${OpenCV_LIBS} nlohmann_json::nlohmann_json
     )
     depthd_enable_warnings(depthd_cpu_sgbm)
 
@@ -409,9 +396,9 @@ if(DEPTHD_WITH_OPENCV)
         ${OpenCV_INCLUDE_DIRS}
       )
       target_compile_features(depthd_calibration_store PUBLIC cxx_std_20)
-      target_link_libraries(depthd_calibration_store PUBLIC
-        depthd::config depthd::products depthd::rectification
-        PRIVATE ${OpenCV_LIBS}
+      target_link_libraries(depthd_calibration_store
+        PUBLIC depthd::config depthd::products depthd::rectification
+        PRIVATE ${OpenCV_LIBS} nlohmann_json::nlohmann_json
       )
       depthd_enable_warnings(depthd_calibration_store)
 
@@ -470,53 +457,6 @@ if(TARGET depthd_image_encoder)
   depthd_enable_warnings(depthd_encoder_benchmark)
 endif()
 
-if(DEPTHD_WITH_EGL_GL_DMABUF_RECTIFICATION)
-  if(NOT UNIX)
-    message(FATAL_ERROR
-      "DEPTHD_WITH_EGL_GL_DMABUF_RECTIFICATION requires Linux DMABUF support")
-  endif()
-  if(NOT TARGET depthd_opencv_rectification)
-    message(FATAL_ERROR
-      "DEPTHD_WITH_EGL_GL_DMABUF_RECTIFICATION requires the cpu_opencv fallback")
-  endif()
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(DEPTHD_EGL REQUIRED IMPORTED_TARGET egl)
-  pkg_check_modules(DEPTHD_GLESV2 REQUIRED IMPORTED_TARGET glesv2)
-
-  add_library(depthd_egl_gl_dmabuf_rectification STATIC
-    src/egl_gl_dmabuf_platform.cpp
-  )
-  add_library(depthd::egl_gl_dmabuf_rectification ALIAS
-    depthd_egl_gl_dmabuf_rectification)
-  target_include_directories(depthd_egl_gl_dmabuf_rectification
-    PUBLIC
-      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-      $<INSTALL_INTERFACE:include>
-  )
-  target_compile_features(depthd_egl_gl_dmabuf_rectification PUBLIC cxx_std_20)
-  target_link_libraries(depthd_egl_gl_dmabuf_rectification
-    PUBLIC depthd::rectification
-    PRIVATE
-      depthd::opencv_rectification
-      PkgConfig::DEPTHD_EGL
-      PkgConfig::DEPTHD_GLESV2
-  )
-  set_target_properties(depthd_egl_gl_dmabuf_rectification PROPERTIES
-    POSITION_INDEPENDENT_CODE ON
-  )
-  depthd_enable_warnings(depthd_egl_gl_dmabuf_rectification)
-
-  if(TARGET depthd_runtime_factory)
-    target_link_libraries(depthd_runtime_factory PRIVATE
-      depthd::egl_gl_dmabuf_rectification
-    )
-    target_compile_definitions(depthd_runtime_factory PRIVATE
-      DEPTHD_RUNTIME_WITH_EGL_GL=1
-    )
-  endif()
-
-endif()
-
 # This is a private runtime directory, not an ABI-dependent public library
 # location. Keep it stable across arm64 and build hosts so the unit never needs
 # a CMake multiarch triplet.
@@ -549,11 +489,7 @@ if(DEPTHD_MINIMAL_PACKAGE)
   install(FILES deployment/systemd/nuvo-depth-minimal.service DESTINATION "lib/systemd/system" RENAME nuvo-depthd-native.service)
   install(FILES deployment/systemd/nuvo-depth-minimal.sysusers.conf DESTINATION "lib/sysusers.d" RENAME nuvo-depth.conf)
   install(FILES deployment/systemd/nuvo-depth-minimal.tmpfiles.conf DESTINATION "lib/tmpfiles.d" RENAME nuvo-depth.conf)
-  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/config/nuvo_pi5_depth_100mm.yaml" DEPTHD_MINIMAL_CONFIG)
-  string(REPLACE "fallback_backend: egl_gl_dmabuf" "fallback_backend: cpu_opencv" DEPTHD_MINIMAL_CONFIG "${DEPTHD_MINIMAL_CONFIG}")
-  string(REPLACE "allow_fallback: true" "allow_fallback: false" DEPTHD_MINIMAL_CONFIG "${DEPTHD_MINIMAL_CONFIG}")
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/minimal-daemon.yaml" "${DEPTHD_MINIMAL_CONFIG}")
-  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/minimal-daemon.yaml" DESTINATION "${CMAKE_INSTALL_FULL_SYSCONFDIR}/nuvo-depth" RENAME daemon.yaml)
+  install(FILES config/nuvo_pi5_depth_100mm.yaml DESTINATION "${CMAKE_INSTALL_FULL_SYSCONFDIR}/nuvo-depth" RENAME daemon.yaml)
   install(FILES config/stereo.json config/exposure.json DESTINATION "${CMAKE_INSTALL_FULL_SYSCONFDIR}/nuvo-depth")
   install(FILES config/calibration/nuvo_depth_100mm/front_left.yaml config/calibration/nuvo_depth_100mm/front_right.yaml
     DESTINATION "${CMAKE_INSTALL_DATADIR}/nuvo-depth/calibration")
@@ -647,7 +583,7 @@ install(FILES
 install(FILES config/calibration/pi5-profile-matrix.example.json
   DESTINATION "${CMAKE_INSTALL_DATADIR}/nuvo-depth/calibration"
 )
-install(FILES config/nuvo_pi5_depth_100mm.yaml config/appliance.yaml
+install(FILES config/nuvo_pi5_depth_100mm.yaml
   config/encoding.json config/stereo.json config/exposure.json
   config/gateway-qualification.example.json
   deployment/systemd/nuvo-depth-robot-affinity.conf
@@ -720,8 +656,6 @@ install(FILES
   DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/nuvo-depth"
 )
 install(PROGRAMS
-  tools/pi/capture_stream_profile.py
-  tools/pi/capture_rectified_pair.py
   tools/pi/stereo_auto_exposure.py
   tools/pi/validate_exposure_live.py
   DESTINATION "${DEPTHD_LIBEXEC_DIR}"
@@ -917,10 +851,6 @@ if(BUILD_TESTING)
     )
   endif()
 
-  add_executable(depthd_contract_test tests/contract_test.cpp)
-  target_link_libraries(depthd_contract_test PRIVATE depthd::contract)
-  add_test(NAME depthd_contract_test COMMAND depthd_contract_test)
-
   add_executable(depthd_products_test tests/products_test.cpp)
   target_link_libraries(depthd_products_test PRIVATE depthd::products)
   depthd_enable_warnings(depthd_products_test)
@@ -977,17 +907,23 @@ if(BUILD_TESTING)
     add_test(NAME depthd_image_encoder_test COMMAND depthd_image_encoder_test)
   endif()
 
-  add_executable(depthd_ipc_v2_test tests/ipc_v2_test.cpp)
-  target_link_libraries(depthd_ipc_v2_test PRIVATE depthd::ipc_v2)
-  depthd_enable_warnings(depthd_ipc_v2_test)
-  add_test(NAME depthd_ipc_v2_test COMMAND depthd_ipc_v2_test)
-
   add_executable(depthd_wire_protocol_test tests/wire_protocol_test.cpp)
   target_link_libraries(depthd_wire_protocol_test PRIVATE
-    depthd::wire_protocol
+    depthd::wire_protocol nuvo::depth
   )
   depthd_enable_warnings(depthd_wire_protocol_test)
   add_test(NAME depthd_wire_protocol_test COMMAND depthd_wire_protocol_test)
+
+  add_executable(nuvo_stream_decoder_public_header_test
+    tests/public_stream_decoder_header_test.cpp
+  )
+  target_link_libraries(nuvo_stream_decoder_public_header_test PRIVATE
+    nuvo::depth
+  )
+  depthd_enable_warnings(nuvo_stream_decoder_public_header_test)
+  add_test(NAME nuvo_stream_decoder_public_header_test
+    COMMAND nuvo_stream_decoder_public_header_test
+  )
 
   add_executable(depthd_frame_wire_test tests/frame_wire_test.cpp)
   target_link_libraries(depthd_frame_wire_test PRIVATE depthd::wire_protocol)
@@ -1053,17 +989,6 @@ if(BUILD_TESTING)
   depthd_enable_warnings(depthd_rectification_backend_test)
   add_test(NAME depthd_rectification_backend_test
     COMMAND depthd_rectification_backend_test
-  )
-
-  add_executable(depthd_egl_gl_dmabuf_rectification_backend_test
-    tests/egl_gl_dmabuf_rectification_backend_test.cpp
-  )
-  target_link_libraries(depthd_egl_gl_dmabuf_rectification_backend_test
-    PRIVATE depthd::rectification
-  )
-  depthd_enable_warnings(depthd_egl_gl_dmabuf_rectification_backend_test)
-  add_test(NAME depthd_egl_gl_dmabuf_rectification_backend_test
-    COMMAND depthd_egl_gl_dmabuf_rectification_backend_test
   )
 
   if(UNIX)
@@ -1193,34 +1118,3 @@ if(BUILD_TESTING)
     endif()
   endforeach()
 endif()
-
-set(CPACK_GENERATOR "DEB")
-set(CPACK_PACKAGE_NAME "nuvo-depthd")
-set(CPACK_PACKAGE_HOMEPAGE_URL "https://nuvohardware.com/")
-set(CPACK_PACKAGE_CONTACT "NuvoHardware")
-set(CPACK_DEBIAN_PACKAGE_MAINTAINER "NuvoHardware")
-set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
-set(DEPTHD_PACKAGE_REVISION "" CACHE STRING
-  "Clean Git revision embedded in the Debian package version")
-if(DEPTHD_PACKAGE_REVISION)
-  string(LENGTH "${DEPTHD_PACKAGE_REVISION}" DEPTHD_PACKAGE_REVISION_LENGTH)
-  if(NOT DEPTHD_PACKAGE_REVISION MATCHES "^[0-9a-f]+$" OR
-     DEPTHD_PACKAGE_REVISION_LENGTH LESS 7 OR
-     DEPTHD_PACKAGE_REVISION_LENGTH GREATER 40)
-    message(FATAL_ERROR "DEPTHD_PACKAGE_REVISION must be a lowercase Git SHA")
-  endif()
-  set(CPACK_PACKAGE_VERSION
-    "${PROJECT_VERSION}+git${DEPTHD_PACKAGE_REVISION}")
-endif()
-set(CPACK_DEBIAN_PACKAGE_DEPENDS
-  "python3, python3-numpy, python3-opencv (>= 4.6), python3-yaml, python3-picamera2, libegl1, libgles2"
-)
-if(DEPTHD_PACKAGE_REVISION AND
-   NOT DEPTHD_WITH_EGL_GL_DMABUF_RECTIFICATION)
-  message(FATAL_ERROR
-    "Production packages require DEPTHD_WITH_EGL_GL_DMABUF_RECTIFICATION=ON")
-endif()
-set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
-  "Native 100 mm stereo depth camera daemon for Raspberry Pi 5"
-)
-include(CPack)

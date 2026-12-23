@@ -60,9 +60,27 @@ int nuvo_stream_decoder_ready(const nuvo_stream_decoder* decoder) {
   return decoder != nullptr && decoder->message.has_value();
 }
 
+uint16_t nuvo_stream_decoder_version_major(const nuvo_stream_decoder* decoder) {
+  return decoder != nullptr && decoder->message
+             ? decoder->message->header.major
+             : 0U;
+}
+
+uint16_t nuvo_stream_decoder_version_minor(const nuvo_stream_decoder* decoder) {
+  return decoder != nullptr && decoder->message
+             ? decoder->message->header.minor
+             : 0U;
+}
+
 uint16_t nuvo_stream_decoder_kind(const nuvo_stream_decoder* decoder) {
   return decoder != nullptr && decoder->message
              ? static_cast<uint16_t>(decoder->message->header.kind)
+             : 0U;
+}
+
+uint16_t nuvo_stream_decoder_flags(const nuvo_stream_decoder* decoder) {
+  return decoder != nullptr && decoder->message
+             ? decoder->message->header.flags
              : 0U;
 }
 

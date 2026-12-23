@@ -37,9 +37,12 @@ std::string mark_suffix(const YAML::Mark& mark) {
          std::to_string(mark.column + 1);
 }
 
-void check_mapping(const YAML::Node& node, const std::string& path,
-                   const std::initializer_list<std::string_view> keys,
-                   const std::initializer_list<std::string_view> optional = {}) {
+void check_mapping(
+    const YAML::Node& node, const std::string& path,
+    const std::initializer_list<std::string_view> keys,
+    const std::initializer_list<std::string_view> optional = {},
+    const std::initializer_list<std::string_view> deprecated = {},
+    std::vector<ConfigWarning>* warnings = nullptr) {
   if (!node || !node.IsMap()) {
     validation_error(path, "expected a mapping");
   }
@@ -50,6 +53,10 @@ void check_mapping(const YAML::Node& node, const std::string& path,
   }
   for (const auto key : optional) {
     allowed.emplace(key);
+  }
+  std::set<std::string, std::less<>> retired;
+  for (const auto key : deprecated) {
+    retired.emplace(key);
   }
 
   std::set<std::string, std::less<>> seen;
@@ -62,6 +69,13 @@ void check_mapping(const YAML::Node& node, const std::string& path,
     if (!seen.emplace(key).second) {
       validation_error(key_path, "duplicate key");
     }
+    if (retired.contains(key)) {
+      if (warnings != nullptr) {
+        warnings->push_back(
+            {key_path, "deprecated schema-v1 key ignored by native runtime"});
+      }
+      continue;
+    }
     if (!allowed.contains(key)) {
       validation_error(key_path, "unknown key");
     }
@@ -69,8 +83,9 @@ void check_mapping(const YAML::Node& node, const std::string& path,
 
   for (const auto key : keys) {
     if (!seen.contains(key)) {
-      validation_error(path.empty() ? std::string(key) : path + "." + std::string(key),
-                       "missing required key");
+      validation_error(
+          path.empty() ? std::string(key) : path + "." + std::string(key),
+          "missing required key");
     }
   }
 }
@@ -205,7 +220,7 @@ CalibrationStatus read_calibration_status(const YAML::Node& node,
   validation_error(path, "unknown calibration status '" + value + "'");
 }
 
-LegacyProductV1 parse_product(const YAML::Node& node) {
+ProductConfig parse_product(const YAML::Node& node) {
   constexpr auto path = "product";
   check_mapping(node, path, {"platform", "role", "profile_id"});
   return {read_string(child(node, "platform"), "product.platform"),
@@ -213,12 +228,12 @@ LegacyProductV1 parse_product(const YAML::Node& node) {
           read_string(child(node, "profile_id"), "product.profile_id")};
 }
 
-LegacyRigV1 parse_rig(const YAML::Node& node) {
+RigConfig parse_rig(const YAML::Node& node) {
   constexpr auto path = "rig";
   check_mapping(node, path,
                 {"sensor", "camera_count", "baseline_m",
                  "calibration_status"});
-  LegacyRigV1 result;
+  RigConfig result;
   result.sensor = read_string(child(node, "sensor"), "rig.sensor");
   result.camera_count =
       read_u32(child(node, "camera_count"), "rig.camera_count");
@@ -228,20 +243,18 @@ LegacyRigV1 parse_rig(const YAML::Node& node) {
   return result;
 }
 
-LegacyHardwareTriggerV1 parse_hardware_trigger(const YAML::Node& node) {
+HardwareTriggerConfig parse_hardware_trigger(
+    const YAML::Node& node, std::vector<ConfigWarning>& warnings) {
   constexpr auto path = "capture.hardware_trigger";
   check_mapping(node, path,
-                {"enabled", "driver_mode", "requires_always_on_overlay",
-                 "gpiochip", "line", "idle_level", "active_level",
-                 "pulse_width_us", "startup_priming_pulses",
-                 "pair_tolerance_us"});
-  LegacyHardwareTriggerV1 result;
+                {"enabled", "driver_mode", "gpiochip", "line", "idle_level",
+                 "active_level", "pulse_width_us", "startup_priming_pulses",
+                 "pair_tolerance_us"},
+                {}, {"requires_always_on_overlay"}, &warnings);
+  HardwareTriggerConfig result;
   result.enabled = read_bool(child(node, "enabled"), path + std::string(".enabled"));
   result.driver_mode =
       read_string(child(node, "driver_mode"), path + std::string(".driver_mode"));
-  result.requires_always_on_overlay = read_bool(
-      child(node, "requires_always_on_overlay"),
-      path + std::string(".requires_always_on_overlay"));
   result.gpiochip =
       read_string(child(node, "gpiochip"), path + std::string(".gpiochip"));
   result.line = read_u32(child(node, "line"), path + std::string(".line"));
@@ -260,7 +273,7 @@ LegacyHardwareTriggerV1 parse_hardware_trigger(const YAML::Node& node) {
   return result;
 }
 
-LegacyAutoExposureV1 parse_auto_exposure(const YAML::Node& node) {
+AutoExposureConfig parse_auto_exposure(const YAML::Node& node) {
   constexpr auto path = "capture.auto_exposure";
   check_mapping(node, path,
                 {"enabled", "metering_roi", "target_median",
@@ -268,7 +281,7 @@ LegacyAutoExposureV1 parse_auto_exposure(const YAML::Node& node) {
                  "max_clipped_fraction", "min_shutter_us", "max_shutter_us",
                  "min_analogue_gain", "max_analogue_gain",
                  "update_interval_frames", "settle_frames_after_update"});
-  LegacyAutoExposureV1 result;
+  AutoExposureConfig result;
   result.enabled = read_bool(child(node, "enabled"), path + std::string(".enabled"));
   result.metering_roi = read_u32_sequence(
       child(node, "metering_roi"), path + std::string(".metering_roi"), 4);
@@ -303,19 +316,21 @@ LegacyAutoExposureV1 parse_auto_exposure(const YAML::Node& node) {
   return result;
 }
 
-LegacyCaptureV1 parse_capture(const YAML::Node& node) {
+CaptureConfig parse_capture(const YAML::Node& node,
+                            std::vector<ConfigWarning>& warnings) {
   constexpr auto path = "capture";
   check_mapping(
       node, path,
       {"backend", "left_camera_index", "right_camera_index", "width",
-       "height", "stream_profile", "main_pixel_format", "depth_plane",
-       "left_color_stream", "left_color_pixel_format",
-       "left_color_memory_order", "right_color_stream_enabled",
-       "colour_space", "orientation_degrees", "target_hz", "buffer_count",
-       "handoff", "zero_copy_camera_input", "hardware_trigger",
-       "exposure_time_us", "analogue_gain", "colour_gains",
-       "auto_exposure"});
-  LegacyCaptureV1 result;
+       "height", "main_pixel_format", "colour_space", "orientation_degrees",
+       "target_hz", "buffer_count", "hardware_trigger", "exposure_time_us",
+       "analogue_gain", "colour_gains", "auto_exposure"},
+      {},
+      {"stream_profile", "depth_plane", "left_color_stream",
+       "left_color_pixel_format", "left_color_memory_order",
+       "right_color_stream_enabled", "handoff", "zero_copy_camera_input"},
+      &warnings);
+  CaptureConfig result;
   result.backend = read_string(child(node, "backend"), "capture.backend");
   result.left_camera_index =
       read_u32(child(node, "left_camera_index"), "capture.left_camera_index");
@@ -323,23 +338,8 @@ LegacyCaptureV1 parse_capture(const YAML::Node& node) {
                                        "capture.right_camera_index");
   result.width = read_u32(child(node, "width"), "capture.width");
   result.height = read_u32(child(node, "height"), "capture.height");
-  result.stream_profile =
-      read_string(child(node, "stream_profile"), "capture.stream_profile");
   result.main_pixel_format = read_string(child(node, "main_pixel_format"),
                                          "capture.main_pixel_format");
-  result.depth_plane =
-      read_string(child(node, "depth_plane"), "capture.depth_plane");
-  result.left_color_stream = read_string(child(node, "left_color_stream"),
-                                         "capture.left_color_stream");
-  result.left_color_pixel_format = read_string(
-      child(node, "left_color_pixel_format"),
-      "capture.left_color_pixel_format");
-  result.left_color_memory_order = read_string(
-      child(node, "left_color_memory_order"),
-      "capture.left_color_memory_order");
-  result.right_color_stream_enabled = read_bool(
-      child(node, "right_color_stream_enabled"),
-      "capture.right_color_stream_enabled");
   result.colour_space =
       read_string(child(node, "colour_space"), "capture.colour_space");
   result.orientation_degrees = read_u32(child(node, "orientation_degrees"),
@@ -348,12 +348,8 @@ LegacyCaptureV1 parse_capture(const YAML::Node& node) {
       read_double(child(node, "target_hz"), "capture.target_hz");
   result.buffer_count =
       read_u32(child(node, "buffer_count"), "capture.buffer_count");
-  result.handoff = read_string(child(node, "handoff"), "capture.handoff");
-  result.zero_copy_camera_input = read_bool(
-      child(node, "zero_copy_camera_input"),
-      "capture.zero_copy_camera_input");
   result.hardware_trigger =
-      parse_hardware_trigger(child(node, "hardware_trigger"));
+      parse_hardware_trigger(child(node, "hardware_trigger"), warnings);
   result.exposure_time_us = read_u32(child(node, "exposure_time_us"),
                                      "capture.exposure_time_us");
   result.analogue_gain =
@@ -364,35 +360,51 @@ LegacyCaptureV1 parse_capture(const YAML::Node& node) {
   return result;
 }
 
-LegacyRectificationV1 parse_rectification(const YAML::Node& node) {
+RectificationConfig parse_rectification(const YAML::Node& node,
+                                        std::vector<ConfigWarning>& warnings) {
   constexpr auto path = "rectification";
   check_mapping(node, path,
                 {"backend", "fallback_backend", "allow_fallback",
-                 "left_calibration", "right_calibration", "map_format",
-                 "depth_preprocessing", "color_rectification"});
-  LegacyRectificationV1 result;
+                 "left_calibration", "right_calibration"},
+                {},
+                {"map_format", "depth_preprocessing", "color_rectification"},
+                &warnings);
+  RectificationConfig result;
   result.backend =
       read_string(child(node, "backend"), "rectification.backend");
   result.fallback_backend = read_string(child(node, "fallback_backend"),
                                         "rectification.fallback_backend");
   result.allow_fallback = read_bool(child(node, "allow_fallback"),
                                     "rectification.allow_fallback");
+  bool deprecated_backend = false;
+  if (result.backend == "egl_gl_dmabuf") {
+    result.backend = "cpu_opencv";
+    deprecated_backend = true;
+    warnings.push_back(
+        {"rectification.backend",
+         "deprecated rectification backend 'egl_gl_dmabuf' mapped to "
+         "'cpu_opencv'"});
+  }
+  if (result.fallback_backend == "egl_gl_dmabuf") {
+    result.fallback_backend = "cpu_opencv";
+    deprecated_backend = true;
+    warnings.push_back(
+        {"rectification.fallback_backend",
+         "deprecated rectification fallback 'egl_gl_dmabuf' mapped to "
+         "'cpu_opencv'"});
+  }
+  if (deprecated_backend && result.backend == result.fallback_backend &&
+      result.allow_fallback) {
+    result.allow_fallback = false;
+  }
   result.left_calibration = read_string(child(node, "left_calibration"),
                                         "rectification.left_calibration");
   result.right_calibration = read_string(child(node, "right_calibration"),
                                          "rectification.right_calibration");
-  result.map_format =
-      read_string(child(node, "map_format"), "rectification.map_format");
-  result.depth_preprocessing = read_string(
-      child(node, "depth_preprocessing"),
-      "rectification.depth_preprocessing");
-  result.color_rectification = read_string(
-      child(node, "color_rectification"),
-      "rectification.color_rectification");
   return result;
 }
 
-LegacyStereoV1 parse_stereo(const YAML::Node& node) {
+StereoConfig parse_stereo(const YAML::Node& node) {
   constexpr auto path = "stereo";
   check_mapping(node, path,
                 {"backend", "baseline_m", "rectified_focal_length_px",
@@ -401,8 +413,9 @@ LegacyStereoV1 parse_stereo(const YAML::Node& node) {
                  "working_disparities", "block_size", "mode",
                  "uniqueness_ratio", "speckle_window_size", "speckle_range",
                  "disparity_12_max_diff", "pre_filter_cap",
-                 "opencv_threads"}, {"median_filter_size"});
-  LegacyStereoV1 result;
+                 "opencv_threads"},
+                {"median_filter_size"});
+  StereoConfig result;
   result.backend = read_string(child(node, "backend"), "stereo.backend");
   result.baseline_m =
       read_double(child(node, "baseline_m"), "stereo.baseline_m");
@@ -445,22 +458,17 @@ LegacyStereoV1 parse_stereo(const YAML::Node& node) {
   return result;
 }
 
-LegacyOutputsV1 parse_outputs(const YAML::Node& node) {
+OutputConfig parse_outputs(const YAML::Node& node,
+                           std::vector<ConfigWarning>& warnings) {
   constexpr auto path = "outputs";
-  // The immutable schema-v1 seed includes these retired adapter keys. Accept
-  // their presence without carrying them into native settings or its digest.
-  check_mapping(node, path,
-                {"disparity_hz", "metric_depth_enabled", "compressed_image_hz",
-                 "jpeg_quality"},
-                {"disparity_topic", "compressed_image_topic", "left_camera_info_topic",
+  check_mapping(node, path, {"compressed_image_hz", "jpeg_quality"}, {},
+                {"disparity_hz", "disparity_topic", "metric_depth_enabled",
+                 "compressed_image_topic", "left_camera_info_topic",
                  "diagnostics_topic", "obstacle_cloud_enabled",
                  "obstacle_cloud_topic", "result_ring_path",
-                 "result_ring_slots", "result_ring_left_mono_enabled"});
-  LegacyOutputsV1 result;
-  result.disparity_hz =
-      read_double(child(node, "disparity_hz"), "outputs.disparity_hz");
-  result.metric_depth_enabled = read_bool(
-      child(node, "metric_depth_enabled"), "outputs.metric_depth_enabled");
+                 "result_ring_slots", "result_ring_left_mono_enabled"},
+                &warnings);
+  OutputConfig result;
   result.compressed_image_hz = read_double(
       child(node, "compressed_image_hz"), "outputs.compressed_image_hz");
   result.jpeg_quality =
@@ -680,32 +688,17 @@ std::string serialize_effective(const EffectiveConfig& config) {
                          capture.right_camera_index);
     append_integer_field(output, first, "width", capture.width);
     append_integer_field(output, first, "height", capture.height);
-    append_string_field(output, first, "stream_profile", capture.stream_profile);
     append_string_field(output, first, "main_pixel_format",
                         capture.main_pixel_format);
-    append_string_field(output, first, "depth_plane", capture.depth_plane);
-    append_string_field(output, first, "left_color_stream",
-                        capture.left_color_stream);
-    append_string_field(output, first, "left_color_pixel_format",
-                        capture.left_color_pixel_format);
-    append_string_field(output, first, "left_color_memory_order",
-                        capture.left_color_memory_order);
-    append_bool_field(output, first, "right_color_stream_enabled",
-                      capture.right_color_stream_enabled);
     append_string_field(output, first, "colour_space", capture.colour_space);
     append_integer_field(output, first, "orientation_degrees",
                          capture.orientation_degrees);
     append_double_field(output, first, "target_hz", capture.target_hz);
     append_integer_field(output, first, "buffer_count", capture.buffer_count);
-    append_string_field(output, first, "handoff", capture.handoff);
-    append_bool_field(output, first, "zero_copy_camera_input",
-                      capture.zero_copy_camera_input);
     append_object_field(output, first, "hardware_trigger", [&](bool& nested) {
       const auto& trigger = capture.hardware_trigger;
       append_bool_field(output, nested, "enabled", trigger.enabled);
       append_string_field(output, nested, "driver_mode", trigger.driver_mode);
-      append_bool_field(output, nested, "requires_always_on_overlay",
-                        trigger.requires_always_on_overlay);
       append_string_field(output, nested, "gpiochip", trigger.gpiochip);
       append_integer_field(output, nested, "line", trigger.line);
       append_string_field(output, nested, "idle_level", trigger.idle_level);
@@ -762,11 +755,6 @@ std::string serialize_effective(const EffectiveConfig& config) {
                         rectification.left_calibration);
     append_string_field(output, first, "right_calibration",
                         rectification.right_calibration);
-    append_string_field(output, first, "map_format", rectification.map_format);
-    append_string_field(output, first, "depth_preprocessing",
-                        rectification.depth_preprocessing);
-    append_string_field(output, first, "color_rectification",
-                        rectification.color_rectification);
   });
   append_object_field(output, root, "stereo", [&](bool& first) {
     const auto& stereo = config.stereo;
@@ -801,9 +789,6 @@ std::string serialize_effective(const EffectiveConfig& config) {
   });
   append_object_field(output, root, "outputs", [&](bool& first) {
     const auto& outputs = config.outputs;
-    append_double_field(output, first, "disparity_hz", outputs.disparity_hz);
-    append_bool_field(output, first, "metric_depth_enabled",
-                      outputs.metric_depth_enabled);
     append_double_field(output, first, "compressed_image_hz",
                         outputs.compressed_image_hz);
     append_integer_field(output, first, "jpeg_quality", outputs.jpeg_quality);
@@ -839,7 +824,8 @@ std::string_view calibration_status_name(const CalibrationStatus status) noexcep
   return "unknown";
 }
 
-LegacyProfileV1 load_legacy_v1(const std::filesystem::path& path) {
+EffectiveConfig parse_effective_v1(const std::filesystem::path& path,
+                                   std::vector<ConfigWarning>& warnings) {
   YAML::Node root;
   try {
     root = YAML::LoadFile(path.string());
@@ -861,107 +847,15 @@ LegacyProfileV1 load_legacy_v1(const std::filesystem::path& path) {
                          std::to_string(schema_version) + "; supported: 1");
   }
 
-  LegacyProfileV1 result;
-  result.schema_version = schema_version;
+  EffectiveConfig result;
+  result.source_schema_version = schema_version;
   result.product = parse_product(child(root, "product"));
   result.rig = parse_rig(child(root, "rig"));
-  result.capture = parse_capture(child(root, "capture"));
-  result.rectification = parse_rectification(child(root, "rectification"));
+  result.capture = parse_capture(child(root, "capture"), warnings);
+  result.rectification =
+      parse_rectification(child(root, "rectification"), warnings);
   result.stereo = parse_stereo(child(root, "stereo"));
-  result.outputs = parse_outputs(child(root, "outputs"));
-  return result;
-}
-
-EffectiveConfig normalize(const LegacyProfileV1& legacy) {
-  EffectiveConfig result;
-  result.source_schema_version = legacy.schema_version;
-  result.product = {legacy.product.platform, legacy.product.role,
-                    legacy.product.profile_id};
-  result.rig = {legacy.rig.sensor, legacy.rig.camera_count,
-                legacy.rig.baseline_m, legacy.rig.calibration_status};
-  const auto& capture = legacy.capture;
-  const auto& trigger = capture.hardware_trigger;
-  const auto& exposure = capture.auto_exposure;
-  result.capture = {
-      capture.backend,
-      capture.left_camera_index,
-      capture.right_camera_index,
-      capture.width,
-      capture.height,
-      capture.stream_profile,
-      capture.main_pixel_format,
-      capture.depth_plane,
-      capture.left_color_stream,
-      capture.left_color_pixel_format,
-      capture.left_color_memory_order,
-      capture.right_color_stream_enabled,
-      capture.colour_space,
-      capture.orientation_degrees,
-      capture.target_hz,
-      capture.buffer_count,
-      capture.handoff,
-      capture.zero_copy_camera_input,
-      {trigger.enabled,
-       trigger.driver_mode,
-       trigger.requires_always_on_overlay,
-       trigger.gpiochip,
-       trigger.line,
-       trigger.idle_level,
-       trigger.active_level,
-       trigger.pulse_width_us,
-       trigger.startup_priming_pulses,
-       trigger.pair_tolerance_us},
-      capture.exposure_time_us,
-      capture.analogue_gain,
-      capture.colour_gains,
-      {exposure.enabled,
-       exposure.metering_roi,
-       exposure.target_median,
-       exposure.median_deadband,
-       exposure.dark_threshold,
-       exposure.clipping_threshold,
-       exposure.max_clipped_fraction,
-       exposure.min_shutter_us,
-       exposure.max_shutter_us,
-       exposure.min_analogue_gain,
-       exposure.max_analogue_gain,
-       exposure.update_interval_frames,
-       exposure.settle_frames_after_update}};
-  const auto& rectification = legacy.rectification;
-  result.rectification = {
-      rectification.backend,
-      rectification.fallback_backend,
-      rectification.allow_fallback,
-      rectification.left_calibration,
-      rectification.right_calibration,
-      rectification.map_format,
-      rectification.depth_preprocessing,
-      rectification.color_rectification};
-  const auto& stereo = legacy.stereo;
-  result.stereo = {
-      stereo.backend,
-      stereo.baseline_m,
-      stereo.rectified_focal_length_px,
-      stereo.output_width,
-      stereo.output_height,
-      stereo.min_disparity,
-      stereo.max_disparity,
-      stereo.working_width,
-      stereo.working_height,
-      stereo.working_disparities,
-      stereo.block_size,
-      stereo.mode,
-      stereo.uniqueness_ratio,
-      stereo.speckle_window_size,
-      stereo.speckle_range,
-      stereo.disparity_12_max_diff,
-      stereo.pre_filter_cap,
-      stereo.opencv_threads,
-      stereo.median_filter_size};
-  result.outputs = {legacy.outputs.disparity_hz,
-                    legacy.outputs.metric_depth_enabled,
-                    legacy.outputs.compressed_image_hz,
-                    legacy.outputs.jpeg_quality};
+  result.outputs = parse_outputs(child(root, "outputs"), warnings);
   return result;
 }
 
@@ -1004,17 +898,8 @@ void validate(const EffectiveConfig& config) {
     validation_error("capture.width/capture.height",
                      "dimensions must be in the range 1..16384");
   }
-  require_equal(capture.stream_profile, "isp_luma_rgb_left",
-                "capture.stream_profile");
   require_equal(capture.main_pixel_format, "YUV420",
                 "capture.main_pixel_format");
-  require_equal(capture.depth_plane, "Y", "capture.depth_plane");
-  require_equal(capture.left_color_stream, "lores",
-                "capture.left_color_stream");
-  require_equal(capture.left_color_pixel_format, "RGB888",
-                "capture.left_color_pixel_format");
-  require_equal(capture.left_color_memory_order, "BGR",
-                "capture.left_color_memory_order");
   require_equal(capture.colour_space, "sYCC", "capture.colour_space");
   if (capture.orientation_degrees != 0U &&
       capture.orientation_degrees != 90U &&
@@ -1030,7 +915,6 @@ void validate(const EffectiveConfig& config) {
   if (capture.buffer_count < 2U || capture.buffer_count > kMaxBufferCount) {
     validation_error("capture.buffer_count", "must be in the range 2..64");
   }
-  require_equal(capture.handoff, "async_latest_pair", "capture.handoff");
   if (capture.colour_gains.size() != 2U ||
       std::ranges::any_of(capture.colour_gains,
                           [](const double gain) { return gain <= 0.0; })) {
@@ -1147,11 +1031,9 @@ void validate(const EffectiveConfig& config) {
   }
 
   const auto& rectification = config.rectification;
-  require_one_of(rectification.backend, {"egl_gl_dmabuf", "cpu_opencv"},
-                   "rectification.backend");
-  require_one_of(rectification.fallback_backend,
-                   {"egl_gl_dmabuf", "cpu_opencv"},
-                   "rectification.fallback_backend");
+  require_equal(rectification.backend, "cpu_opencv", "rectification.backend");
+  require_equal(rectification.fallback_backend, "cpu_opencv",
+                "rectification.fallback_backend");
   if (rectification.allow_fallback &&
       rectification.backend == rectification.fallback_backend) {
     validation_error("rectification.fallback_backend",
@@ -1165,13 +1047,6 @@ void validate(const EffectiveConfig& config) {
     validation_error("rectification.right_calibration",
                      "must differ from left_calibration");
   }
-  require_equal(rectification.map_format, "fixed_point",
-                "rectification.map_format");
-  require_equal(rectification.depth_preprocessing,
-                "isp_luma_before_rectification",
-                "rectification.depth_preprocessing");
-  require_equal(rectification.color_rectification, "on_preview_schedule",
-                "rectification.color_rectification");
 
   const auto& stereo = config.stereo;
   require_equal(stereo.backend, "cpu_sgbm", "stereo.backend");
@@ -1250,12 +1125,7 @@ void validate(const EffectiveConfig& config) {
   }
 
   const auto& outputs = config.outputs;
-  require_positive(outputs.disparity_hz, "outputs.disparity_hz");
   require_positive(outputs.compressed_image_hz, "outputs.compressed_image_hz");
-  if (outputs.disparity_hz > capture.target_hz + 1e-9) {
-    validation_error("outputs.disparity_hz",
-                     "must not exceed capture.target_hz");
-  }
   if (outputs.compressed_image_hz > capture.target_hz + 1e-9) {
     validation_error("outputs.compressed_image_hz",
                      "must not exceed capture.target_hz");
@@ -1263,7 +1133,6 @@ void validate(const EffectiveConfig& config) {
   if (outputs.jpeg_quality == 0U || outputs.jpeg_quality > 100U) {
     validation_error("outputs.jpeg_quality", "must be in the range 1..100");
   }
-
 }
 
 std::string canonical_json(const EffectiveConfig& config) {
@@ -1276,7 +1145,8 @@ std::string sha256_hex(const std::string_view bytes) {
 }
 
 LoadedConfig load(const std::filesystem::path& path) {
-  auto effective = normalize(load_legacy_v1(path));
+  std::vector<ConfigWarning> deprecation_warnings;
+  auto effective = parse_effective_v1(path, deprecation_warnings);
   validate(effective);
   const auto serialized = serialize_effective(effective);
 
@@ -1296,6 +1166,8 @@ LoadedConfig load(const std::filesystem::path& path) {
          "structural validation does not verify GPIO timing, sensor exposure, "
          "or the hardware-specific trigger/exposure offset"});
   }
+  result.warnings.insert(result.warnings.end(), deprecation_warnings.begin(),
+                         deprecation_warnings.end());
   return result;
 }
 

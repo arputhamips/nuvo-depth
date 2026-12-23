@@ -16,9 +16,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
-#include <yaml-cpp/yaml.h>
+#include <nlohmann/json.hpp>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -83,19 +85,83 @@ namespace {
       "encoding.source must name a supported image product");
 }
 
-template <class Value>
-[[nodiscard]] Value required(const YAML::Node& root, const char* key) {
-  const auto node = root[key];
-  if (!node || !node.IsScalar()) {
+[[nodiscard]] nlohmann::json parse_strict_json(const std::string_view document) {
+  std::vector<std::unordered_set<std::string>> key_stack;
+  auto callback = [&](int, nlohmann::json::parse_event_t event,
+                      nlohmann::json& parsed) {
+    if (event == nlohmann::json::parse_event_t::object_start) {
+      key_stack.emplace_back();
+    } else if (event == nlohmann::json::parse_event_t::object_end) {
+      if (!key_stack.empty()) key_stack.pop_back();
+    } else if (event == nlohmann::json::parse_event_t::key) {
+      if (!key_stack.empty() &&
+          !key_stack.back().insert(parsed.get<std::string>()).second) {
+        throw std::invalid_argument("duplicate encoding field");
+      }
+    }
+    return true;
+  };
+  try {
+    return nlohmann::json::parse(document.begin(), document.end(), callback,
+                                 true, false);
+  } catch (const nlohmann::json::exception&) {
+    throw std::invalid_argument("encoding configuration is not valid JSON");
+  }
+}
+
+[[nodiscard]] std::uint32_t required_u32(const nlohmann::json& root,
+                                         const char* key) {
+  const auto it = root.find(key);
+  if (it == root.end() || it->is_null()) {
     throw std::invalid_argument(std::string("encoding.") + key +
                                 " is required");
   }
-  try {
-    return node.as<Value>();
-  } catch (const YAML::Exception&) {
+  if (!it->is_number_integer()) {
     throw std::invalid_argument(std::string("encoding.") + key +
                                 " has the wrong type");
   }
+  if (it->is_number_unsigned()) {
+    const auto v = it->get<std::uint64_t>();
+    if (v > std::numeric_limits<std::uint32_t>::max()) {
+      throw std::invalid_argument(std::string("encoding.") + key +
+                                  " has the wrong type");
+    }
+    return static_cast<std::uint32_t>(v);
+  }
+  const auto v = it->get<std::int64_t>();
+  if (v < 0 || v > static_cast<std::int64_t>(
+                       std::numeric_limits<std::uint32_t>::max())) {
+    throw std::invalid_argument(std::string("encoding.") + key +
+                                " has the wrong type");
+  }
+  return static_cast<std::uint32_t>(v);
+}
+
+[[nodiscard]] bool required_bool(const nlohmann::json& root, const char* key) {
+  const auto it = root.find(key);
+  if (it == root.end() || it->is_null()) {
+    throw std::invalid_argument(std::string("encoding.") + key +
+                                " is required");
+  }
+  if (!it->is_boolean()) {
+    throw std::invalid_argument(std::string("encoding.") + key +
+                                " has the wrong type");
+  }
+  return it->get<bool>();
+}
+
+[[nodiscard]] std::string required_string(const nlohmann::json& root,
+                                          const char* key) {
+  const auto it = root.find(key);
+  if (it == root.end() || it->is_null()) {
+    throw std::invalid_argument(std::string("encoding.") + key +
+                                " is required");
+  }
+  if (!it->is_string()) {
+    throw std::invalid_argument(std::string("encoding.") + key +
+                                " has the wrong type");
+  }
+  return it->get<std::string>();
 }
 
 [[nodiscard]] std::string frame_metadata_json(const EncodedFrame& frame) {
@@ -776,40 +842,33 @@ void validate_latest_configuration(const Configuration& config) {
 }
 
 Configuration parse_configuration(const std::string_view document) {
-  YAML::Node root;
-  try {
-    root = YAML::Load(std::string(document));
-  } catch (const YAML::Exception&) {
-    throw std::invalid_argument("encoding configuration is not valid JSON");
-  }
-  if (!root.IsMap()) {
+  const auto root = parse_strict_json(document);
+  if (!root.is_object()) {
     throw std::invalid_argument("encoding configuration must be an object");
   }
   static constexpr std::array<std::string_view, 13> fields{
       "schema_version", "mode", "codec", "source", "width", "height",
       "cadence_hz", "bitrate_bps", "jpeg_quality", "keyframe_interval",
       "threads", "low_latency", "preset"};
-  for (const auto& item : root) {
-    const auto key = item.first.as<std::string>();
+  for (const auto& [key, _] : root.items()) {
     if (std::find(fields.begin(), fields.end(), key) == fields.end()) {
       throw std::invalid_argument("unknown encoding field: " + key);
     }
   }
   Configuration result;
-  result.schema_version = required<std::uint32_t>(root, "schema_version");
-  result.mode = stream_mode(required<std::string>(root, "mode"));
-  result.codec = codec(required<std::string>(root, "codec"));
-  result.source = source(required<std::string>(root, "source"));
-  result.width = required<std::uint32_t>(root, "width");
-  result.height = required<std::uint32_t>(root, "height");
-  result.cadence_hz = required<std::uint32_t>(root, "cadence_hz");
-  result.bitrate_bps = required<std::uint32_t>(root, "bitrate_bps");
-  result.jpeg_quality = required<std::uint32_t>(root, "jpeg_quality");
-  result.keyframe_interval =
-      required<std::uint32_t>(root, "keyframe_interval");
-  result.threads = required<std::uint32_t>(root, "threads");
-  result.low_latency = required<bool>(root, "low_latency");
-  result.preset = required<std::string>(root, "preset");
+  result.schema_version = required_u32(root, "schema_version");
+  result.mode = stream_mode(required_string(root, "mode"));
+  result.codec = codec(required_string(root, "codec"));
+  result.source = source(required_string(root, "source"));
+  result.width = required_u32(root, "width");
+  result.height = required_u32(root, "height");
+  result.cadence_hz = required_u32(root, "cadence_hz");
+  result.bitrate_bps = required_u32(root, "bitrate_bps");
+  result.jpeg_quality = required_u32(root, "jpeg_quality");
+  result.keyframe_interval = required_u32(root, "keyframe_interval");
+  result.threads = required_u32(root, "threads");
+  result.low_latency = required_bool(root, "low_latency");
+  result.preset = required_string(root, "preset");
   validate(result);
   return result;
 }

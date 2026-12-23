@@ -1,0 +1,1 @@
+rm_conffile /etc/nuvo-depth/appliance.yaml 0.2.0~ nuvo-depth-core
