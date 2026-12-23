@@ -490,7 +490,7 @@ def preview_policy(root, enable, before, run=subprocess.run):
 
 
 def preview(root, enable, run=subprocess.run):
-    from nuvo_calibration_store import atomic_json, ensure_shared_dir
+    from nuvo_calibration_store import _transactions_group, atomic_json, ensure_shared_dir
     root = Path(root)
     ensure_shared_dir(root/STATE, mode=0o750, group='nuvo-video', owner=-1)
     with exclusive_lock(root/STATE/'.calibration.lock'):
@@ -506,7 +506,7 @@ def preview(root, enable, run=subprocess.run):
         transaction = {'schema_version':1,'operation':'calibration_preview','namespace':namespace,
                        'bundle_id':current,'previous':current,'policy_before':before,'policy_after':target,
                        'state':'staging','started_unix_ns':time.time_ns()}
-        ensure_shared_dir(store.transactions, stop_at=store.transactions, mode=0o2750, group='nuvo-control', owner=0)
+        ensure_shared_dir(store.transactions, stop_at=store.transactions, mode=0o2750, group=_transactions_group(), owner=0)
         journal = store.transactions / f'calibration-{time.time_ns()}.json'
         atomic_json(journal,transaction)
         store._complete_transition(journal,transaction,lambda expected:restart_and_verify(root,policy,expected,run))

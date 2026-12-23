@@ -69,6 +69,10 @@ def _group_gid(name: str) -> int | None:
         return None
 
 
+def _transactions_group() -> str:
+    return "nuvo-control" if _group_gid("nuvo-control") is not None else "nuvo-video"
+
+
 def ensure_shared_dir(
     path: Path,
     *,
@@ -338,7 +342,17 @@ class CalibrationStore:
         # Restore it before admitting another transition. No committed activation
         # is inferred merely from an active symlink or a started service.
         recovered = False
+        tx_gid = (
+            self.transactions.stat().st_gid
+            if (os.name == "posix" and os.geteuid() == 0 and self.transactions.is_dir())
+            else 0
+        )
         for journal in sorted(self.transactions.glob("calibration-*.json")):
+            if tx_gid > 0 and not journal.is_symlink():
+                st = journal.stat()
+                if st.st_gid == 0 or (st.st_mode & 0o777) != 0o640:
+                    os.chmod(journal, 0o640)
+                    os.chown(journal, -1, tx_gid)
             transaction = read_transaction(journal)
             if transaction.get("state") not in {"staging", "awaiting_restart", "restoring"}:
                 continue
@@ -424,7 +438,7 @@ class CalibrationStore:
                 if verify_existing(bundle_id):
                     return bundle_id
             ensure_shared_dir(self.root, mode=0o750, group="nuvo-video", owner=-1)
-            ensure_shared_dir(self.transactions, stop_at=self.transactions, mode=0o2750, group="nuvo-control", owner=0)
+            ensure_shared_dir(self.transactions, stop_at=self.transactions, mode=0o2750, group=_transactions_group(), owner=0)
             transaction = {
                 "schema_version": 1, "operation": "calibration_activate",
                 "namespace": namespace, "bundle_id": bundle_id,
@@ -475,7 +489,7 @@ class CalibrationStore:
             if (restart is not None and namespace == "user" and
                     (self.calibrations / "factory" / "active" / "manifest.json").is_file()):
                 raise ValueError("factory calibration has runtime precedence; user rollback would not load")
-            ensure_shared_dir(self.transactions, stop_at=self.transactions, mode=0o2750, group="nuvo-control", owner=0)
+            ensure_shared_dir(self.transactions, stop_at=self.transactions, mode=0o2750, group=_transactions_group(), owner=0)
             active = self.calibrations / namespace / "active"
             current = os.readlink(active) if active.is_symlink() else None
             journals = sorted(self.transactions.glob("calibration-*.json"), reverse=True)
