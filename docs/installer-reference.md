@@ -1,7 +1,7 @@
 # Installer reference
 
 <!-- BEGIN APPROVED SETUP -->
-Approved public release: **`v0.1.1-beta.10`**. Start with **Balanced**.
+Approved public release: **`v0.2.0-beta.3`**. Start with **Balanced**.
 Use Raspberry Pi OS Lite 64-bit Trixie (`arm64`), kernel `6.12.75+rpt-rpi-2712`.
 The rolling command follows this approved reference; development builds and
 draft candidates are never selected automatically. Quality is an optional

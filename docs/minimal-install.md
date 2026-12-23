@@ -18,7 +18,7 @@ The installer retains your existing network and SSH configuration.
 ## Install the public preview
 
 The approved public preview is recorded in `deployment/public-release.json`
-(currently `v0.1.1-beta.10`). Its minimal bundle and installer are separate from
+(currently `v0.2.0-beta.3`). Its minimal bundle and installer are separate from
 the full appliance downloads. The readiness/import commands below are included
 in this public preview.
 
