@@ -503,8 +503,8 @@
       else if(field.step&&field.step!=='any'&&Math.abs((value-Number(field.min||0))/Number(field.step)-Math.round((value-Number(field.min||0))/Number(field.step)))>1e-6)errors.set(id,'Use a valid step for '+field.key.replaceAll('_',' ')+'.');
     }
     if(kind==='algorithm'){
-      const matchingW=Number.isSafeInteger(limits.matchingWidth)&&limits.matchingWidth>0?limits.matchingWidth:Number.isSafeInteger(limits.width)&&limits.width>0?limits.width:728;
-      const matchingH=Number.isSafeInteger(limits.matchingHeight)&&limits.matchingHeight>0?limits.matchingHeight:Number.isSafeInteger(limits.height)&&limits.height>0?limits.height:544;
+      const matchingW=!limits.fixture&&Number.isSafeInteger(limits.matchingWidth)&&limits.matchingWidth>=64?limits.matchingWidth:!limits.fixture&&Number.isSafeInteger(limits.width)&&limits.width>=64?limits.width:728;
+      const matchingH=!limits.fixture&&Number.isSafeInteger(limits.matchingHeight)&&limits.matchingHeight>=64?limits.matchingHeight:!limits.fixture&&Number.isSafeInteger(limits.height)&&limits.height>=64?limits.height:544;
       const effectiveBlock=config.algorithm==='census_sgm'?9:config.block_size;
       if(config.min_disparity>=config.max_disparity||config.max_disparity>config.min_disparity+config.search_range)errors.set('maxDisparity','Maximum must lie inside the search range.');
       if(config.min_disparity+config.search_range>=matchingW)errors.set('searchRange','Search interval leaves no non-border image region.');

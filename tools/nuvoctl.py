@@ -384,9 +384,11 @@ def _live_matching_dimensions(root: Path) -> tuple[int, int]:
     try:
         if status_path.is_file() and status_path.stat().st_size <= 65536:
             status = json.loads(status_path.read_text(encoding="utf-8"))
+            if status.get("fixture") is True:
+                return 728, 544
             w = status.get("depth_width") or status.get("image_width")
             h = status.get("depth_height") or status.get("image_height")
-            if type(w) is int and type(h) is int and 1 <= w <= 8192 and 1 <= h <= 8192:
+            if type(w) is int and type(h) is int and 64 <= w <= 8192 and 64 <= h <= 8192:
                 return w, h
     except (OSError, ValueError):
         pass

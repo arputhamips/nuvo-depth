@@ -2036,7 +2036,8 @@ function validateSettings(c){
   const number=id=>Number($(id).value),issue=(id,text)=>errors.set(id,text);
   if(c.form.id==='algorithmForm'){
     const algo=$('algorithmType').value,mode=$('sgbmMode').value,minD=number('minDisparity'),range=number('searchRange'),maxD=number('maxDisparity');
-    const matchingW=lastHealth?.depth_width||lastHealth?.image_width||728,matchingH=lastHealth?.depth_height||lastHealth?.image_height||544;
+    const liveGrid=!lastHealth?.fixture&&lastHealth?.depth_width>=64&&lastHealth?.depth_height>=64;
+    const matchingW=liveGrid?lastHealth.depth_width:728,matchingH=liveGrid?lastHealth.depth_height:544;
     const effectiveBlock=algo==='census_sgm'?9:number('blockSize');
     if(minD>=maxD)issue('maxDisparity','Maximum must be greater than minimum disparity.');
     else if(maxD>minD+range)issue('maxDisparity','Maximum must lie inside the search range.');
