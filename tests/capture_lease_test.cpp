@@ -103,5 +103,38 @@ int main() {
     return fail(8, "invalid plane descriptor was accepted");
   }
 
+  // Test zero-heap FastRelease lease and 3-plane inline CapturePlaneList.
+  int fast_releases = 0;
+  {
+    const auto fn = +[](void* ctx, void* token) noexcept {
+      *static_cast<int*>(ctx) += static_cast<int>(
+          reinterpret_cast<std::uintptr_t>(token));
+    };
+    depthd::CaptureBufferLease fast(
+        3U, 99U, fn, &fast_releases,
+        reinterpret_cast<void*>(static_cast<std::uintptr_t>(5)));
+    auto moved_fast = std::move(fast);
+    if (fast.active() || !moved_fast.active() || fast_releases != 0) {
+      return fail(11, "fast lease move failed");
+    }
+    auto shared_fast = moved_fast.share();
+    moved_fast.reset();
+    if (fast_releases != 0) {
+      return fail(12, "shared fast lease released prematurely");
+    }
+    shared_fast.reset();
+    if (fast_releases != 5) {
+      return fail(13, "shared fast lease did not invoke callback once");
+    }
+  }
+  depthd::CapturePlaneList planes;
+  planes.push_back({3, 0U, 1024U, 32U});
+  planes.push_back({3, 1024U, 256U, 16U});
+  planes.push_back({3, 1280U, 256U, 16U});
+  if (planes.size() != 3U ||
+      !throws([&] { planes.push_back({3, 1536U, 256U, 16U}); })) {
+    return fail(14, "inline 3-plane CapturePlaneList capacity bounds failed");
+  }
+
   return 0;
 }

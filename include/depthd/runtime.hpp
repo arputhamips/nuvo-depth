@@ -127,6 +127,21 @@ class NativeConfigurationEpochs final {
   std::deque<Revision> revisions_;
 };
 
+// Publishes the matcher lane's latest refreshed stereo configuration snapshot
+// to the image-only lane so image-only publications avoid duplicate disk I/O.
+class SharedStereoConfiguration final {
+ public:
+  void update(StereoConfigurationState state, DisparityMetadata metadata);
+  [[nodiscard]] bool read(StereoConfigurationState& state,
+                          DisparityMetadata& metadata) const;
+
+ private:
+  mutable std::mutex mutex_;
+  bool populated_{};
+  StereoConfigurationState state_{};
+  DisparityMetadata metadata_{};
+};
+
 struct NativePipelineConfiguration {
   bool image_only{};
   bool raw_mono_only{};
@@ -134,6 +149,7 @@ struct NativePipelineConfiguration {
   std::array<std::uint8_t, 16> run_uuid{};
   std::uint64_t configuration_epoch{1U};
   std::shared_ptr<NativeConfigurationEpochs> configuration_epochs{};
+  std::shared_ptr<SharedStereoConfiguration> shared_stereo_configuration{};
   RectifiedCalibrationView image_calibration{};
   RectifiedCalibrationView matching_calibration{};
   DepthConversionOptions depth{};
@@ -233,6 +249,8 @@ class NativeProcessingPipeline final {
   std::unique_ptr<RectificationBackend> rgb_rectifier_;
   std::unique_ptr<NativeDisparityBackend> stereo_;
   std::vector<std::shared_ptr<FrameSetStorage>> frame_pool_;
+  std::vector<std::uint8_t> left_rectified_scratch_;
+  std::vector<std::uint8_t> right_rectified_scratch_;
   std::vector<std::uint8_t> disparity_validity_;
   std::vector<float> disparity_scratch_;
   std::vector<float> depth_scratch_;

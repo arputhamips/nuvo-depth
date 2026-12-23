@@ -221,11 +221,14 @@ std::unique_ptr<NativeProcessingPipeline> make_native_pipeline(
       static_cast<std::int32_t>(configuration.stereo.pre_filter_cap);
   stereo_configuration.opencv_threads =
       static_cast<std::int32_t>(configuration.stereo.opencv_threads);
+  stereo_configuration.control_poll_interval_ms = 250U;
 
   NativePipelineConfiguration pipeline_configuration;
   pipeline_configuration.image_only = options.image_only;
   pipeline_configuration.raw_mono_only = options.uncalibrated_raw_only;
   pipeline_configuration.configuration_epochs = options.configuration_epochs;
+  pipeline_configuration.shared_stereo_configuration =
+      options.shared_stereo_configuration;
   pipeline_configuration.frame_pool_capacity = bounded_frame_pool_capacity(
       calibration.image_view.grid, calibration.matching_view.grid,
       options.frame_pool_capacity, options.frame_pool_payload_budget_bytes,

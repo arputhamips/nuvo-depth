@@ -149,6 +149,7 @@ class Controller final {
   std::uint32_t settle_frames_remaining_{};
   std::uint32_t confirmation_observations_{};
   std::string confirmation_direction_;
+  std::string active_ramp_direction_;
   std::optional<double> filtered_log_median_;
   std::optional<double> stable_median_;
   bool protect_highlights_{};

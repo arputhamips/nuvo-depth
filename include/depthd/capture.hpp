@@ -61,7 +61,7 @@ struct CapturedFrame {
   CaptureClock sensor_clock{CaptureClock::kUnknown};
   PixelGrid grid{};
   std::string pixel_format;
-  std::vector<CaptureBufferPlane> planes;
+  CapturePlaneList planes{};
   CaptureBufferLease lease{};
 
   CapturedFrame() = default;

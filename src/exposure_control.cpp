@@ -21,7 +21,9 @@ constexpr std::uint32_t kAbsoluteMaximumExposureUs = 8'000U;
 constexpr double kAbsoluteMinimumGain = 1.0;
 constexpr double kAbsoluteMaximumGain = 3.0;
 constexpr std::uint32_t kConfirmationObservations = 3U;
-constexpr double kMaximumStepEv = 0.2;
+constexpr double kProportionalGainEv = 0.7;
+constexpr double kMaximumDarkeningStepEv = 0.8;
+constexpr double kMaximumBrighteningStepEv = 0.5;
 
 [[nodiscard]] nlohmann::json parse_strict_json(const std::string_view document,
                                                const char* label) {
@@ -460,6 +462,7 @@ std::optional<Command> Controller::refresh() {
                                    ? configuration_.auto_settle_frames_after_update
                                    : 0U;
     reset_confirmation();
+    active_ramp_direction_.clear();
     filtered_log_median_.reset();
     stable_median_.reset();
     protect_highlights_ = false;
@@ -489,10 +492,20 @@ Command Controller::split_exposure_value(const double requested,
                        value.auto_min_analogue_gain;
   const auto maximum = static_cast<double>(maximum_exposure) *
                        value.auto_max_analogue_gain;
-  const auto exposure_value = std::clamp(requested, minimum, maximum);
+  const auto knee =
+      static_cast<double>(maximum_exposure) * value.auto_min_analogue_gain;
+  const auto current_value =
+      static_cast<double>(command_.exposure_us) * command_.analogue_gain;
+  auto exposure_value = std::clamp(requested, minimum, maximum);
+  // Land any crossover step across the shutter/gain boundary onto the exact
+  // (maximum_exposure, min_analogue_gain) knee for one observation so instant
+  // PIO PWM width updates never race 1-2 frame I2C AnalogueGain latches.
+  if ((current_value < knee - 1.0 && exposure_value > knee + 1.0) ||
+      (current_value > knee + 1.0 && exposure_value < knee - 1.0)) {
+    exposure_value = knee;
+  }
   Command result = command_;
-  if (exposure_value <= static_cast<double>(maximum_exposure) *
-                            value.auto_min_analogue_gain) {
+  if (exposure_value <= knee) {
     result.analogue_gain = value.auto_min_analogue_gain;
     result.exposure_us = quantize_exposure(
         exposure_value / result.analogue_gain, minimum_exposure,
@@ -528,6 +541,7 @@ bool Controller::confirm(const std::string& direction) {
 
 void Controller::hold(const std::string& reason, const double median) {
   reset_confirmation();
+  active_ramp_direction_.clear();
   stable_median_ = std::max(median, 1.0);
   filtered_log_median_ = std::log(*stable_median_);
   stats_.state = "stable";
@@ -537,13 +551,14 @@ void Controller::hold(const std::string& reason, const double median) {
 }
 
 void Controller::update_applied_controls(const AppliedControls& controls) noexcept {
+  const bool previously_matched = stats_.applied_controls_match;
   stats_.applied_controls_tracked = true;
   stats_.applied_controls_available =
       controls.left_exposure_us > 0 && controls.right_exposure_us > 0 &&
       std::isfinite(controls.left_analogue_gain) && controls.left_analogue_gain > 0.0 &&
       std::isfinite(controls.right_analogue_gain) && controls.right_analogue_gain > 0.0;
   // Sensor line timing and analogue-gain steps cannot reproduce every request
-  // exactly. These tolerances cover quantization, not a previous 0.2 EV command.
+  // exactly. These tolerances cover quantization, not a previous step command.
   const auto exposure_tolerance =
       std::max(25.0, static_cast<double>(command_.exposure_us) * 0.01);
   // IMX296 uses floor(200*log10(gain)); one code step is about 1.16%.
@@ -553,6 +568,12 @@ void Controller::update_applied_controls(const AppliedControls& controls) noexce
       std::abs(static_cast<double>(controls.right_exposure_us) - command_.exposure_us) <= exposure_tolerance &&
       std::abs(controls.left_analogue_gain - command_.analogue_gain) <= gain_tolerance &&
       std::abs(controls.right_analogue_gain - command_.analogue_gain) <= gain_tolerance;
+  if (!previously_matched && stats_.applied_controls_match) {
+    // ISP metadata confirms both sensors already captured with the commanded
+    // shutter and gain, so redundant open-loop post-latch settle frames clear.
+    settle_frames_remaining_ = 0U;
+    stats_.settle_frames_remaining = 0U;
+  }
 }
 
 void Controller::update_state_stats() noexcept {
@@ -678,13 +699,18 @@ std::optional<Command> Controller::observe(const ImageView& left,
     hold(protect_highlights_ ? "highlight_compromise" : "within_deadband", observed.median);
     return std::nullopt;
   }
-  if (!scene_change_confirmed && !confirm(direction)) return std::nullopt;
-  const auto step_ev = std::clamp(std::log2(target / filtered_median),
-                                -kMaximumStepEv, kMaximumStepEv);
+  if (!scene_change_confirmed && active_ramp_direction_ != direction) {
+    active_ramp_direction_.clear();
+    if (!confirm(direction)) return std::nullopt;
+  }
+  const auto step_ev = std::clamp(
+      kProportionalGainEv * std::log2(target / filtered_median),
+      -kMaximumDarkeningStepEv, kMaximumBrighteningStepEv);
   // A transient must not leave the filter requesting the opposite direction.
   if ((direction == "dark" && step_ev <= 0.0) ||
       (direction == "bright" && step_ev >= 0.0)) {
     reset_confirmation();
+    active_ramp_direction_.clear();
     return std::nullopt;
   }
   const auto factor = std::exp2(step_ev);
@@ -701,6 +727,7 @@ std::optional<Command> Controller::observe(const ImageView& left,
     return std::nullopt;
   }
   command_ = updated;
+  active_ramp_direction_ = direction;
   reset_confirmation();
   filtered_log_median_.reset();
   stats_.applied_controls_match = false;

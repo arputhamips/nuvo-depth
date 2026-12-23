@@ -50,6 +50,17 @@ struct StereoConfigurationState {
   std::string effective_revision;
 };
 
+struct FusedStereoDepthRequest {
+  ipc_v2::ProductMask products{ipc_v2::kMatcherProducts};
+  const RectifiedCalibrationView* calibration{};
+  DepthConversionOptions depth_options{};
+  MutableFloatPlaneView disparity{};
+  MutableBytePlaneView confidence{};
+  MutableFloatPlaneView depth_m{};
+  MutableBytePlaneView validity{};
+  DepthConversionStats* depth_stats{};
+};
+
 class NativeDisparityBackend {
  public:
   virtual ~NativeDisparityBackend() = default;
@@ -65,6 +76,18 @@ class NativeDisparityBackend {
   virtual void process_native(const ImageView& left, const ImageView& right,
                               const MutableDisparityProductsView& output,
                               StereoBackendStats& stats) = 0;
+  [[nodiscard]] virtual bool supports_fused_depth() const noexcept {
+    return false;
+  }
+  [[nodiscard]] virtual bool process_fused(
+      const ImageView& left, const ImageView& right,
+      const FusedStereoDepthRequest& request, StereoBackendStats& stats) {
+    static_cast<void>(left);
+    static_cast<void>(right);
+    static_cast<void>(request);
+    static_cast<void>(stats);
+    return false;
+  }
 };
 
 struct CpuSgbmConfig {
@@ -97,11 +120,33 @@ struct CpuSgbmConfig {
   // 256 disables bright-pixel rejection; 1..255 rejects pixels at/above it.
   std::int32_t specular_threshold{256};
   // Additional Nuvo smoothing. 0 leaves OpenCV's internal median unchanged.
-  // 3 and 5 preserve the matcher's invalid mask.
+  // 3 and 5 preserve the matcher's invalid mask and ignore invalid neighbors.
   std::int32_t median_filter_size{0};
   std::int32_t opencv_threads{1};
+  // Minimum steady_clock interval between control_file filesystem stat() polls.
+  // 0 polls on every refresh_configuration() call (used by synchronous tests).
+  std::uint32_t control_poll_interval_ms{0U};
   bool operator==(const CpuSgbmConfig&) const = default;
 };
+
+// ROI-cropped invalid-ignoring 3x3 or 5x5 median filter on 1/16-px fixed-point
+// disparities. Invalid center pixels pass through unchanged; valid center
+// pixels compute the median strictly over valid neighbors inside valid_roi.
+void filter_disparity_median_invalid_ignoring(
+    const std::int16_t* source, std::size_t source_stride_elements,
+    std::int16_t* destination, std::size_t destination_stride_elements,
+    std::uint32_t width, std::uint32_t height, RegionU32 valid_roi,
+    int kernel_size, float accepted_min_disparity_px,
+    float accepted_max_disparity_px);
+
+// Reference-identical fused post-SGBM classifier and L1-cache disparity/depth
+// lookup table converter over 1/16-px int16_t matcher outputs. Returns false if
+// request.calibration has a non-canonical Q matrix requiring per-(x,y) math.
+[[nodiscard]] bool classify_and_convert_fixed_disparity(
+    std::int16_t* disparity_fixed, std::size_t fixed_stride_elements,
+    const std::uint8_t* left_luma, std::size_t luma_stride_bytes,
+    const CpuSgbmConfig& config, const DisparityMetadata& metadata,
+    const FusedStereoDepthRequest& request, std::size_t& out_valid_disp_pixels);
 
 [[nodiscard]] std::unique_ptr<NativeDisparityBackend>
 make_cpu_sgbm_native_backend(const CpuSgbmConfig& config);

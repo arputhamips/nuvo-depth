@@ -229,13 +229,14 @@ int main(int argc, char** argv) {
 
     depthd::CpuSgbmConfig config;
     config.opencv_threads = options.opencv_threads;
+    config.working_width = static_cast<std::uint32_t>(options.working_width);
+    config.working_height = static_cast<std::uint32_t>(options.working_height);
     const auto disparity_scale =
-        static_cast<float>(config.input_width) / config.working_width;
+        static_cast<float>(config.input_width) /
+        static_cast<float>(config.working_width);
     config.working_min_disparity = static_cast<std::int32_t>(
         std::floor(static_cast<float>(options.min_disparity) /
                    disparity_scale));
-    config.working_width = static_cast<std::uint32_t>(options.working_width);
-    config.working_height = static_cast<std::uint32_t>(options.working_height);
     config.working_disparities = options.working_disparities;
     config.accepted_min_disparity_px =
         static_cast<float>(options.min_disparity) / disparity_scale;

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -424,6 +425,175 @@ int main() {
     const auto bm_with_dormant_hh = depthd::make_cpu_sgbm_native_backend(hh_overflow);
     if (!bm_with_dormant_hh) return 36;
   }
+
+  // Verify ROI-cropped invalid-ignoring median filter: a foreground step edge
+  // (80 px) adjacent to 12 invalid (-16) pixels and 3 background (10 px)
+  // pixels in a 5x5 window must retain 80 px (never pulled down by -16
+  // sentinels), and invalid center pixels must remain -16.
+  {
+    constexpr std::uint32_t mw = 16U, mh = 16U;
+    std::vector<std::int16_t> src(mw * mh, -16);
+    std::vector<std::int16_t> dst(mw * mh, 0);
+    // In a 5x5 window centered at (8, 8): 12 pixels are -16 (invalid),
+    // 3 pixels are 10*16 (background), and 10 pixels (including center) are 80*16.
+    int count_fg = 0, count_bg = 0;
+    for (int dy = -2; dy <= 2; ++dy) {
+      for (int dx = -2; dx <= 2; ++dx) {
+        const std::size_t idx =
+            static_cast<std::size_t>(8 + dy) * mw + static_cast<std::size_t>(8 + dx);
+        if (dx == 0 && dy == 0) {
+          src[idx] = 80 * 16;
+          ++count_fg;
+        } else if (count_fg < 10) {
+          src[idx] = 80 * 16;
+          ++count_fg;
+        } else if (count_bg < 3) {
+          src[idx] = 10 * 16;
+          ++count_bg;
+        } else {
+          src[idx] = -16;
+        }
+      }
+    }
+    depthd::filter_disparity_median_invalid_ignoring(
+        src.data(), mw, dst.data(), mw, mw, mh, {2U, 2U, 12U, 12U}, 5, 0.0F,
+        128.0F);
+    if (dst[8U * mw + 8U] != 80 * 16) return 37;
+    // Invalid center pixel inside ROI must remain -16 untouched.
+    if (dst[3U * mw + 3U] != -16) return 38;
+  }
+
+  // Exhaustive all-int16_t (-32768..32767) 0-ULP parity test of fused L1 LUT
+  // against reference disparity classification + convert_disparity_to_depth
+  // across working_min_disparity in {-16, 0, 12} and cx_L == cx_R / cx_L != cx_R.
+  {
+    constexpr std::uint32_t gw = 256U, gh = 256U;  // 65,536 pixels = all int16_t!
+    const auto grid = depthd::make_reference_grid(gw, gh);
+    const auto cal_id = depthd::calibration_identity_from_sha256(
+        "8adf4c8103f1fb7f2811a7d483669cc99c8c7132902700ebb3fd464d19158cf2");
+    for (const std::int32_t min_disp : {-16, 0, 12}) {
+      for (const double cx_diff : {0.0, 7.5}) {
+        const std::array<double, 12> left_proj{
+            441.79166212, 0.0, 128.0, 0.0,
+            0.0,          441.79166212, 128.0, 0.0,
+            0.0,          0.0, 1.0,   0.0};
+        const std::array<double, 12> right_proj{
+            441.79166212, 0.0, 128.0 + cx_diff, -441.79166212 * 0.09969375,
+            0.0,          441.79166212, 128.0, 0.0,
+            0.0,          0.0, 1.0,   0.0};
+        const auto cal_view = depthd::make_rectified_calibration(
+            cal_id, depthd::CalibrationAuthority::kUserValidated, grid,
+            left_proj, right_proj);
+
+        depthd::CpuSgbmConfig cfg;
+        cfg.input_width = cfg.working_width = gw;
+        cfg.input_height = cfg.working_height = gh;
+        cfg.working_min_disparity = min_disp;
+        cfg.working_disparities = 128;
+        cfg.accepted_min_disparity_px = static_cast<float>(min_disp) + 1.5F;
+        cfg.accepted_max_disparity_px =
+            static_cast<float>(min_disp + 128) - 2.25F;
+        cfg.specular_threshold = 250;
+        cfg.median_filter_size = 0;
+
+        depthd::DisparityMetadata meta{};
+        meta.grid = grid;
+        meta.valid_roi = {4U, 2U, gw - 8U, gh - 4U};
+        meta.accepted_min_disparity_px = cfg.accepted_min_disparity_px;
+        meta.accepted_max_disparity_px = cfg.accepted_max_disparity_px;
+        meta.algorithmic_quantization_px = 1.0F / 16.0F;
+        meta.confidence_model = depthd::ConfidenceModel::kBinarySgbmSupportV1;
+
+        std::vector<std::int16_t> fixed_in(gw * gh);
+        std::vector<std::uint8_t> luma(gw * gh, 100U);
+        for (std::uint32_t i = 0; i < gw * gh; ++i) {
+          fixed_in[i] = static_cast<std::int16_t>(
+              static_cast<std::int32_t>(i) - 32768);
+          if (i % 97U == 0U) luma[i] = 252U;  // Exercise specular pre-masking!
+        }
+
+        // Compute reference outputs before fixed_in is pre-masked in-place.
+        std::vector<float> ref_disp(
+            gw * gh, std::numeric_limits<float>::quiet_NaN());
+        std::vector<std::uint8_t> ref_conf(gw * gh, 0U);
+        std::vector<std::uint8_t> ref_disp_val(
+            gw * gh, static_cast<std::uint8_t>(depthd::ValidityCode::kOutsideRoi));
+        for (std::uint32_t y = meta.valid_roi.y;
+             y < meta.valid_roi.y + meta.valid_roi.height; ++y) {
+          for (std::uint32_t x = meta.valid_roi.x;
+               x < meta.valid_roi.x + meta.valid_roi.width; ++x) {
+            const std::size_t idx = static_cast<std::size_t>(y) * gw + x;
+            const float px = static_cast<float>(fixed_in[idx]) / 16.0F;
+            const auto cls =
+                px < meta.accepted_min_disparity_px
+                    ? depthd::ValidityCode::kInconsistent
+                    : px >= meta.accepted_max_disparity_px
+                          ? depthd::ValidityCode::kOutsideDisparityRange
+                          : luma[idx] >= cfg.specular_threshold
+                                ? depthd::ValidityCode::kInconsistent
+                                : depthd::ValidityCode::kValid;
+            if (cls == depthd::ValidityCode::kValid) {
+              ref_disp[idx] = px;
+              ref_conf[idx] = 255U;
+            }
+            ref_disp_val[idx] = static_cast<std::uint8_t>(cls);
+          }
+        }
+        depthd::DepthConversionOptions depth_opts{};
+        depth_opts.minimum_depth_m = 0.45F;
+        depth_opts.maximum_depth_m = 12.0F;
+        std::vector<float> ref_depth(gw * gh);
+        std::vector<std::uint8_t> ref_depth_val(gw * gh);
+        const auto ref_stats = depthd::convert_disparity_to_depth(
+            {ref_disp.data(), grid, gw}, {ref_disp_val.data(), grid, gw},
+            cal_view, depth_opts, {ref_depth.data(), grid, gw},
+            {ref_depth_val.data(), grid, gw});
+
+        std::vector<float> got_disp(gw * gh);
+        std::vector<std::uint8_t> got_conf(gw * gh);
+        std::vector<float> got_depth(gw * gh);
+        std::vector<std::uint8_t> got_val(gw * gh);
+        depthd::DepthConversionStats got_stats{};
+        depthd::FusedStereoDepthRequest req{};
+        req.products = depthd::ipc_v2::kMatcherProducts;
+        req.calibration = &cal_view;
+        req.depth_options = depth_opts;
+        req.disparity = {got_disp.data(), grid, gw};
+        req.confidence = {got_conf.data(), grid, gw};
+        req.depth_m = {got_depth.data(), grid, gw};
+        req.validity = {got_val.data(), grid, gw};
+        req.depth_stats = &got_stats;
+        std::size_t valid_disp_count{};
+        if (!depthd::classify_and_convert_fixed_disparity(
+                fixed_in.data(), gw, luma.data(), gw, cfg, meta, req,
+                valid_disp_count)) {
+          return 39;
+        }
+
+        if (got_conf != ref_conf || got_val != ref_depth_val) return 40;
+        if (got_stats.pixel_count != ref_stats.pixel_count ||
+            got_stats.valid_count != ref_stats.valid_count ||
+            got_stats.invalid_input_count != ref_stats.invalid_input_count ||
+            got_stats.nonfinite_count != ref_stats.nonfinite_count ||
+            got_stats.reprojection_failure_count !=
+                ref_stats.reprojection_failure_count ||
+            got_stats.outside_depth_range_count !=
+                ref_stats.outside_depth_range_count) {
+          return 41;
+        }
+        for (std::size_t i = 0; i < gw * gh; ++i) {
+          const bool disp_match =
+              (std::isnan(got_disp[i]) && std::isnan(ref_disp[i])) ||
+              std::memcmp(&got_disp[i], &ref_disp[i], sizeof(float)) == 0;
+          const bool depth_match =
+              (std::isnan(got_depth[i]) && std::isnan(ref_depth[i])) ||
+              std::memcmp(&got_depth[i], &ref_depth[i], sizeof(float)) == 0;
+          if (!disp_match || !depth_match) return 42;
+        }
+      }
+    }
+  }
+
   std::filesystem::remove(control);
   return 0;
 }

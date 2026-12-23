@@ -367,8 +367,22 @@ std::shared_ptr<const FrameSetStorage> NativeProcessingPipeline::process(
   }
 
   const auto started = Clock::now();
-  stereo_->refresh_configuration();
-  output->stereo_configuration = stereo_->configuration_state();
+  DisparityMetadata disparity_metadata{};
+  if (configuration_.image_only && configuration_.shared_stereo_configuration &&
+      configuration_.shared_stereo_configuration->read(
+          output->stereo_configuration, disparity_metadata)) {
+    // Reuse the matcher lane's atomic configuration snapshot without
+    // duplicating stereo.json filesystem polling on the image-only worker.
+  } else {
+    stereo_->refresh_configuration();
+    output->stereo_configuration = stereo_->configuration_state();
+    disparity_metadata = stereo_->metadata();
+    if (!configuration_.image_only &&
+        configuration_.shared_stereo_configuration) {
+      configuration_.shared_stereo_configuration->update(
+          output->stereo_configuration, disparity_metadata);
+    }
+  }
   if (configuration_.configuration_epochs) {
     const auto epoch = configuration_.configuration_epochs->observe(
         output->stereo_configuration.effective_revision.empty()
@@ -386,7 +400,6 @@ std::shared_ptr<const FrameSetStorage> NativeProcessingPipeline::process(
     stereo_generation_ = output->stereo_configuration.generation;
   }
   const auto& image_grid = configuration_.image_calibration.grid;
-  const auto disparity_metadata = stereo_->metadata();
   validate(disparity_metadata);
   if (!same_grid(disparity_metadata.grid,
                  configuration_.matching_calibration.grid)) {
@@ -445,25 +458,60 @@ std::shared_ptr<const FrameSetStorage> NativeProcessingPipeline::process(
   }
   MutableImageView left_rectified{}, right_rectified{};
   if (rectify_mono) {
-    if (left_rect) resize(output->left_rectified, image_pixels * channels, image_pixels * channels);
-    if (right_rect) resize(output->right_rectified, image_pixels * channels, image_pixels * channels);
-    left_rectified = {output->left_rectified.data(), image_grid.width,
-                      image_grid.height, image_grid.width * channels, request.left.encoding};
-    right_rectified = {output->right_rectified.data(), image_grid.width,
-                       image_grid.height, image_grid.width * channels, request.right.encoding};
+    const bool publish_left_rect =
+        has(ProductKind::kLeftRectified) || has(ProductKind::kRectifiedStereo);
+    const bool publish_right_rect =
+        has(ProductKind::kRightRectified) || has(ProductKind::kRectifiedStereo);
+    auto& left_target =
+        publish_left_rect ? output->left_rectified : left_rectified_scratch_;
+    auto& right_target =
+        publish_right_rect ? output->right_rectified : right_rectified_scratch_;
+    if (left_rect) {
+      resize(left_target, image_pixels * channels, image_pixels * channels);
+    }
+    if (right_rect) {
+      resize(right_target, image_pixels * channels, image_pixels * channels);
+    }
+    left_rectified = {left_rect ? left_target.data() : nullptr, image_grid.width,
+                      image_grid.height, image_grid.width * channels,
+                      request.left.encoding};
+    right_rectified = {right_rect ? right_target.data() : nullptr,
+                       image_grid.width, image_grid.height,
+                       image_grid.width * channels, request.right.encoding};
     if (left_rect && right_rect && request.dmabuf && rectifier_->supports_dmabuf_pair() && channels == 1U) {
       rectifier_->rectify_dmabuf_pair(*request.dmabuf, left_rectified, right_rectified,
                                     output->stats.rectification);
     } else {
-      acquire_cpu();
+      const bool reuse_left_mono =
+          left_rect && has(ProductKind::kLeftMono) && channels == 1U;
+      const bool reuse_right_mono =
+          right_rect && has(ProductKind::kRightMono) && channels == 1U;
+      if ((left_rect && !reuse_left_mono && request.left.data == nullptr) ||
+          (right_rect && !reuse_right_mono && request.right.data == nullptr)) {
+        acquire_cpu();
+      }
+      const ImageView left_source =
+          reuse_left_mono
+              ? ImageView{output->left_mono.data(), image_grid.width,
+                          image_grid.height, image_grid.width,
+                          ImageEncoding::kGray8}
+              : request.left;
+      const ImageView right_source =
+          reuse_right_mono
+              ? ImageView{output->right_mono.data(), image_grid.width,
+                          image_grid.height, image_grid.width,
+                          ImageEncoding::kGray8}
+              : request.right;
       if (left_rect && right_rect) {
-        rectifier_->rectify_pair(request.left, request.right, left_rectified,
-                                right_rectified, output->stats.rectification);
+        rectifier_->rectify_pair(left_source, right_source, left_rectified,
+                                 right_rectified, output->stats.rectification);
       } else {
         auto& backend = rgb_rectifier_ ? *rgb_rectifier_ : *rectifier_;
-        backend.rectify(left_rect ? RectificationCamera::kLeft : RectificationCamera::kRight,
-                        left_rect ? request.left : request.right,
-                        left_rect ? left_rectified : right_rectified, output->stats.rectification);
+        backend.rectify(
+            left_rect ? RectificationCamera::kLeft : RectificationCamera::kRight,
+            left_rect ? left_source : right_source,
+            left_rect ? left_rectified : right_rectified,
+            output->stats.rectification);
       }
     }
   }
@@ -513,26 +561,66 @@ std::shared_ptr<const FrameSetStorage> NativeProcessingPipeline::process(
                                    right_rectified.stride_bytes,
                                    right_rectified.encoding};
   if (match) {
-    auto& disparity = has(ProductKind::kDisparity) ? output->disparity : disparity_scratch_;
-    auto& confidence = has(ProductKind::kConfidence) ? output->confidence : confidence_scratch_;
-    resize(disparity, matching_pixels, matching_pixels);
-    resize(confidence, matching_pixels, matching_pixels);
-    disparity_validity_.resize(matching_pixels);
-    stereo_->process_native(left_for_stereo, right_for_stereo,
-        {{disparity.data(), matching_grid, matching_grid.width},
-         {confidence.data(), matching_grid, matching_grid.width},
-         {disparity_validity_.data(), matching_grid, matching_grid.width}}, output->stats.stereo);
-    if (metric) {
-      auto& depth = has(ProductKind::kDepth) ? output->depth_m : depth_scratch_;
-      auto& validity = has(ProductKind::kValidity) ? output->validity : depth_validity_scratch_;
-      resize(depth, matching_pixels, matching_pixels);
-      resize(validity, matching_pixels, matching_pixels);
-      output->stats.depth = convert_disparity_to_depth(
-          {disparity.data(), matching_grid, matching_grid.width},
-          {disparity_validity_.data(), matching_grid, matching_grid.width},
-          configuration_.matching_calibration, configuration_.depth,
-          {depth.data(), matching_grid, matching_grid.width},
-          {validity.data(), matching_grid, matching_grid.width});
+    bool fused_handled = false;
+    if (stereo_->supports_fused_depth()) {
+      FusedStereoDepthRequest fused{};
+      fused.products = request.products;
+      if (has(ProductKind::kDisparity)) {
+        resize(output->disparity, matching_pixels, matching_pixels);
+        fused.disparity = {output->disparity.data(), matching_grid,
+                           matching_grid.width};
+      }
+      if (has(ProductKind::kConfidence)) {
+        resize(output->confidence, matching_pixels, matching_pixels);
+        fused.confidence = {output->confidence.data(), matching_grid,
+                            matching_grid.width};
+      }
+      if (metric) {
+        fused.calibration = &configuration_.matching_calibration;
+        fused.depth_options = configuration_.depth;
+        fused.depth_stats = &output->stats.depth;
+        if (has(ProductKind::kDepth)) {
+          resize(output->depth_m, matching_pixels, matching_pixels);
+          fused.depth_m = {output->depth_m.data(), matching_grid,
+                           matching_grid.width};
+        }
+        if (has(ProductKind::kValidity)) {
+          resize(output->validity, matching_pixels, matching_pixels);
+          fused.validity = {output->validity.data(), matching_grid,
+                            matching_grid.width};
+        }
+      }
+      fused_handled = stereo_->process_fused(left_for_stereo, right_for_stereo,
+                                             fused, output->stats.stereo);
+    }
+    if (!fused_handled) {
+      auto& disparity =
+          has(ProductKind::kDisparity) ? output->disparity : disparity_scratch_;
+      auto& confidence = has(ProductKind::kConfidence) ? output->confidence
+                                                       : confidence_scratch_;
+      resize(disparity, matching_pixels, matching_pixels);
+      resize(confidence, matching_pixels, matching_pixels);
+      disparity_validity_.resize(matching_pixels);
+      stereo_->process_native(
+          left_for_stereo, right_for_stereo,
+          {{disparity.data(), matching_grid, matching_grid.width},
+           {confidence.data(), matching_grid, matching_grid.width},
+           {disparity_validity_.data(), matching_grid, matching_grid.width}},
+          output->stats.stereo);
+      if (metric) {
+        auto& depth =
+            has(ProductKind::kDepth) ? output->depth_m : depth_scratch_;
+        auto& validity = has(ProductKind::kValidity) ? output->validity
+                                                     : depth_validity_scratch_;
+        resize(depth, matching_pixels, matching_pixels);
+        resize(validity, matching_pixels, matching_pixels);
+        output->stats.depth = convert_disparity_to_depth(
+            {disparity.data(), matching_grid, matching_grid.width},
+            {disparity_validity_.data(), matching_grid, matching_grid.width},
+            configuration_.matching_calibration, configuration_.depth,
+            {depth.data(), matching_grid, matching_grid.width},
+            {validity.data(), matching_grid, matching_grid.width});
+      }
     }
   }
   const auto combine = [&](const auto& left, const auto& right, auto& target,
@@ -638,6 +726,23 @@ std::shared_ptr<const FrameSetStorage> NativeProcessingPipeline::process(
 NativeConfigurationEpochs::NativeConfigurationEpochs(const std::uint64_t initial_epoch)
     : epoch_(initial_epoch) {
   if (epoch_ == 0U) throw std::invalid_argument("configuration epoch must be nonzero");
+}
+
+void SharedStereoConfiguration::update(StereoConfigurationState state,
+                                       DisparityMetadata metadata) {
+  std::lock_guard lock(mutex_);
+  state_ = std::move(state);
+  metadata_ = metadata;
+  populated_ = true;
+}
+
+bool SharedStereoConfiguration::read(StereoConfigurationState& state,
+                                     DisparityMetadata& metadata) const {
+  std::lock_guard lock(mutex_);
+  if (!populated_) return false;
+  state = state_;
+  metadata = metadata_;
+  return true;
 }
 
 std::optional<std::uint64_t> NativeConfigurationEpochs::observe(

@@ -84,6 +84,14 @@ class GpioOutputLine final {
   int line_fd_{-1};
 };
 
+struct RequestGate;
+
+struct RequestSlot {
+  RequestGate* gate{};
+  libcamera::Request* request{};
+  std::uint64_t applied_generation{};
+};
+
 struct RequestGate {
   std::mutex mutex;
   std::condition_variable ready;
@@ -92,7 +100,10 @@ struct RequestGate {
   bool stop_requested{};
   bool supports_awb_enable{};
   bool supports_colour_gains{};
-  std::deque<libcamera::Request*> pending;
+  std::deque<RequestSlot*> pending;
+  std::vector<RequestSlot> slots;
+  std::unordered_map<const libcamera::Request*, RequestSlot*> slot_by_request;
+  std::shared_ptr<RequestGate> active_pin;
   std::thread worker;
   std::atomic<std::size_t> outstanding{};
   struct SharedControls* controls{};
@@ -101,37 +112,47 @@ struct RequestGate {
 struct SharedControls {
   std::mutex mutex;
   CaptureControls value;
+  std::uint64_t generation{1U};
 };
 
-void apply_request_controls(libcamera::Request& request,
+void apply_request_controls(RequestSlot& slot,
                             SharedControls& shared,
                             const bool supports_awb_enable,
                             const bool supports_colour_gains) {
   CaptureControls controls;
+  std::uint64_t generation{};
   {
     std::lock_guard lock(shared.mutex);
+    generation = shared.generation;
+    if (slot.applied_generation == generation) {
+      return;
+    }
     controls = shared.value;
   }
-  request.controls().set(libcamera::controls::AeEnable, false);
-  if (supports_awb_enable) {
-    request.controls().set(libcamera::controls::AwbEnable, false);
+  auto& list = slot.request->controls();
+  if (slot.applied_generation == 0U) {
+    list.set(libcamera::controls::AeEnable, false);
+    if (supports_awb_enable) {
+      list.set(libcamera::controls::AwbEnable, false);
+    }
   }
-  request.controls().set(libcamera::controls::ExposureTime,
-                         static_cast<std::int32_t>(controls.exposure_time_us));
-  request.controls().set(libcamera::controls::AnalogueGain,
-                         static_cast<float>(controls.analogue_gain));
+  list.set(libcamera::controls::ExposureTime,
+           static_cast<std::int32_t>(controls.exposure_time_us));
+  list.set(libcamera::controls::AnalogueGain,
+           static_cast<float>(controls.analogue_gain));
   if (supports_colour_gains) {
     const std::array<float, 2> colour_gains{
         static_cast<float>(controls.colour_gains[0]),
         static_cast<float>(controls.colour_gains[1])};
-    request.controls().set(libcamera::controls::ColourGains,
-                           {colour_gains[0], colour_gains[1]});
+    list.set(libcamera::controls::ColourGains,
+             {colour_gains[0], colour_gains[1]});
   }
+  slot.applied_generation = generation;
 }
 
-void recycle_request(const std::shared_ptr<RequestGate>& gate,
-                     libcamera::Request* request) noexcept {
-  if (!gate || request == nullptr) {
+void recycle_request_slot(RequestGate* const gate,
+                          RequestSlot* const slot) noexcept {
+  if (gate == nullptr || slot == nullptr || slot->request == nullptr) {
     return;
   }
   {
@@ -139,9 +160,32 @@ void recycle_request(const std::shared_ptr<RequestGate>& gate,
     if (!gate->running || gate->stop_requested) {
       return;
     }
-    gate->pending.push_back(request);
+    gate->pending.push_back(slot);
   }
   gate->ready.notify_one();
+}
+
+void release_leased_slot(void* const context, void* /*handle*/) noexcept {
+  auto* const slot = static_cast<RequestSlot*>(context);
+  if (slot == nullptr || slot->gate == nullptr) {
+    return;
+  }
+  auto* const gate = slot->gate;
+  std::shared_ptr<RequestGate> drop_pin;
+  bool should_notify = false;
+  {
+    std::lock_guard lock(gate->mutex);
+    const auto remaining = --gate->outstanding;
+    if (gate->running && !gate->stop_requested) {
+      gate->pending.push_back(slot);
+      should_notify = true;
+    } else if (remaining == 0U) {
+      drop_pin = std::move(gate->active_pin);
+    }
+  }
+  if (should_notify) {
+    gate->ready.notify_one();
+  }
 }
 
 void start_request_recycler(const std::shared_ptr<RequestGate>& gate,
@@ -153,11 +197,12 @@ void start_request_recycler(const std::shared_ptr<RequestGate>& gate,
     std::lock_guard lock(gate->mutex);
     gate->running = true;
     gate->stop_requested = false;
+    gate->active_pin = gate;
   }
   // Capture stop joins both recyclers before destroying the session counter.
   gate->worker = std::thread([gate, &session_failures] {
     while (true) {
-      libcamera::Request* request{};
+      RequestSlot* slot{};
       {
         std::unique_lock lock(gate->mutex);
         gate->ready.wait(lock, [&] {
@@ -167,16 +212,16 @@ void start_request_recycler(const std::shared_ptr<RequestGate>& gate,
           gate->pending.clear();
           return;
         }
-        request = gate->pending.front();
+        slot = gate->pending.front();
         gate->pending.pop_front();
       }
-      request->reuse(libcamera::Request::ReuseBuffers);
+      slot->request->reuse(libcamera::Request::ReuseBuffers);
       if (gate->controls != nullptr) {
-        apply_request_controls(*request, *gate->controls,
+        apply_request_controls(*slot, *gate->controls,
                                gate->supports_awb_enable,
                                gate->supports_colour_gains);
       }
-      if (gate->camera->queueRequest(request) != 0) {
+      if (gate->camera->queueRequest(slot->request) != 0) {
         ++session_failures;
       }
     }
@@ -185,19 +230,19 @@ void start_request_recycler(const std::shared_ptr<RequestGate>& gate,
 
 class CompletedRequestRecycleGuard final {
  public:
-  CompletedRequestRecycleGuard(std::shared_ptr<RequestGate> gate,
-                               libcamera::Request* request)
-      : gate_(std::move(gate)), request_(request) {}
+  CompletedRequestRecycleGuard(RequestGate* const gate,
+                               RequestSlot* const slot) noexcept
+      : gate_(gate), slot_(slot) {}
   ~CompletedRequestRecycleGuard() noexcept {
     if (armed_) {
-      recycle_request(gate_, request_);
+      recycle_request_slot(gate_, slot_);
     }
   }
   void dismiss() noexcept { armed_ = false; }
 
  private:
-  std::shared_ptr<RequestGate> gate_;
-  libcamera::Request* request_{};
+  RequestGate* gate_{};
+  RequestSlot* slot_{};
   bool armed_{true};
 };
 
@@ -381,6 +426,7 @@ class Pi5LibcameraCapture final : public CaptureSource {
         std::lock_guard lock(controls_.mutex);
         controls_.value = {options.exposure_time_us, options.analogue_gain,
                            options.colour_gains};
+        ++controls_.generation;
       }
       configure_camera(*left_, options, left_binding);
       configure_camera(*right_, options, right_binding);
@@ -505,10 +551,18 @@ class Pi5LibcameraCapture final : public CaptureSource {
       }
     }
     std::lock_guard lock(controls_.mutex);
+    const bool changed =
+        controls.exposure_time_us != controls_.value.exposure_time_us ||
+        controls.analogue_gain != controls_.value.analogue_gain ||
+        controls.colour_gains != controls_.value.colour_gains;
+    if (!changed) {
+      return;
+    }
     if (trigger_pwm_ && controls.exposure_time_us != controls_.value.exposure_time_us) {
       trigger_pwm_->set_pulse(controls.exposure_time_us);
     }
     controls_.value = controls;
+    ++controls_.generation;
     trigger_commanded_pulse_us_.store(controls.exposure_time_us);
   }
 
@@ -736,6 +790,7 @@ class Pi5LibcameraCapture final : public CaptureSource {
       throw std::runtime_error("camera allocation differs from the negotiated buffer count");
     }
     state.requests.reserve(buffers.size());
+    state.gate->slots.resize(buffers.size());
     for (std::size_t index = 0; index < buffers.size(); ++index) {
       const auto cookie = state.role == CameraRole::kLogicalLeft ? 1U : 2U;
       auto request = state.camera->createRequest(cookie);
@@ -743,6 +798,9 @@ class Pi5LibcameraCapture final : public CaptureSource {
         throw std::runtime_error("failed to create a camera capture request");
       }
       state.buffer_ids.emplace(buffers[index].get(), index + 1U);
+      state.gate->slots[index] = {state.gate.get(), request.get(), 0U};
+      state.gate->slot_by_request.emplace(request.get(),
+                                          &state.gate->slots[index]);
       state.requests.push_back(std::move(request));
     }
     state.gate->camera = state.camera.get();
@@ -795,13 +853,13 @@ class Pi5LibcameraCapture final : public CaptureSource {
   }
 
   static void queue_requests(CameraState& state) {
-    for (const auto& request : state.requests) {
+    for (auto& slot : state.gate->slots) {
       if (state.gate->controls != nullptr) {
-        apply_request_controls(*request, *state.gate->controls,
+        apply_request_controls(slot, *state.gate->controls,
                                state.gate->supports_awb_enable,
                                state.gate->supports_colour_gains);
       }
-      if (state.camera->queueRequest(request.get()) != 0) {
+      if (state.camera->queueRequest(slot.request) != 0) {
         throw std::runtime_error("failed to queue initial camera request");
       }
     }
@@ -819,8 +877,13 @@ class Pi5LibcameraCapture final : public CaptureSource {
       if (!state || request->buffers().empty()) {
         throw std::runtime_error("completed request has no camera or buffer");
       }
-      auto gate = state->gate;
-      CompletedRequestRecycleGuard recycle_on_error(gate, request);
+      auto* const gate = state->gate.get();
+      const auto slot_it = gate->slot_by_request.find(request);
+      if (slot_it == gate->slot_by_request.end()) {
+        throw std::runtime_error("completed request is outside the slot pool");
+      }
+      auto* const slot = slot_it->second;
+      CompletedRequestRecycleGuard recycle_on_error(gate, slot);
       auto* buffer = request->buffers().begin()->second;
       const auto buffer_identity = state->buffer_ids.find(buffer);
       if (buffer_identity == state->buffer_ids.end()) {
@@ -898,12 +961,9 @@ class Pi5LibcameraCapture final : public CaptureSource {
       }
 
       const auto token = ++lease_token_;
-      auto lease = CaptureBufferLease(
-          frame.capture_epoch, token, [gate, request] {
-            --gate->outstanding;
-            recycle_request(gate, request);
-          });
       ++gate->outstanding;
+      auto lease = CaptureBufferLease(frame.capture_epoch, token,
+                                      &release_leased_slot, slot, nullptr);
       frame.lease = std::move(lease);
       recycle_on_error.dismiss();
 
@@ -940,10 +1000,14 @@ class Pi5LibcameraCapture final : public CaptureSource {
     if (!state) {
       return;
     }
+    std::shared_ptr<RequestGate> drop_pin;
     {
       std::lock_guard lock(state->gate->mutex);
       state->gate->running = false;
       state->gate->stop_requested = true;
+      if (state->gate->outstanding.load() == 0U) {
+        drop_pin = std::move(state->gate->active_pin);
+      }
     }
     state->gate->ready.notify_all();
     if (state->gate->worker.joinable()) {

@@ -156,6 +156,7 @@ void validate_config(const CpuSgbmConfig& config) {
 
 [[nodiscard]] bool same_effective_configuration(CpuSgbmConfig left,
                                                   CpuSgbmConfig right) {
+  left.control_poll_interval_ms = right.control_poll_interval_ms = 0U;
   if (left.algorithm != right.algorithm) return false;
   if (left.algorithm == CpuSgbmConfig::Algorithm::kSgbm) {
     left.bm_pre_filter_size = right.bm_pre_filter_size = 0;
@@ -269,6 +270,429 @@ void validate_config(const CpuSgbmConfig& config) {
   return updated;
 }
 
+struct DisparityDepthLut {
+  enum StatBin : std::uint8_t {
+    kStatInvalidInput = 0,
+    kStatValidDepth = 1,
+    kStatReprojectionFailure = 2,
+    kStatOutsideDepthRange = 3,
+  };
+
+  struct Entry {
+    float disp_px{};
+    float depth_m{};
+    std::uint8_t disp_validity{};
+    std::uint8_t depth_validity{};
+    std::uint8_t confidence{};
+    std::uint8_t is_disp_valid{};
+    std::uint8_t stat_bin{};
+  };
+
+  struct Key {
+    std::int32_t min_fixed{};
+    std::int32_t max_fixed{};
+    float accepted_min_px{};
+    float accepted_max_px{};
+    bool with_depth{};
+    double q11{};
+    double q14{};
+    double q15{};
+    float min_depth_m{};
+    float max_depth_m{};
+    bool operator==(const Key&) const = default;
+  };
+
+  Key key{};
+  std::vector<Entry> entries;
+
+  [[nodiscard]] std::size_t index_of(const std::int16_t k) const noexcept {
+    const auto ki = static_cast<std::int32_t>(k);
+    if (ki < key.min_fixed) return 0U;
+    if (ki > key.max_fixed) return entries.size() - 1U;
+    return static_cast<std::size_t>(ki - key.min_fixed + 1);
+  }
+
+  void ensure(const Key& desired) {
+    if (!entries.empty() && key == desired) {
+      return;
+    }
+    key = desired;
+    const auto span =
+        static_cast<std::size_t>(desired.max_fixed - desired.min_fixed + 1);
+    entries.resize(span + 2U);
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+
+    const auto make_entry = [&](const std::int32_t k_fixed) -> Entry {
+      Entry e{};
+      const float raw_px = static_cast<float>(k_fixed) / 16.0F;
+      if (raw_px < desired.accepted_min_px) {
+        e.disp_px = nan_f;
+        e.depth_m = nan_f;
+        e.disp_validity = code(ValidityCode::kInconsistent);
+        e.depth_validity = code(ValidityCode::kInconsistent);
+        e.confidence = 0U;
+        e.is_disp_valid = 0U;
+        e.stat_bin = kStatInvalidInput;
+        return e;
+      }
+      if (raw_px >= desired.accepted_max_px) {
+        e.disp_px = nan_f;
+        e.depth_m = nan_f;
+        e.disp_validity = code(ValidityCode::kOutsideDisparityRange);
+        e.depth_validity = code(ValidityCode::kOutsideDisparityRange);
+        e.confidence = 0U;
+        e.is_disp_valid = 0U;
+        e.stat_bin = kStatInvalidInput;
+        return e;
+      }
+      e.disp_px = raw_px;
+      e.disp_validity = code(ValidityCode::kValid);
+      e.confidence = 255U;
+      e.is_disp_valid = 1U;
+      if (!desired.with_depth) {
+        e.depth_m = nan_f;
+        e.depth_validity = code(ValidityCode::kValid);
+        e.stat_bin = kStatValidDepth;
+        return e;
+      }
+      const double z_num = desired.q11;
+      const double w =
+          desired.q14 * static_cast<double>(raw_px) + desired.q15;
+      if (!std::isfinite(z_num) || !std::isfinite(w) || w <= 0.0) {
+        e.depth_m = nan_f;
+        e.depth_validity = code(ValidityCode::kReprojectionFailure);
+        e.stat_bin = kStatReprojectionFailure;
+        return e;
+      }
+      const double depth = z_num / w;
+      if (!std::isfinite(depth)) {
+        e.depth_m = nan_f;
+        e.depth_validity = code(ValidityCode::kReprojectionFailure);
+        e.stat_bin = kStatReprojectionFailure;
+        return e;
+      }
+      if (depth < static_cast<double>(desired.min_depth_m) ||
+          depth > static_cast<double>(desired.max_depth_m)) {
+        e.depth_m = nan_f;
+        e.depth_validity = code(ValidityCode::kOutsideDepthRange);
+        e.stat_bin = kStatOutsideDepthRange;
+        return e;
+      }
+      e.depth_m = static_cast<float>(depth);
+      e.depth_validity = code(ValidityCode::kValid);
+      e.stat_bin = kStatValidDepth;
+      return e;
+    };
+
+    entries[0] = make_entry(desired.min_fixed - 16);
+    for (std::int32_t k = desired.min_fixed; k <= desired.max_fixed; ++k) {
+      entries[static_cast<std::size_t>(k - desired.min_fixed + 1)] =
+          make_entry(k);
+    }
+    entries[span + 1U] = make_entry(desired.max_fixed + 16);
+  }
+};
+
+[[nodiscard]] bool canonical_horizontal_q(
+    const RectifiedCalibrationView& calibration) noexcept {
+  const auto& q = calibration.reprojection_q;
+  return q[8] == 0.0 && q[9] == 0.0 && q[10] == 0.0 && q[12] == 0.0 &&
+         q[13] == 0.0;
+}
+
+void filter_disparity_median_impl(
+    const std::int16_t* const source, const std::size_t source_stride,
+    std::int16_t* const destination, const std::size_t destination_stride,
+    const std::uint32_t width, const std::uint32_t height,
+    const RegionU32 valid_roi, const int kernel_size,
+    const float accepted_min_px, const float accepted_max_px) {
+  if (kernel_size != 3 && kernel_size != 5) {
+    throw std::invalid_argument("median filter size must be 3 or 5");
+  }
+  const int radius = kernel_size / 2;
+  const int roi_left = static_cast<int>(valid_roi.x);
+  const int roi_right = static_cast<int>(valid_roi.x + valid_roi.width);
+  const int roi_top = static_cast<int>(valid_roi.y);
+  const int roi_bottom = static_cast<int>(valid_roi.y + valid_roi.height);
+  if (roi_left < 0 || roi_top < 0 ||
+      roi_right > static_cast<int>(width) ||
+      roi_bottom > static_cast<int>(height)) {
+    throw std::invalid_argument("median filter valid_roi exceeds grid");
+  }
+  const auto is_valid_fixed = [=](const std::int16_t value) noexcept -> bool {
+    const float px = static_cast<float>(value) / 16.0F;
+    return px >= accepted_min_px && px < accepted_max_px;
+  };
+
+  cv::parallel_for_(cv::Range(roi_top, roi_bottom), [&](const cv::Range& rows) {
+    std::array<std::int16_t, 25> window{};
+    for (int y = rows.start; y < rows.end; ++y) {
+      const auto* const src_row =
+          source + static_cast<std::size_t>(y) * source_stride;
+      auto* const dst_row =
+          destination + static_cast<std::size_t>(y) * destination_stride;
+      const int ny_begin = std::max(roi_top, y - radius);
+      const int ny_end = std::min(roi_bottom - 1, y + radius);
+      for (int x = roi_left; x < roi_right; ++x) {
+        const std::int16_t center = src_row[x];
+        if (!is_valid_fixed(center)) {
+          dst_row[x] = center;
+          continue;
+        }
+        const int nx_begin = std::max(roi_left, x - radius);
+        const int nx_end = std::min(roi_right - 1, x + radius);
+        std::size_t count = 0U;
+        for (int ny = ny_begin; ny <= ny_end; ++ny) {
+          const auto* const n_row =
+              source + static_cast<std::size_t>(ny) * source_stride;
+          for (int nx = nx_begin; nx <= nx_end; ++nx) {
+            const std::int16_t candidate = n_row[nx];
+            if (is_valid_fixed(candidate)) {
+              // Insertion-sort valid sample in-register (<= 9 or <= 25 items).
+              std::size_t pos = count++;
+              while (pos > 0U && window[pos - 1U] > candidate) {
+                window[pos] = window[pos - 1U];
+                --pos;
+              }
+              window[pos] = candidate;
+            }
+          }
+        }
+        dst_row[x] = count > 0U ? window[count / 2U] : center;
+      }
+    }
+  });
+}
+
+struct RowStats {
+  std::size_t disp_valid{};
+  std::array<std::uint64_t, 4> bins{};
+};
+
+[[nodiscard]] bool execute_fused_postprocess(
+    std::int16_t* const disparity_fixed, const std::size_t fixed_stride,
+    std::int16_t* const median_scratch, const std::size_t median_stride,
+    const std::uint8_t* const left_luma, const std::size_t luma_stride,
+    const CpuSgbmConfig& config, const DisparityMetadata& metadata,
+    const FusedStereoDepthRequest& request, DisparityDepthLut& lut,
+    std::vector<RowStats>& row_stats, std::size_t& out_valid_disp_pixels) {
+  const bool with_depth = request.calibration != nullptr;
+  if (with_depth) {
+    validate(*request.calibration);
+    if (!same_grid(metadata.grid, request.calibration->grid)) {
+      throw std::invalid_argument(
+          "disparity grid must match the rectified calibration grid");
+    }
+    if (!std::isfinite(request.depth_options.minimum_depth_m) ||
+        !std::isfinite(request.depth_options.maximum_depth_m) ||
+        request.depth_options.minimum_depth_m <= 0.0F ||
+        request.depth_options.maximum_depth_m <=
+            request.depth_options.minimum_depth_m) {
+      throw std::invalid_argument(
+          "depth limits must be finite, positive, and strictly ordered");
+    }
+    if (!metric_depth_authorized(request.calibration->authority) &&
+        !request.depth_options.allow_provisional_for_engineering) {
+      throw std::invalid_argument(
+          "provisional calibration requires an explicit engineering-only depth "
+          "override");
+    }
+    if (!canonical_horizontal_q(*request.calibration)) {
+      return false;
+    }
+  }
+
+  const std::int32_t min_fixed = config.working_min_disparity * 16;
+  const std::int32_t max_fixed =
+      (config.working_min_disparity + config.working_disparities) * 16;
+  DisparityDepthLut::Key desired{};
+  desired.min_fixed = min_fixed;
+  desired.max_fixed = max_fixed;
+  desired.accepted_min_px = metadata.accepted_min_disparity_px;
+  desired.accepted_max_px = metadata.accepted_max_disparity_px;
+  desired.with_depth = with_depth;
+  if (with_depth) {
+    const auto& q = request.calibration->reprojection_q;
+    desired.q11 = q[11];
+    desired.q14 = q[14];
+    desired.q15 = q[15];
+    desired.min_depth_m = request.depth_options.minimum_depth_m;
+    desired.max_depth_m = request.depth_options.maximum_depth_m;
+  }
+  lut.ensure(desired);
+
+  const int width = static_cast<int>(metadata.grid.width);
+  const int height = static_cast<int>(metadata.grid.height);
+  const int roi_left = static_cast<int>(metadata.valid_roi.x);
+  const int roi_right =
+      static_cast<int>(metadata.valid_roi.x + metadata.valid_roi.width);
+  const int roi_top = static_cast<int>(metadata.valid_roi.y);
+  const int roi_bottom =
+      static_cast<int>(metadata.valid_roi.y + metadata.valid_roi.height);
+  const bool check_specular =
+      config.specular_threshold < 256 && left_luma != nullptr;
+  const auto specular_sentinel = static_cast<std::int16_t>(min_fixed - 16);
+
+  // Pre-mask saturated specular pixels prior to optional median filtering so
+  // they emit kInconsistent and never bias neighboring valid medians, while
+  // preserving kOutsideDisparityRange on pixels already >= accepted_max_px.
+  if (check_specular) {
+    const auto threshold = static_cast<std::uint8_t>(config.specular_threshold);
+    const float accepted_max_px = metadata.accepted_max_disparity_px;
+    cv::parallel_for_(cv::Range(roi_top, roi_bottom),
+                      [&](const cv::Range& rows) {
+      for (int y = rows.start; y < rows.end; ++y) {
+        auto* const fixed_row =
+            disparity_fixed + static_cast<std::size_t>(y) * fixed_stride;
+        const auto* const luma_row =
+            left_luma + static_cast<std::size_t>(y) * luma_stride;
+        for (int x = roi_left; x < roi_right; ++x) {
+          if (luma_row[x] >= threshold &&
+              static_cast<float>(fixed_row[x]) * (1.0F / 16.0F) <
+                  accepted_max_px) {
+            fixed_row[x] = specular_sentinel;
+          }
+        }
+      }
+    });
+  }
+
+  const std::int16_t* active_source = disparity_fixed;
+  std::size_t active_stride = fixed_stride;
+  if (config.median_filter_size != 0) {
+    filter_disparity_median_impl(
+        disparity_fixed, fixed_stride, median_scratch, median_stride,
+        metadata.grid.width, metadata.grid.height, metadata.valid_roi,
+        config.median_filter_size, metadata.accepted_min_disparity_px,
+        metadata.accepted_max_disparity_px);
+    active_source = median_scratch;
+    active_stride = median_stride;
+  }
+
+  using namespace ipc_v2;
+  const bool write_disp =
+      (request.products & product_bit(ProductKind::kDisparity)) != 0U &&
+      request.disparity.data != nullptr;
+  const bool write_conf =
+      (request.products & product_bit(ProductKind::kConfidence)) != 0U &&
+      request.confidence.data != nullptr;
+  const bool write_depth =
+      with_depth &&
+      (request.products & product_bit(ProductKind::kDepth)) != 0U &&
+      request.depth_m.data != nullptr;
+  const bool write_val =
+      (request.products & product_bit(ProductKind::kValidity)) != 0U &&
+      request.validity.data != nullptr;
+  const bool want_depth_stats = with_depth && request.depth_stats != nullptr;
+
+  row_stats.assign(static_cast<std::size_t>(height), RowStats{});
+  const float invalid_value = std::numeric_limits<float>::quiet_NaN();
+  const std::uint8_t outside_roi = code(ValidityCode::kOutsideRoi);
+  const auto* const lut_entries = lut.entries.data();
+
+  cv::parallel_for_(cv::Range(0, height), [&](const cv::Range& rows) {
+    for (int y = rows.start; y < rows.end; ++y) {
+      auto* const disp_out =
+          write_disp ? request.disparity.data +
+                           static_cast<std::size_t>(y) *
+                               request.disparity.stride_elements
+                     : nullptr;
+      auto* const conf_out =
+          write_conf ? request.confidence.data +
+                           static_cast<std::size_t>(y) *
+                               request.confidence.stride_elements
+                     : nullptr;
+      auto* const depth_out =
+          write_depth ? request.depth_m.data +
+                            static_cast<std::size_t>(y) *
+                                request.depth_m.stride_elements
+                      : nullptr;
+      auto* const val_out =
+          write_val ? request.validity.data +
+                          static_cast<std::size_t>(y) *
+                              request.validity.stride_elements
+                    : nullptr;
+
+      if (y < roi_top || y >= roi_bottom) {
+        if (write_disp) std::fill_n(disp_out, width, invalid_value);
+        if (write_conf) std::fill_n(conf_out, width, std::uint8_t{0U});
+        if (write_depth) std::fill_n(depth_out, width, invalid_value);
+        if (write_val) std::fill_n(val_out, width, outside_roi);
+        continue;
+      }
+
+      if (roi_left > 0) {
+        if (write_disp) std::fill_n(disp_out, roi_left, invalid_value);
+        if (write_conf) std::fill_n(conf_out, roi_left, std::uint8_t{0U});
+        if (write_depth) std::fill_n(depth_out, roi_left, invalid_value);
+        if (write_val) std::fill_n(val_out, roi_left, outside_roi);
+      }
+
+      const auto* const src_row =
+          active_source + static_cast<std::size_t>(y) * active_stride;
+      RowStats local{};
+      for (int x = roi_left; x < roi_right; ++x) {
+        const auto& e = lut_entries[lut.index_of(src_row[x])];
+        local.disp_valid += e.is_disp_valid;
+        if (want_depth_stats) {
+          ++local.bins[e.stat_bin];
+        }
+        if (write_disp) disp_out[x] = e.disp_px;
+        if (write_conf) conf_out[x] = e.confidence;
+        if (write_depth) depth_out[x] = e.depth_m;
+        if (write_val) {
+          val_out[x] = with_depth ? e.depth_validity : e.disp_validity;
+        }
+      }
+
+      const int suffix = width - roi_right;
+      if (suffix > 0) {
+        if (write_disp) std::fill_n(disp_out + roi_right, suffix, invalid_value);
+        if (write_conf) {
+          std::fill_n(conf_out + roi_right, suffix, std::uint8_t{0U});
+        }
+        if (write_depth) {
+          std::fill_n(depth_out + roi_right, suffix, invalid_value);
+        }
+        if (write_val) std::fill_n(val_out + roi_right, suffix, outside_roi);
+      }
+      row_stats[static_cast<std::size_t>(y)] = local;
+    }
+  });
+
+  std::size_t total_disp_valid = 0U;
+  std::array<std::uint64_t, 4> total_bins{};
+  for (int y = roi_top; y < roi_bottom; ++y) {
+    const auto& r = row_stats[static_cast<std::size_t>(y)];
+    total_disp_valid += r.disp_valid;
+    for (std::size_t b = 0U; b < 4U; ++b) {
+      total_bins[b] += r.bins[b];
+    }
+  }
+  out_valid_disp_pixels = total_disp_valid;
+
+  if (want_depth_stats) {
+    const auto total_pixels =
+        static_cast<std::uint64_t>(metadata.grid.width) * metadata.grid.height;
+    const auto roi_pixels =
+        static_cast<std::uint64_t>(metadata.valid_roi.width) *
+        metadata.valid_roi.height;
+    DepthConversionStats stats{};
+    stats.pixel_count = total_pixels;
+    stats.valid_count = total_bins[DisparityDepthLut::kStatValidDepth];
+    stats.invalid_input_count =
+        (total_pixels - roi_pixels) +
+        total_bins[DisparityDepthLut::kStatInvalidInput];
+    stats.nonfinite_count = 0U;
+    stats.reprojection_failure_count =
+        total_bins[DisparityDepthLut::kStatReprojectionFailure];
+    stats.outside_depth_range_count =
+        total_bins[DisparityDepthLut::kStatOutsideDepthRange];
+    *request.depth_stats = stats;
+  }
+  return true;
+}
+
 class CpuSgbmBackend final : public NativeDisparityBackend {
  public:
   explicit CpuSgbmBackend(const CpuSgbmConfig& config, const bool metadata_only = false)
@@ -284,13 +708,23 @@ class CpuSgbmBackend final : public NativeDisparityBackend {
                                 static_cast<int>(config_.working_height));
     if (!metadata_only_) {
       disparity_fixed_.create(working_size, CV_16SC1);
-      valid_pixels_by_row_.resize(config_.working_height);
+      row_stats_.resize(config_.working_height);
     }
     refresh_configuration();
   }
 
   void refresh_configuration() override {
     if (base_config_.control_file.empty()) return;
+    if (base_config_.control_poll_interval_ms > 0U && last_poll_time_) {
+      const auto now = Clock::now();
+      if (now - *last_poll_time_ <
+          std::chrono::milliseconds(base_config_.control_poll_interval_ms)) {
+        return;
+      }
+      last_poll_time_ = now;
+    } else if (base_config_.control_poll_interval_ms > 0U) {
+      last_poll_time_ = Clock::now();
+    }
     std::error_code error;
     const auto modified = std::filesystem::last_write_time(
         base_config_.control_file, error);
@@ -462,8 +896,92 @@ class CpuSgbmBackend final : public NativeDisparityBackend {
     }
 
     const auto stages = compute_match(left, right);
-    const auto valid_pixels = classify_native_disparity(output);
+    if (config_.median_filter_size != 0) {
+      disparity_filtered_.create(disparity_fixed_.size(), CV_16SC1);
+    }
+    FusedStereoDepthRequest request{};
+    request.products =
+        ipc_v2::product_bit(ipc_v2::ProductKind::kDisparity) |
+        ipc_v2::product_bit(ipc_v2::ProductKind::kConfidence) |
+        ipc_v2::product_bit(ipc_v2::ProductKind::kValidity);
+    request.disparity = output.disparity;
+    request.confidence = output.confidence;
+    request.validity = output.validity;
+    std::size_t valid_pixels{};
+    (void)execute_fused_postprocess(
+        disparity_fixed_.ptr<std::int16_t>(), disparity_fixed_.step1(),
+        config_.median_filter_size != 0
+            ? disparity_filtered_.ptr<std::int16_t>()
+            : nullptr,
+        config_.median_filter_size != 0 ? disparity_filtered_.step1() : 0U,
+        left_match_input_.ptr<std::uint8_t>(), left_match_input_.step1(),
+        config_, metadata_, request, lut_, row_stats_, valid_pixels);
     finish_native_stats(stages, Clock::now(), valid_pixels, stats);
+  }
+
+  [[nodiscard]] bool supports_fused_depth() const noexcept override {
+    return !metadata_only_;
+  }
+
+  [[nodiscard]] bool process_fused(
+      const ImageView& left, const ImageView& right,
+      const FusedStereoDepthRequest& request,
+      StereoBackendStats& stats) override {
+    if (metadata_only_) {
+      throw std::logic_error("image-only backend cannot run stereo matching");
+    }
+    if (request.calibration != nullptr &&
+        !canonical_horizontal_q(*request.calibration)) {
+      return false;
+    }
+    const auto execution = opencv_execution::compute_guard();
+    validate_input_views(left, right);
+    if (request.disparity.data != nullptr) {
+      validate(request.disparity);
+      if (!same_grid(request.disparity.grid, native_grid_)) {
+        throw std::invalid_argument(
+            "native disparity products must use the matcher grid");
+      }
+    }
+    if (request.confidence.data != nullptr) {
+      validate(request.confidence);
+      if (!same_grid(request.confidence.grid, native_grid_)) {
+        throw std::invalid_argument(
+            "native confidence products must use the matcher grid");
+      }
+    }
+    if (request.depth_m.data != nullptr) {
+      validate(request.depth_m);
+      if (!same_grid(request.depth_m.grid, native_grid_)) {
+        throw std::invalid_argument(
+            "native depth products must use the matcher grid");
+      }
+    }
+    if (request.validity.data != nullptr) {
+      validate(request.validity);
+      if (!same_grid(request.validity.grid, native_grid_)) {
+        throw std::invalid_argument(
+            "native validity products must use the matcher grid");
+      }
+    }
+
+    const auto stages = compute_match(left, right);
+    if (config_.median_filter_size != 0) {
+      disparity_filtered_.create(disparity_fixed_.size(), CV_16SC1);
+    }
+    std::size_t valid_pixels{};
+    if (!execute_fused_postprocess(
+            disparity_fixed_.ptr<std::int16_t>(), disparity_fixed_.step1(),
+            config_.median_filter_size != 0
+                ? disparity_filtered_.ptr<std::int16_t>()
+                : nullptr,
+            config_.median_filter_size != 0 ? disparity_filtered_.step1() : 0U,
+            left_match_input_.ptr<std::uint8_t>(), left_match_input_.step1(),
+            config_, metadata_, request, lut_, row_stats_, valid_pixels)) {
+      return false;
+    }
+    finish_native_stats(stages, Clock::now(), valid_pixels, stats);
+    return true;
   }
 
  private:
@@ -479,88 +997,6 @@ class CpuSgbmBackend final : public NativeDisparityBackend {
     matcher_->compute(left_match_input_, right_input, disparity_fixed_);
     stages.matched = Clock::now();
     return stages;
-  }
-
-  [[nodiscard]] std::size_t classify_native_disparity(
-      const MutableDisparityProductsView& output) {
-    const cv::Mat* disparity_source = &disparity_fixed_;
-    if (config_.median_filter_size != 0) {
-      cv::medianBlur(disparity_fixed_, disparity_filtered_,
-                     config_.median_filter_size);
-      disparity_source = &disparity_filtered_;
-    }
-    const auto invalid_value = std::numeric_limits<float>::quiet_NaN();
-    const auto width = disparity_source->cols;
-    const auto roi_left = static_cast<int>(metadata_.valid_roi.x);
-    const auto roi_right = static_cast<int>(metadata_.valid_roi.x +
-                                            metadata_.valid_roi.width);
-    const auto roi_top = static_cast<int>(metadata_.valid_roi.y);
-    const auto roi_bottom = static_cast<int>(metadata_.valid_roi.y +
-                                             metadata_.valid_roi.height);
-    const auto minimum = metadata_.accepted_min_disparity_px;
-    const auto maximum = metadata_.accepted_max_disparity_px;
-    const auto outside_roi = code(ValidityCode::kOutsideRoi);
-
-    // Rows are independent. OpenCV's configured worker pool is already warm
-    // from SGBM, so reuse it and give every worker a disjoint reduction slot.
-    cv::parallel_for_(cv::Range(0, disparity_source->rows),
-                      [&](const cv::Range& rows) {
-      for (int y = rows.start; y < rows.end; ++y) {
-        const auto* original_fixed = disparity_fixed_.ptr<std::int16_t>(y);
-        const auto* filtered_fixed = disparity_source->ptr<std::int16_t>(y);
-        auto* disparity = output.disparity.data +
-                          static_cast<std::size_t>(y) *
-                              output.disparity.stride_elements;
-        auto* confidence = output.confidence.data +
-                           static_cast<std::size_t>(y) *
-                               output.confidence.stride_elements;
-        auto* validity = output.validity.data +
-                         static_cast<std::size_t>(y) *
-                             output.validity.stride_elements;
-        std::size_t row_valid = 0U;
-        if (y < roi_top || y >= roi_bottom) {
-          std::fill_n(disparity, width, invalid_value);
-          std::fill_n(confidence, width, 0U);
-          std::fill_n(validity, width, outside_roi);
-          valid_pixels_by_row_[static_cast<std::size_t>(y)] = 0U;
-          continue;
-        }
-
-        std::fill_n(disparity, roi_left, invalid_value);
-        std::fill_n(confidence, roi_left, 0U);
-        std::fill_n(validity, roi_left, outside_roi);
-        for (int x = roi_left; x < roi_right; ++x) {
-          const auto original_px =
-              static_cast<float>(original_fixed[x]) / 16.0F;
-          const auto classification =
-              original_px < minimum
-                  ? ValidityCode::kInconsistent
-                  : original_px >= maximum
-                        ? ValidityCode::kOutsideDisparityRange
-                        : left_match_input_.ptr<std::uint8_t>(y)[x] >=
-                                  config_.specular_threshold
-                              ? ValidityCode::kInconsistent
-                              : ValidityCode::kValid;
-          const auto is_valid = classification == ValidityCode::kValid;
-          auto disparity_px =
-              static_cast<float>(filtered_fixed[x]) / 16.0F;
-          if (disparity_px < minimum || disparity_px >= maximum) {
-            disparity_px = original_px;
-          }
-          row_valid += is_valid ? 1U : 0U;
-          disparity[x] = is_valid ? disparity_px : invalid_value;
-          confidence[x] = is_valid ? 255U : 0U;
-          validity[x] = code(classification);
-        }
-        const auto suffix = width - roi_right;
-        std::fill_n(disparity + roi_right, suffix, invalid_value);
-        std::fill_n(confidence + roi_right, suffix, 0U);
-        std::fill_n(validity + roi_right, suffix, outside_roi);
-        valid_pixels_by_row_[static_cast<std::size_t>(y)] = row_valid;
-      }
-    });
-    return std::accumulate(valid_pixels_by_row_.begin(),
-                           valid_pixels_by_row_.end(), std::size_t{0U});
   }
 
   void finish_native_stats(const StageTimes& stages,
@@ -629,6 +1065,7 @@ class CpuSgbmBackend final : public NativeDisparityBackend {
   bool metadata_only_{};
   StereoConfigurationState configuration_state_;
   std::optional<std::filesystem::file_time_type> control_time_;
+  std::optional<Clock::time_point> last_poll_time_;
   PixelGrid input_grid_{};
   PixelGrid native_grid_{};
   DisparityMetadata metadata_{};
@@ -640,10 +1077,48 @@ class CpuSgbmBackend final : public NativeDisparityBackend {
   cv::Mat left_match_input_;
   cv::Mat disparity_fixed_;
   cv::Mat disparity_filtered_;
-  std::vector<std::size_t> valid_pixels_by_row_;
+  DisparityDepthLut lut_;
+  std::vector<RowStats> row_stats_;
 };
 
 }  // namespace
+
+void filter_disparity_median_invalid_ignoring(
+    const std::int16_t* const source, const std::size_t source_stride_elements,
+    std::int16_t* const destination,
+    const std::size_t destination_stride_elements, const std::uint32_t width,
+    const std::uint32_t height, const RegionU32 valid_roi,
+    const int kernel_size, const float accepted_min_disparity_px,
+    const float accepted_max_disparity_px) {
+  filter_disparity_median_impl(
+      source, source_stride_elements, destination, destination_stride_elements,
+      width, height, valid_roi, kernel_size, accepted_min_disparity_px,
+      accepted_max_disparity_px);
+}
+
+bool classify_and_convert_fixed_disparity(
+    std::int16_t* const disparity_fixed,
+    const std::size_t fixed_stride_elements,
+    const std::uint8_t* const left_luma, const std::size_t luma_stride_bytes,
+    const CpuSgbmConfig& config, const DisparityMetadata& metadata,
+    const FusedStereoDepthRequest& request,
+    std::size_t& out_valid_disp_pixels) {
+  validate_config(config);
+  validate(metadata);
+  std::vector<std::int16_t> median_scratch;
+  if (config.median_filter_size != 0) {
+    median_scratch.resize(static_cast<std::size_t>(metadata.grid.width) *
+                          metadata.grid.height);
+  }
+  DisparityDepthLut lut;
+  std::vector<RowStats> row_stats;
+  return execute_fused_postprocess(
+      disparity_fixed, fixed_stride_elements,
+      config.median_filter_size != 0 ? median_scratch.data() : nullptr,
+      config.median_filter_size != 0 ? metadata.grid.width : 0U, left_luma,
+      luma_stride_bytes, config, metadata, request, lut, row_stats,
+      out_valid_disp_pixels);
+}
 
 std::unique_ptr<NativeDisparityBackend> make_cpu_sgbm_native_backend(
     const CpuSgbmConfig& config) {

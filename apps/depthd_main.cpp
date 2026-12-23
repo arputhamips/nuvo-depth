@@ -1083,25 +1083,39 @@ void trace_isp_pair(const std::filesystem::path& directory,
   });
 }
 
-void fulfill_calibration_capture(
-    const std::filesystem::path& request_directory,
-    const std::filesystem::path& state_root,
-    depthd::StereoProcessingRequest& request,
-    const std::array<std::uint8_t, 16>& device_uuid,
-    const std::array<std::uint8_t, 16>& run_uuid) {
-  if (request_directory.empty() ||
-      !std::filesystem::is_directory(request_directory)) {
-    return;
-  }
-  std::filesystem::path selected;
-  for (const auto& entry :
-       std::filesystem::directory_iterator(request_directory)) {
-    if (entry.is_regular_file() && !entry.is_symlink() && entry.path().extension() == ".request" &&
-        (selected.empty() || entry.path().filename() < selected.filename())) {
-      selected = entry.path();
-    }
-  }
-  if (selected.empty()) return;
+struct CalibrationRawPairJob {
+  std::filesystem::path selected_request;
+  std::filesystem::path state_root;
+  std::array<std::uint8_t, 16> device_uuid{};
+  std::array<std::uint8_t, 16> run_uuid{};
+  std::uint64_t capture_epoch{};
+  std::uint64_t pair_sequence{};
+  std::int64_t capture_timestamp_ns{};
+  std::uint64_t sensor_delta_ns{};
+  std::uint64_t left_capture_epoch{};
+  std::uint64_t right_capture_epoch{};
+  std::string left_camera_id;
+  std::string right_camera_id;
+  std::int32_t left_exposure_us{};
+  std::int32_t right_exposure_us{};
+  float left_analogue_gain{};
+  float right_analogue_gain{};
+  float left_digital_gain{};
+  float right_digital_gain{};
+  std::int64_t left_timestamp_ns{};
+  std::int64_t right_timestamp_ns{};
+  std::uint32_t left_width{};
+  std::uint32_t left_height{};
+  depthd::ImageEncoding left_encoding{depthd::ImageEncoding::kGray8};
+  std::uint32_t right_width{};
+  std::uint32_t right_height{};
+  depthd::ImageEncoding right_encoding{depthd::ImageEncoding::kGray8};
+  std::vector<std::uint8_t> left_luma;
+  std::vector<std::uint8_t> right_luma;
+};
+
+void execute_calibration_capture_job(const CalibrationRawPairJob& job) {
+  const auto& selected = job.selected_request;
   try {
     const auto stem = selected.stem().string();
     const auto separator = stem.find("--");
@@ -1115,12 +1129,12 @@ void fulfill_calibration_capture(
         !calibration_identifier(capture_id, false)) {
       throw std::invalid_argument("unsafe calibration capture identifier");
     }
-    if (!request.dmabuf || !request.dmabuf->acquire_cpu_fallback) {
+    if (job.left_luma.empty() || job.right_luma.empty()) {
       throw std::runtime_error(
           "calibration capture requires mappable ISP luma planes");
     }
     const auto session_directory =
-        state_root / "calibration-sessions" / session_id;
+        job.state_root / "calibration-sessions" / session_id;
     if (!std::filesystem::is_regular_file(session_directory /
                                           "configuration.json")) {
       throw std::runtime_error("calibration session does not exist");
@@ -1188,31 +1202,34 @@ void fulfill_calibration_capture(
       std::filesystem::rename(temporary, destination);
       durable(output, true);
     };
-    if (request.capture.capture_epoch == 0U || request.capture.pair_sequence == 0U ||
-        request.capture.capture_timestamp_ns <= 0 ||
-        request.capture.left.capture_epoch != request.capture.capture_epoch ||
-        request.capture.right.capture_epoch != request.capture.capture_epoch) {
+    if (job.capture_epoch == 0U || job.pair_sequence == 0U ||
+        job.capture_timestamp_ns <= 0 ||
+        job.left_capture_epoch != job.capture_epoch ||
+        job.right_capture_epoch != job.capture_epoch) {
       throw std::runtime_error("calibration capture frame identity is inconsistent");
     }
     std::ostringstream frame;
-    frame << "{\"device_uuid\":" << json_string(uuid_json(device_uuid))
-          << ",\"run_uuid\":" << json_string(uuid_json(run_uuid))
-          << ",\"capture_epoch\":" << request.capture.capture_epoch
-          << ",\"capture_sequence\":" << request.capture.pair_sequence
-          << ",\"capture_timestamp_ns\":" << request.capture.capture_timestamp_ns << '}';
+    frame << "{\"device_uuid\":" << json_string(uuid_json(job.device_uuid))
+          << ",\"run_uuid\":" << json_string(uuid_json(job.run_uuid))
+          << ",\"capture_epoch\":" << job.capture_epoch
+          << ",\"capture_sequence\":" << job.pair_sequence
+          << ",\"capture_timestamp_ns\":" << job.capture_timestamp_ns << '}';
     const auto frame_identity = frame.str();
-    const auto mapped = request.dmabuf->acquire_cpu_fallback();
     std::ostringstream assets;
     const auto write_image = [&](const char* side,
-                                 const depthd::ImageView& image) {
+                                 const std::vector<std::uint8_t>& pixels,
+                                 const std::uint32_t img_w,
+                                 const std::uint32_t img_h,
+                                 const depthd::ImageEncoding encoding) {
       const auto destination = output / (capture_id + "-" + side + ".png");
-      if (image.width != width || image.height != height || image.encoding != depthd::ImageEncoding::kGray8) {
+      if (img_w != width || img_h != height ||
+          encoding != depthd::ImageEncoding::kGray8 ||
+          pixels.size() != static_cast<std::size_t>(width) * height) {
         throw std::runtime_error("calibration luma dimensions disagree with the reserved profile");
       }
-      const cv::Mat luma(static_cast<int>(image.height),
-                         static_cast<int>(image.width), CV_8UC1,
-                         const_cast<std::uint8_t*>(image.data),
-                         image.stride_bytes);
+      const cv::Mat luma(static_cast<int>(img_h), static_cast<int>(img_w),
+                         CV_8UC1, const_cast<std::uint8_t*>(pixels.data()),
+                         img_w);
       std::vector<unsigned char> encoded;
       if (!cv::imencode(".png", luma, encoded) || encoded.size() > maximum_image_bytes) {
         throw std::runtime_error("could not write calibration ISP image");
@@ -1225,29 +1242,29 @@ void fulfill_calibration_capture(
              << ",\"frame\":" << frame_identity << ",\"width\":" << width
              << ",\"height\":" << height << "},";
     };
-    write_image("left", mapped.left);
-    write_image("right", mapped.right);
-    const auto& left = request.capture.left;
-    const auto& right = request.capture.right;
+    write_image("left", job.left_luma, job.left_width, job.left_height,
+                job.left_encoding);
+    write_image("right", job.right_luma, job.right_width, job.right_height,
+                job.right_encoding);
     std::ostringstream metadata;
     metadata << "{\"schema_version\":1,\"capture_sequence\":"
-             << request.capture.pair_sequence
+             << job.pair_sequence
              << ",\"frame\":" << frame_identity
-             << ",\"sensor_delta_ns\":" << request.capture.sensor_delta_ns
+             << ",\"sensor_delta_ns\":" << job.sensor_delta_ns
              << ",\"left_camera_id\":"
-             << json_string(left.camera_stable_id)
+             << json_string(job.left_camera_id)
              << ",\"right_camera_id\":"
-             << json_string(right.camera_stable_id)
+             << json_string(job.right_camera_id)
              << ",\"left\":{\"exposure_us\":"
-             << left.isp_exposure_time_us << ",\"analogue_gain\":"
-             << left.isp_analogue_gain << ",\"digital_gain\":"
-             << left.isp_digital_gain << ",\"sensor_timestamp_ns\":"
-             << left.sensor_timestamp_ns
+             << job.left_exposure_us << ",\"analogue_gain\":"
+             << job.left_analogue_gain << ",\"digital_gain\":"
+             << job.left_digital_gain << ",\"sensor_timestamp_ns\":"
+             << job.left_timestamp_ns
              << "},\"right\":{\"exposure_us\":"
-             << right.isp_exposure_time_us << ",\"analogue_gain\":"
-             << right.isp_analogue_gain << ",\"digital_gain\":"
-             << right.isp_digital_gain << ",\"sensor_timestamp_ns\":"
-             << right.sensor_timestamp_ns << "}}\n";
+             << job.right_exposure_us << ",\"analogue_gain\":"
+             << job.right_analogue_gain << ",\"digital_gain\":"
+             << job.right_digital_gain << ",\"sensor_timestamp_ns\":"
+             << job.right_timestamp_ns << "}}\n";
     const auto document = metadata.str();
     const auto metadata_path = output / (capture_id + ".json");
     if (document.size() > 16384U) throw std::runtime_error("calibration metadata exceeds its bound");
@@ -1279,6 +1296,138 @@ void fulfill_calibration_capture(
               << '\n';
   }
 }
+
+class CalibrationCaptureWorker final {
+ public:
+  CalibrationCaptureWorker()
+      : worker_([this] { run(); }) {}
+
+  ~CalibrationCaptureWorker() noexcept {
+    {
+      std::lock_guard lock(mutex_);
+      stop_ = true;
+    }
+    cv_.notify_one();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+  }
+
+  CalibrationCaptureWorker(const CalibrationCaptureWorker&) = delete;
+  CalibrationCaptureWorker& operator=(const CalibrationCaptureWorker&) = delete;
+
+  void maybe_enqueue(const std::filesystem::path& request_directory,
+                     const std::filesystem::path& state_root,
+                     depthd::StereoProcessingRequest& request,
+                     const std::array<std::uint8_t, 16>& device_uuid,
+                     const std::array<std::uint8_t, 16>& run_uuid) {
+    if (request_directory.empty() ||
+        !std::filesystem::is_directory(request_directory)) {
+      return;
+    }
+    std::filesystem::path in_flight;
+    {
+      std::lock_guard lock(mutex_);
+      if (pending_.has_value() || !in_flight_request_.empty()) {
+        return;
+      }
+      in_flight = in_flight_request_;
+    }
+    std::filesystem::path selected;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(request_directory)) {
+      if (entry.is_regular_file() && !entry.is_symlink() &&
+          entry.path().extension() == ".request" &&
+          entry.path() != in_flight &&
+          (selected.empty() || entry.path().filename() < selected.filename())) {
+        selected = entry.path();
+      }
+    }
+    if (selected.empty()) return;
+
+    CalibrationRawPairJob job;
+    job.selected_request = selected;
+    job.state_root = state_root;
+    job.device_uuid = device_uuid;
+    job.run_uuid = run_uuid;
+    job.capture_epoch = request.capture.capture_epoch;
+    job.pair_sequence = request.capture.pair_sequence;
+    job.capture_timestamp_ns = request.capture.capture_timestamp_ns;
+    job.sensor_delta_ns = request.capture.sensor_delta_ns;
+    job.left_capture_epoch = request.capture.left.capture_epoch;
+    job.right_capture_epoch = request.capture.right.capture_epoch;
+    job.left_camera_id = request.capture.left.camera_stable_id;
+    job.right_camera_id = request.capture.right.camera_stable_id;
+    job.left_exposure_us = request.capture.left.isp_exposure_time_us;
+    job.right_exposure_us = request.capture.right.isp_exposure_time_us;
+    job.left_analogue_gain = request.capture.left.isp_analogue_gain;
+    job.right_analogue_gain = request.capture.right.isp_analogue_gain;
+    job.left_digital_gain = request.capture.left.isp_digital_gain;
+    job.right_digital_gain = request.capture.right.isp_digital_gain;
+    job.left_timestamp_ns = request.capture.left.sensor_timestamp_ns;
+    job.right_timestamp_ns = request.capture.right.sensor_timestamp_ns;
+
+    if (request.dmabuf && request.dmabuf->acquire_cpu_fallback) {
+      const auto mapped = request.dmabuf->acquire_cpu_fallback();
+      const auto copy_view = [](const depthd::ImageView& view,
+                                std::vector<std::uint8_t>& out) {
+        if (view.data == nullptr || view.width == 0U || view.height == 0U) {
+          return;
+        }
+        out.resize(static_cast<std::size_t>(view.width) * view.height);
+        for (std::uint32_t row = 0; row < view.height; ++row) {
+          std::memcpy(
+              out.data() + static_cast<std::size_t>(row) * view.width,
+              view.data + static_cast<std::size_t>(row) * view.stride_bytes,
+              view.width);
+        }
+      };
+      job.left_width = mapped.left.width;
+      job.left_height = mapped.left.height;
+      job.left_encoding = mapped.left.encoding;
+      job.right_width = mapped.right.width;
+      job.right_height = mapped.right.height;
+      job.right_encoding = mapped.right.encoding;
+      copy_view(mapped.left, job.left_luma);
+      copy_view(mapped.right, job.right_luma);
+    }
+
+    {
+      std::lock_guard lock(mutex_);
+      in_flight_request_ = selected;
+      pending_.emplace(std::move(job));
+    }
+    cv_.notify_one();
+  }
+
+ private:
+  void run() {
+    while (true) {
+      std::optional<CalibrationRawPairJob> job;
+      {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [this] { return stop_ || pending_.has_value(); });
+        if (!pending_.has_value() && stop_) {
+          return;
+        }
+        job = std::move(pending_);
+        pending_.reset();
+      }
+      if (job) {
+        execute_calibration_capture_job(*job);
+        std::lock_guard lock(mutex_);
+        in_flight_request_.clear();
+      }
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::optional<CalibrationRawPairJob> pending_;
+  std::filesystem::path in_flight_request_;
+  bool stop_{};
+  std::thread worker_;
+};
 
 void trace_depth_frame(const std::filesystem::path& directory,
                        const depthd::FrameSetStorage& frame,
@@ -1322,6 +1471,8 @@ int run_native_daemon(const PipelineArguments& arguments) {
   // Split the original eight-slot / 256 MiB allowance between the lanes.
   lane_options.configuration_epochs =
       std::make_shared<depthd::NativeConfigurationEpochs>(identity.configuration_epoch);
+  lane_options.shared_stereo_configuration =
+      std::make_shared<depthd::SharedStereoConfiguration>();
   lane_options.frame_pool_capacity = 4U;
   lane_options.frame_pool_payload_budget_bytes = 128U * 1024U * 1024U;
   lane_options.cpu_rectification_maps = depthd::prepare_opencv_rectification_maps(calibration.maps);
@@ -1445,6 +1596,9 @@ int run_native_daemon(const PipelineArguments& arguments) {
   NativeActivityTelemetry capture_activity;
   depthd::NativeCaptureCadence raw_capture_cadence;
   depthd::NativeCaptureCadence matcher_capture_cadence;
+  CalibrationCaptureWorker calibration_worker;
+  auto next_control_refresh = std::chrono::steady_clock::time_point{};
+  auto next_idle_ae_meter = std::chrono::steady_clock::time_point{};
   auto next_calibration_scan = std::chrono::steady_clock::time_point{};
   auto next_status_write = std::chrono::steady_clock::time_point{};
 #if defined(DEPTHD_WITH_SYSTEMD)
@@ -1458,7 +1612,12 @@ int run_native_daemon(const PipelineArguments& arguments) {
       std::chrono::milliseconds(arguments.pair_timeout_ms),
       [&] {
         // The capture producer is the sole owner of control reloads and auto
-        // exposure metering; publication uses the immutable per-pair snapshot.
+        // exposure metering; throttle filesystem stat() checks to 250 ms.
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_control_refresh) {
+          return;
+        }
+        next_control_refresh = now + std::chrono::milliseconds(250);
         if (const auto updated = exposure_controller.refresh()) {
           capture->set_controls(capture_controls(*updated));
         }
@@ -1556,13 +1715,70 @@ int run_native_daemon(const PipelineArguments& arguments) {
         }
 #endif
 #endif
-        auto processing = depthd::make_cpu_dmabuf_processing_request(std::move(pair));
-        processing.products = products;
+        const auto housekeeping_now = std::chrono::steady_clock::now();
+        const bool calibration_scan_due =
+            !arguments.calibration_request_directory.empty() &&
+            housekeeping_now >= next_calibration_scan;
         const auto requested_at_capture = exposure_controller.command();
         exposure_controller.update_applied_controls({context->capture.left_exposure_us,
             context->capture.right_exposure_us, context->capture.left_analogue_gain,
             context->capture.right_analogue_gain});
-        if (products != 0U || preview_due) {
+
+        // Suppress stereo matching on above-knee frames when transient I2C
+        // AnalogueGain latch skew between left and right cameras exceeds 5%.
+        if ((products & depthd::ipc_v2::kMatcherProducts) != 0U &&
+            context->capture.left_analogue_gain > 0.0F &&
+            context->capture.right_analogue_gain > 0.0F) {
+          const float min_gain = std::min(context->capture.left_analogue_gain,
+                                          context->capture.right_analogue_gain);
+          const float max_gain = std::max(context->capture.left_analogue_gain,
+                                          context->capture.right_analogue_gain);
+          const float min_auto_gain = static_cast<float>(
+              loaded.effective.capture.auto_exposure.min_analogue_gain);
+          if (max_gain > min_auto_gain * 1.02F &&
+              (max_gain - min_gain) / min_gain > 0.05F) {
+            products &= ~depthd::ipc_v2::kMatcherProducts;
+#if defined(DEPTHD_WITH_LOCAL_FRAME_SERVER)
+            context->raw_admitted_products &= ~depthd::ipc_v2::kMatcherProducts;
+#endif
+          }
+        }
+
+        const bool idle_meter_due =
+            products == 0U && !preview_due &&
+            housekeeping_now >= next_idle_ae_meter &&
+            exposure_controller.should_meter_next_frame();
+
+        if (products == 0U && !preview_due && !idle_meter_due &&
+            !calibration_scan_due && arguments.trace_directory.empty()) {
+          if (!exposure_controller.should_meter_next_frame()) {
+            exposure_controller.skip_observation_frame();
+          }
+          context->exposure = {exposure_controller.configuration(),
+                               requested_at_capture,
+                               exposure_controller.stats()};
+          ++capture_activity.captured_pairs;
+          capture_activity.raw_products = raw_product_demand;
+          capture_activity.raw_cadence_hz = raw_cadence;
+          capture_activity.preview_cadence_hz = preview_cadence;
+          capture_activity.matcher_active = false;
+          capture_activity.depth_conversion_active = false;
+          capture_activity.rectification_active = false;
+          capture_activity.encoding_active = false;
+          if (raw_product_demand == 0U && preview_cadence == 0.0) {
+            ++capture_activity.idle_captures;
+          }
+          context->activity = capture_activity;
+          {
+            std::lock_guard lock(capture_status_mutex);
+            newest_capture_context = context;
+          }
+          return std::nullopt;
+        }
+
+        auto processing = depthd::make_cpu_dmabuf_processing_request(std::move(pair));
+        processing.products = products;
+        if (products != 0U || preview_due || idle_meter_due) {
           if (exposure_controller.should_meter_next_frame()) {
             if (!processing.dmabuf || !processing.dmabuf->acquire_cpu_fallback) {
               throw std::runtime_error("auto exposure requires mappable ISP luma planes");
@@ -1578,6 +1794,10 @@ int run_native_daemon(const PipelineArguments& arguments) {
             processing.dmabuf->right_cpu_fallback = mapped.right;
             if (const auto command = exposure_controller.observe(mapped.left, mapped.right)) {
               capture->set_controls(capture_controls(*command));
+            }
+            if (idle_meter_due) {
+              next_idle_ae_meter =
+                  housekeeping_now + std::chrono::milliseconds(500);
             }
           } else {
             exposure_controller.skip_observation_frame();
@@ -1620,11 +1840,11 @@ int run_native_daemon(const PipelineArguments& arguments) {
         processing.associated_image_products = associated_images;
 #endif
         trace_isp_pair(arguments.trace_directory, processing);
-        const auto housekeeping_now = std::chrono::steady_clock::now();
-        if (housekeeping_now >= next_calibration_scan) {
-          fulfill_calibration_capture(arguments.calibration_request_directory,
-                                      arguments.calibration_state_root, processing,
-                                      identity.device_uuid, identity.run_uuid);
+        if (calibration_scan_due) {
+          calibration_worker.maybe_enqueue(
+              arguments.calibration_request_directory,
+              arguments.calibration_state_root, processing,
+              identity.device_uuid, identity.run_uuid);
           next_calibration_scan = housekeeping_now + std::chrono::milliseconds(250);
         }
         context->exposure = {exposure_controller.configuration(),

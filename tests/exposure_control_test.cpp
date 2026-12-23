@@ -76,7 +76,7 @@ struct Scene {
     if (right_highlight) right[9U * 64U + 12U] = pixel(400.0 * lighting * old_value / 8'000.0);
     if (controller.observe(view(left), view(right))) {
       const auto actual_step = std::abs(std::log2(exposure_value(controller.command()) / old_value));
-      require(actual_step <= 0.24, "AE made an abrupt exposure jump");
+      require(actual_step <= 0.85, "AE made an abrupt exposure jump");
     }
   }
 
@@ -204,13 +204,10 @@ void test_applied_controls(const std::filesystem::path& root) {
   require(controller.stats().state == "applied_metadata_unavailable" &&
           controller.stats().applied_controls_wait_frames == 21U,
           "missing control metadata was silently treated as applied");
-  for (std::uint32_t frame_index = 0; frame_index < 3U; ++frame_index) {
-    controller.update_applied_controls({updated_exposure - 10, updated_exposure + 10, 1.005, 0.995});
-    require(!controller.should_meter_next_frame(), "matching metadata skipped configured settling");
-    controller.skip_observation_frame();
-  }
-  require(controller.should_meter_next_frame() && controller.stats().applied_controls_match,
-          "quantized applied controls never released the settling gate");
+  controller.update_applied_controls({updated_exposure - 10, updated_exposure + 10, 1.005, 0.995});
+  require(controller.stats().settle_frames_remaining == 0U &&
+          controller.should_meter_next_frame() && controller.stats().applied_controls_match,
+          "quantized applied controls did not immediately release post-latch settling");
   configuration.manual_exposure_us = 8'000U;
   configuration.manual_analogue_gain = 2.95;
   Controller gain_quantized(root / "absent-gain-quantized.json", configuration);
@@ -333,6 +330,63 @@ void test_configuration_and_gating(const std::filesystem::path& root) {
             "DMA metering admission changed controller behavior");
   }
   require(skipped > 0U, "nonmetering frames were not gated");
+
+  // Verify fast 5.5-EV lighting transition convergence (<= 55 frames at 10 Hz)
+  // and exact (8000 us, 1.0x) shutter/gain knee landing in both directions.
+  {
+    auto fast_cfg = automatic_configuration();
+    fast_cfg.manual_exposure_us = 6'000U;
+    fast_cfg.manual_analogue_gain = 1.0;
+    fast_cfg.auto_update_interval_frames = 2U;
+    fast_cfg.auto_settle_frames_after_update = 4U;
+    Controller knee_ctrl(root / "absent-knee.json", fast_cfg);
+    Scene knee_scene;
+    knee_scene.radiance = 75.0 / 16'000.0;  // Target EV = 16000 (8000 us * 2.0x)
+    bool landed_upward_knee = false;
+    std::uint32_t frames_to_dark_target = 0U;
+    for (std::uint32_t f = 0; f < 55U; ++f) {
+      const auto cmd = knee_ctrl.command();
+      knee_ctrl.update_applied_controls(
+          {static_cast<std::int32_t>(cmd.exposure_us),
+           static_cast<std::int32_t>(cmd.exposure_us), cmd.analogue_gain,
+           cmd.analogue_gain});
+      knee_scene.frame(knee_ctrl, 1.0);
+      if (knee_ctrl.command().exposure_us == 8'000U &&
+          std::abs(knee_ctrl.command().analogue_gain - 1.0) < 1e-6) {
+        landed_upward_knee = true;
+      }
+      if (frames_to_dark_target == 0U && knee_ctrl.stats().state == "stable") {
+        frames_to_dark_target = f + 1U;
+      }
+    }
+    require(landed_upward_knee,
+            "upward shutter->gain crossover bypassed (8000 us, 1.0x) knee");
+    require(frames_to_dark_target > 0U && frames_to_dark_target <= 55U,
+            "upward AE ramp failed to converge within 55 frames");
+
+    // Step 5.5 EV brighter (target EV = 16000 / 45.25 = ~353 us * 1.0x).
+    bool landed_downward_knee = false;
+    std::uint32_t frames_to_bright_target = 0U;
+    for (std::uint32_t f = 0; f < 55U; ++f) {
+      const auto cmd = knee_ctrl.command();
+      knee_ctrl.update_applied_controls(
+          {static_cast<std::int32_t>(cmd.exposure_us),
+           static_cast<std::int32_t>(cmd.exposure_us), cmd.analogue_gain,
+           cmd.analogue_gain});
+      knee_scene.frame(knee_ctrl, 45.25);
+      if (knee_ctrl.command().exposure_us == 8'000U &&
+          std::abs(knee_ctrl.command().analogue_gain - 1.0) < 1e-6) {
+        landed_downward_knee = true;
+      }
+      if (frames_to_bright_target == 0U && knee_ctrl.stats().state == "stable") {
+        frames_to_bright_target = f + 1U;
+      }
+    }
+    require(landed_downward_knee,
+            "downward gain->shutter crossover bypassed (8000 us, 1.0x) knee");
+    require(frames_to_bright_target > 0U && frames_to_bright_target <= 55U,
+            "5.5-EV bright step failed to converge within 55 frames (<= 5.5 s)");
+  }
 }
 
 }  // namespace

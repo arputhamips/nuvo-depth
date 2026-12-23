@@ -234,13 +234,38 @@ void validate_frame_for_mapping(const CapturedFrame& frame) {
           kDmabufModifierInvalid, DmabufPlaneFormat::kR8, lease};
 }
 
-void copy_plane_rows(const CaptureBufferPlane& plane,
-                     const std::uint32_t row_bytes,
-                     const std::uint32_t rows,
-                     std::uint8_t* destination, const std::uint64_t epoch) {
+[[nodiscard]] bool can_coalesce_three_planes(const CapturePlaneList& planes) {
+  if (planes.size() < 3U) return false;
+  if (planes[0].fd < 0 || planes[0].fd != planes[1].fd ||
+      planes[0].fd != planes[2].fd ||
+      planes[0].buffer_id != planes[1].buffer_id ||
+      planes[0].buffer_id != planes[2].buffer_id) {
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] CaptureBufferPlane coalesced_three_plane_span(
+    const CapturePlaneList& planes) {
+  std::uint64_t min_offset = planes[0].offset;
+  std::uint64_t max_end = 0U;
+  for (std::size_t i = 0; i < 3U; ++i) {
+    validate(planes[i]);
+    min_offset = std::min(min_offset, planes[i].offset);
+    max_end = std::max(max_end, planes[i].offset + planes[i].length);
+  }
+  CaptureBufferPlane span = planes[0];
+  span.offset = min_offset;
+  span.length = max_end - min_offset;
+  span.bytes_used = span.length;
+  return span;
+}
+
+void validate_plane_rows(const CaptureBufferPlane& plane,
+                         const std::uint32_t row_bytes,
+                         const std::uint32_t rows) {
   validate(plane);
-  if (destination == nullptr || row_bytes == 0U || rows == 0U ||
-      plane.stride_bytes < row_bytes) {
+  if (row_bytes == 0U || rows == 0U || plane.stride_bytes < row_bytes) {
     throw std::invalid_argument("captured color plane geometry is invalid");
   }
   const auto required = static_cast<std::uint64_t>(plane.stride_bytes) * rows;
@@ -250,13 +275,36 @@ void copy_plane_rows(const CaptureBufferPlane& plane,
     throw std::invalid_argument(
         "captured color plane does not contain its declared rows");
   }
-  const CpuDmaBufMapping mapping(plane, epoch);
+}
+
+void copy_rows_strided(const std::uint8_t* const source,
+                       const std::uint32_t source_stride,
+                       const std::uint32_t row_bytes,
+                       const std::uint32_t rows,
+                       std::uint8_t* const destination) {
+  if (source_stride == row_bytes) {
+    std::memcpy(destination, source,
+                static_cast<std::size_t>(row_bytes) * rows);
+    return;
+  }
   for (std::uint32_t row = 0; row < rows; ++row) {
     std::memcpy(destination + static_cast<std::size_t>(row) * row_bytes,
-                mapping.data() + static_cast<std::size_t>(row) *
-                                     plane.stride_bytes,
+                source + static_cast<std::size_t>(row) * source_stride,
                 row_bytes);
   }
+}
+
+void copy_plane_rows(const CaptureBufferPlane& plane,
+                     const std::uint32_t row_bytes,
+                     const std::uint32_t rows,
+                     std::uint8_t* destination, const std::uint64_t epoch) {
+  if (destination == nullptr) {
+    throw std::invalid_argument("captured color plane geometry is invalid");
+  }
+  validate_plane_rows(plane, row_bytes, rows);
+  const CpuDmaBufMapping mapping(plane, epoch);
+  copy_rows_strided(mapping.data(), plane.stride_bytes, row_bytes, rows,
+                    destination);
 }
 
 void copy_yuv420(const CapturedFrame& frame,
@@ -277,6 +325,25 @@ void copy_yuv420(const CapturedFrame& frame,
     throw std::invalid_argument("capture I420 destination size is invalid");
 
   if (frame.planes.size() >= 3U) {
+    if (can_coalesce_three_planes(frame.planes)) {
+      validate_plane_rows(frame.planes[0], width, height);
+      validate_plane_rows(frame.planes[1], chroma_width, chroma_height);
+      validate_plane_rows(frame.planes[2], chroma_width, chroma_height);
+      const auto span = coalesced_three_plane_span(frame.planes);
+      const CpuDmaBufMapping mapping(span, frame.capture_epoch);
+      copy_rows_strided(
+          mapping.data() + (frame.planes[0].offset - span.offset),
+          frame.planes[0].stride_bytes, width, height, packed.data());
+      copy_rows_strided(
+          mapping.data() + (frame.planes[1].offset - span.offset),
+          frame.planes[1].stride_bytes, chroma_width, chroma_height,
+          packed.data() + y_bytes);
+      copy_rows_strided(
+          mapping.data() + (frame.planes[2].offset - span.offset),
+          frame.planes[2].stride_bytes, chroma_width, chroma_height,
+          packed.data() + y_bytes + chroma_bytes);
+      return;
+    }
     copy_plane_rows(frame.planes[0], width, height, packed.data(), frame.capture_epoch);
     copy_plane_rows(frame.planes[1], chroma_width, chroma_height,
                     packed.data() + y_bytes, frame.capture_epoch);
@@ -460,7 +527,8 @@ void copy_capture_rgb(const StereoProcessingRequest& request,
         throw std::invalid_argument("capture RGB plane layout is invalid");
       return std::make_unique<CpuDmaBufMapping>(plane, frame.capture_epoch);
     };
-    std::unique_ptr<CpuDmaBufMapping> y_mapping, u_mapping, v_mapping;
+    std::unique_ptr<CpuDmaBufMapping> coalesced_mapping, y_mapping, u_mapping,
+        v_mapping;
     const std::uint8_t* y{};
     const std::uint8_t* u{};
     const std::uint8_t* v{};
@@ -478,38 +546,89 @@ void copy_capture_rgb(const StereoProcessingRequest& request,
       u = y + y_span;
       v = u + chroma_span;
     } else if (frame.planes.size() >= 3U) {
-      if (view.data != nullptr && view.encoding == ImageEncoding::kGray8) {
-        y = view.data;
-        y_stride = view.stride_bytes;
-      } else {
-        y_mapping = map_plane(y_plane, width, height);
-        y = y_mapping->data();
-        y_stride = y_plane.stride_bytes;
-      }
-      u_mapping = map_plane(frame.planes[1], width / 2U, height / 2U);
-      v_mapping = map_plane(frame.planes[2], width / 2U, height / 2U);
       if (frame.planes[1].stride_bytes != frame.planes[2].stride_bytes)
         throw std::invalid_argument("capture RGB chroma strides differ");
-      u = u_mapping->data(); v = v_mapping->data();
-      chroma_stride = frame.planes[1].stride_bytes;
+      if (can_coalesce_three_planes(frame.planes)) {
+        const auto validate_layout = [](const CaptureBufferPlane& plane,
+                                        const std::uint32_t columns,
+                                        const std::uint32_t rows) {
+          const auto populated =
+              plane.bytes_used == 0U ? plane.length : plane.bytes_used;
+          if (plane.stride_bytes < columns ||
+              static_cast<std::uint64_t>(plane.stride_bytes) * rows >
+                  populated ||
+              populated > plane.length) {
+            throw std::invalid_argument("capture RGB plane layout is invalid");
+          }
+        };
+        validate_layout(frame.planes[0], width, height);
+        validate_layout(frame.planes[1], width / 2U, height / 2U);
+        validate_layout(frame.planes[2], width / 2U, height / 2U);
+        const auto span = coalesced_three_plane_span(frame.planes);
+        coalesced_mapping =
+            std::make_unique<CpuDmaBufMapping>(span, frame.capture_epoch);
+        if (view.data != nullptr && view.encoding == ImageEncoding::kGray8) {
+          y = view.data;
+          y_stride = view.stride_bytes;
+        } else {
+          y = coalesced_mapping->data() +
+              (frame.planes[0].offset - span.offset);
+          y_stride = frame.planes[0].stride_bytes;
+        }
+        u = coalesced_mapping->data() + (frame.planes[1].offset - span.offset);
+        v = coalesced_mapping->data() + (frame.planes[2].offset - span.offset);
+        chroma_stride = frame.planes[1].stride_bytes;
+      } else {
+        if (view.data != nullptr && view.encoding == ImageEncoding::kGray8) {
+          y = view.data;
+          y_stride = view.stride_bytes;
+        } else {
+          y_mapping = map_plane(y_plane, width, height);
+          y = y_mapping->data();
+          y_stride = y_plane.stride_bytes;
+        }
+        u_mapping = map_plane(frame.planes[1], width / 2U, height / 2U);
+        v_mapping = map_plane(frame.planes[2], width / 2U, height / 2U);
+        u = u_mapping->data();
+        v = v_mapping->data();
+        chroma_stride = frame.planes[1].stride_bytes;
+      }
     } else throw std::invalid_argument("capture RGB requires one or three I420 planes");
-    const auto clip = [](const int value) {
-      return static_cast<std::uint8_t>(std::clamp(value, 0, 255));
+    const auto clip = [](const int value) noexcept {
+      return static_cast<std::uint8_t>(value < 0 ? 0 : (value > 255 ? 255 : value));
     };
-    for (std::size_t row = 0; row < height; ++row) {
-      for (std::size_t column = 0; column < width; ++column) {
-        const auto chroma_index = (row / 2U) * chroma_stride + column / 2U;
-        // Native libcamera capture pins sYCC: full-range Rec.601 Y'CbCr.
-        // Preserve the complete luma ramp instead of expanding video-range
-        // 16..235. Sixteen-bit coefficients keep chroma rounding within one
-        // code value of the Rec.601 floating-point equations.
-        const int luminance = static_cast<int>(y[row * y_stride + column]) * 65536;
-        const int blue = static_cast<int>(u[chroma_index]) - 128;
-        const int red = static_cast<int>(v[chroma_index]) - 128;
-        const auto index = (row * width + column) * 3U;
-        destination[index] = clip((luminance + 91881 * red + 32768) >> 16);
-        destination[index + 1U] = clip((luminance - 22553 * blue - 46802 * red + 32768) >> 16);
-        destination[index + 2U] = clip((luminance + 116130 * blue + 32768) >> 16);
+    const auto store_pixel = [&](std::uint8_t* const out, const int luma_byte,
+                                 const int r_add, const int g_add,
+                                 const int b_add) noexcept {
+      const int lum = luma_byte << 16;
+      out[0] = clip((lum + r_add) >> 16);
+      out[1] = clip((lum + g_add) >> 16);
+      out[2] = clip((lum + b_add) >> 16);
+    };
+    // Native libcamera capture pins sYCC: full-range Rec.601 Y'CbCr.
+    // Hoist chroma loads and multiplies across each 2x2 luma block (4x fewer
+    // chroma fetches and integer multiplies while remaining bit-identical).
+    for (std::size_t row = 0; row < height; row += 2U) {
+      const auto* const y_row0 = y + row * y_stride;
+      const auto* const y_row1 = y_row0 + y_stride;
+      const auto* const u_row = u + (row >> 1U) * chroma_stride;
+      const auto* const v_row = v + (row >> 1U) * chroma_stride;
+      auto* const dst_row0 = destination.data() + row * width * 3U;
+      auto* const dst_row1 = dst_row0 + width * 3U;
+      for (std::size_t column = 0; column < width; column += 2U) {
+        const auto c_idx = column >> 1U;
+        const int blue = static_cast<int>(u_row[c_idx]) - 128;
+        const int red = static_cast<int>(v_row[c_idx]) - 128;
+        const int r_add = 91881 * red + 32768;
+        const int g_add = -22553 * blue - 46802 * red + 32768;
+        const int b_add = 116130 * blue + 32768;
+        const auto out_col = column * 3U;
+        store_pixel(dst_row0 + out_col, y_row0[column], r_add, g_add, b_add);
+        store_pixel(dst_row0 + out_col + 3U, y_row0[column + 1U], r_add, g_add,
+                    b_add);
+        store_pixel(dst_row1 + out_col, y_row1[column], r_add, g_add, b_add);
+        store_pixel(dst_row1 + out_col + 3U, y_row1[column + 1U], r_add, g_add,
+                    b_add);
       }
     }
     return;
