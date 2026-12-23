@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "release_id": "nuvo-pi5-depth-100mm-beta5-geometry-v3",
+  "release_id": "nuvo-pi5-depth-100mm-beta5-geometry-v4",
   "target": {
     "board": "raspberry-pi-5",
     "camera_rig": "dual-innomaker-imx296-trigger",

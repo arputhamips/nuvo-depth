@@ -10,7 +10,7 @@ if [ "$(id -u)" != 0 ]; then elevate=(sudo); fi
 "${elevate[@]}" apt-get update
 packages=(build-essential cmake ninja-build pkg-config git ca-certificates curl xz-utils openssl python3 python3-venv python3-cryptography python3-yaml)
 if [ "$profile" = --full ]; then
-  packages+=(libyaml-cpp-dev libopencv-dev libavcodec-dev libavutil-dev libswscale-dev libboost-system-dev libssl-dev python3-numpy python3-opencv)
+  packages+=(libyaml-cpp-dev libopencv-dev libavcodec-dev libavutil-dev libswscale-dev libboost-system-dev libssl-dev nlohmann-json3-dev python3-numpy python3-opencv)
 fi
 "${elevate[@]}" apt-get install -y --no-install-recommends "${packages[@]}"
 # Ubuntu 24.04's Node 18 cannot run the pinned browser tools. Use the official
