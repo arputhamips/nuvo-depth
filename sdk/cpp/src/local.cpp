@@ -18,6 +18,12 @@
 #endif
 
 namespace nuvo::client {
+namespace detail {
+struct LocalTransportAccess {
+  static Frame decode_sealed(std::span<const std::byte> bytes,
+                             std::shared_ptr<const void> owner);
+};
+}  // namespace detail
 #if defined(__linux__)
 namespace {
 struct Fd {
@@ -87,6 +93,15 @@ class Local final : public Source {
     const auto flags = ::fcntl(socket_->value, F_GETFL);
     if (flags < 0 || ::fcntl(socket_->value, F_SETFL, flags & ~O_NONBLOCK) != 0)
       throw std::runtime_error("cannot configure Nuvo data socket");
+    ucred peer{};
+    socklen_t peer_length = sizeof(peer);
+    struct stat socket_status {};
+    if (::getsockopt(socket_->value, SOL_SOCKET, SO_PEERCRED, &peer,
+                     &peer_length) != 0 ||
+        peer_length != sizeof(peer) ||
+        ::stat(name.c_str(), &socket_status) != 0 ||
+        (peer.uid != 0U && peer.uid != socket_status.st_uid))
+      throw std::runtime_error("untrusted Nuvo local socket peer");
     timeval timeout{1, 0};
     ::setsockopt(socket_->value, SOL_SOCKET, SO_SNDTIMEO, &timeout,
                  sizeof(timeout));
@@ -122,14 +137,20 @@ class Local final : public Source {
     if (stopped_.load(std::memory_order_acquire)) return false;
     std::uint32_t next_products{};
     std::uint64_t next_cadence{};
-    if (subscription.products.empty() && subscription.cadence_hz == 0.0) {
-      if (subscription.delivery == "exact") return false;
-    } else {
-      validate(subscription);
-      if (subscription.delivery == "exact") return false;
-      next_products = mask(subscription);
-      next_cadence =
-          static_cast<std::uint64_t>(subscription.cadence_hz * 1000 + .5);
+    try {
+      if (subscription.products.empty() && subscription.cadence_hz == 0.0) {
+        if (subscription.delivery != "auto" &&
+            subscription.delivery != "best_effort")
+          return false;
+      } else {
+        validate(subscription);
+        if (subscription.delivery == "exact") return false;
+        next_products = mask(subscription);
+        next_cadence =
+            static_cast<std::uint64_t>(subscription.cadence_hz * 1000 + .5);
+      }
+    } catch (...) {
+      return false;
     }
     try {
       std::array<std::byte, 20> request{};
@@ -141,7 +162,6 @@ class Local final : public Source {
       if (ack.size() != 4 || std::memcmp(ack.data(), "NVA2", 4) != 0)
         throw std::runtime_error("local subscription update rejected");
       products_ = next_products;
-      cursor_ = {};
       return true;
     } catch (...) {
       stopped_.store(true, std::memory_order_release);
@@ -152,7 +172,11 @@ class Local final : public Source {
 
  private:
   std::optional<Frame> acquire() {
-    if (products_ == 0U) return {};
+    if (products_ == 0U) {
+      pollfd paused{socket_->value, POLLIN, 0};
+      (void)::poll(&paused, 1, 200);
+      return {};
+    }
     std::array<std::byte, 48> request{};
     std::memcpy(request.data(), "NVW2", 4);
     put(request.data() + 4, products_, 4);
@@ -196,9 +220,9 @@ class Local final : public Source {
         std::shared_ptr<const void>(mapped, [size](const void* p) {
           ::munmap(const_cast<void*>(p), size);
         });
-    auto frame = decode_frame(
+    auto frame = detail::LocalTransportAccess::decode_sealed(
         {static_cast<const std::byte*>(mapped), static_cast<std::size_t>(size)},
-        owner, ValidationMode::kTrustedProducer);
+        owner);
     constexpr char digits[] = "0123456789abcdef";
     std::string run;
     for (unsigned i = 16; i < 32; ++i) {

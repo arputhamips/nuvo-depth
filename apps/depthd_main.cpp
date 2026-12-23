@@ -1316,6 +1316,32 @@ class CalibrationCaptureWorker final {
   CalibrationCaptureWorker(const CalibrationCaptureWorker&) = delete;
   CalibrationCaptureWorker& operator=(const CalibrationCaptureWorker&) = delete;
 
+  [[nodiscard]] bool has_pending_request(
+      const std::filesystem::path& request_directory) {
+    std::error_code ec;
+    if (request_directory.empty() ||
+        !std::filesystem::is_directory(request_directory, ec) || ec) {
+      return false;
+    }
+    std::filesystem::path in_flight;
+    {
+      std::lock_guard lock(mutex_);
+      if (pending_.has_value() || !in_flight_request_.empty()) {
+        return false;
+      }
+      in_flight = in_flight_request_;
+    }
+    for (const auto& entry :
+         std::filesystem::directory_iterator(request_directory, ec)) {
+      if (!ec && entry.is_regular_file(ec) && !entry.is_symlink(ec) &&
+          entry.path().extension() == ".request" &&
+          entry.path() != in_flight) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void maybe_enqueue(const std::filesystem::path& request_directory,
                      const std::filesystem::path& state_root,
                      depthd::StereoProcessingRequest& request,
@@ -1660,13 +1686,40 @@ int run_native_daemon(const PipelineArguments& arguments) {
         bool raw_due{};
         depthd::ipc_v2::ProductMask independent_images{};
         depthd::ipc_v2::ProductMask associated_images{};
+        const auto requested_at_capture = exposure_controller.command();
+        exposure_controller.update_applied_controls(
+            {context->capture.left_exposure_us,
+             context->capture.right_exposure_us,
+             context->capture.left_analogue_gain,
+             context->capture.right_analogue_gain});
+        const auto& live_exposure_cfg = exposure_controller.configuration();
+        bool gain_skew_suppressed = false;
+        if (live_exposure_cfg.mode == depthd::exposure::Mode::kAuto &&
+            context->capture.left_analogue_gain > 0.0F &&
+            context->capture.right_analogue_gain > 0.0F) {
+          const float min_gain = std::min(context->capture.left_analogue_gain,
+                                          context->capture.right_analogue_gain);
+          const float max_gain = std::max(context->capture.left_analogue_gain,
+                                          context->capture.right_analogue_gain);
+          const float min_auto_gain =
+              static_cast<float>(live_exposure_cfg.auto_min_analogue_gain);
+          if (max_gain > min_auto_gain * 1.02F &&
+              (max_gain - min_gain) / min_gain > 0.05F) {
+            gain_skew_suppressed = true;
+          }
+        }
+        if (gain_skew_suppressed) {
+          products &= ~depthd::ipc_v2::kMatcherProducts;
+        }
 #if defined(DEPTHD_WITH_LOCAL_FRAME_SERVER)
         bool image_due{}, matcher_due{};
         if (!arguments.diagnostic_raw_snapshots && arguments.trace_directory.empty()) {
           products = 0U;
           const auto image_products = demand.image_products & allowed_products;
           const auto matcher_products =
-              arguments.uncalibrated_raw_only ? 0U : demand.matcher_products;
+              (arguments.uncalibrated_raw_only || gain_skew_suppressed)
+                  ? 0U
+                  : demand.matcher_products;
           image_due = raw_capture_cadence.admit(context->identity, image_products, demand.image_cadence_hz);
           matcher_due = matcher_capture_cadence.admit(context->identity, matcher_products, demand.matcher_cadence_hz);
           if (image_due) {
@@ -1685,7 +1738,7 @@ int run_native_daemon(const PipelineArguments& arguments) {
           raw_due = raw_capture_cadence.admit(context->identity, products, raw_cadence);
 #if defined(DEPTHD_WITH_LOCAL_FRAME_SERVER)
           context->raw_admitted_products =
-              raw_due ? (demand.products & allowed_products) : 0U;
+              raw_due ? (products & allowed_products) : 0U;
 #endif
         }
         if (!raw_due) {
@@ -1698,7 +1751,9 @@ int run_native_daemon(const PipelineArguments& arguments) {
         const bool preview_allowed =
             depthd::encoding::encoded_enabled(encoding) &&
             (!arguments.uncalibrated_raw_only ||
-             depthd::encoding::raw_only_source(encoding.source));
+             depthd::encoding::raw_only_source(encoding.source)) &&
+            !(gain_skew_suppressed &&
+              depthd::encoding::requires_depth(encoding.source));
         if (!preview_allowed) {
           preview_cadence = 0.0;
         }
@@ -1716,32 +1771,13 @@ int run_native_daemon(const PipelineArguments& arguments) {
 #endif
 #endif
         const auto housekeeping_now = std::chrono::steady_clock::now();
-        const bool calibration_scan_due =
-            !arguments.calibration_request_directory.empty() &&
-            housekeeping_now >= next_calibration_scan;
-        const auto requested_at_capture = exposure_controller.command();
-        exposure_controller.update_applied_controls({context->capture.left_exposure_us,
-            context->capture.right_exposure_us, context->capture.left_analogue_gain,
-            context->capture.right_analogue_gain});
-
-        // Suppress stereo matching on above-knee frames when transient I2C
-        // AnalogueGain latch skew between left and right cameras exceeds 5%.
-        if ((products & depthd::ipc_v2::kMatcherProducts) != 0U &&
-            context->capture.left_analogue_gain > 0.0F &&
-            context->capture.right_analogue_gain > 0.0F) {
-          const float min_gain = std::min(context->capture.left_analogue_gain,
-                                          context->capture.right_analogue_gain);
-          const float max_gain = std::max(context->capture.left_analogue_gain,
-                                          context->capture.right_analogue_gain);
-          const float min_auto_gain = static_cast<float>(
-              loaded.effective.capture.auto_exposure.min_analogue_gain);
-          if (max_gain > min_auto_gain * 1.02F &&
-              (max_gain - min_gain) / min_gain > 0.05F) {
-            products &= ~depthd::ipc_v2::kMatcherProducts;
-#if defined(DEPTHD_WITH_LOCAL_FRAME_SERVER)
-            context->raw_admitted_products &= ~depthd::ipc_v2::kMatcherProducts;
-#endif
-          }
+        bool calibration_request_due = false;
+        if (!arguments.calibration_request_directory.empty() &&
+            housekeeping_now >= next_calibration_scan) {
+          next_calibration_scan =
+              housekeeping_now + std::chrono::milliseconds(250);
+          calibration_request_due = calibration_worker.has_pending_request(
+              arguments.calibration_request_directory);
         }
 
         const bool idle_meter_due =
@@ -1750,7 +1786,7 @@ int run_native_daemon(const PipelineArguments& arguments) {
             exposure_controller.should_meter_next_frame();
 
         if (products == 0U && !preview_due && !idle_meter_due &&
-            !calibration_scan_due && arguments.trace_directory.empty()) {
+            !calibration_request_due && arguments.trace_directory.empty()) {
           if (!exposure_controller.should_meter_next_frame()) {
             exposure_controller.skip_observation_frame();
           }
@@ -1778,7 +1814,8 @@ int run_native_daemon(const PipelineArguments& arguments) {
 
         auto processing = depthd::make_cpu_dmabuf_processing_request(std::move(pair));
         processing.products = products;
-        if (products != 0U || preview_due || idle_meter_due) {
+        if (products != 0U || preview_due || idle_meter_due ||
+            calibration_request_due) {
           if (exposure_controller.should_meter_next_frame()) {
             if (!processing.dmabuf || !processing.dmabuf->acquire_cpu_fallback) {
               throw std::runtime_error("auto exposure requires mappable ISP luma planes");
@@ -1840,12 +1877,11 @@ int run_native_daemon(const PipelineArguments& arguments) {
         processing.associated_image_products = associated_images;
 #endif
         trace_isp_pair(arguments.trace_directory, processing);
-        if (calibration_scan_due) {
+        if (calibration_request_due) {
           calibration_worker.maybe_enqueue(
               arguments.calibration_request_directory,
               arguments.calibration_state_root, processing,
               identity.device_uuid, identity.run_uuid);
-          next_calibration_scan = housekeeping_now + std::chrono::milliseconds(250);
         }
         context->exposure = {exposure_controller.configuration(),
                              requested_at_capture, exposure_controller.stats()};

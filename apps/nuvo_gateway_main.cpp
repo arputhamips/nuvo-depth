@@ -3139,30 +3139,54 @@ int main(int argc, char** argv) {
     CalibrationDetectWorker detect_worker(options);
     StreamAdmission admission(options, transport_policy);
     ConnectionRegistry connections;
+    net::steady_timer accept_backoff(io);
     struct ClientsGuard {
       FrameSource& source;
       CalibrationDetectWorker& detect_worker;
       ConnectionRegistry& connections;
+      net::steady_timer& accept_backoff;
       std::atomic_size_t& active;
       ~ClientsGuard() {
         stopping.store(true);
+        accept_backoff.cancel();
         connections.shutdown();
         source.stop();
         detect_worker.stop();
         await_clients(active);
       }
-    } clients_guard{source, detect_worker, connections, active};
+    } clients_guard{source, detect_worker, connections, accept_backoff, active};
     std::function<void()> accept_next;
     accept_next = [&]() {
       acceptor.async_accept([&](const beast::error_code& error, tcp::socket socket) {
         if (stopping.load() || !acceptor.is_open()) return;
         if (error) {
           if (error == net::error::operation_aborted) return;
-          if (error == net::error::would_block || error == net::error::try_again) {
-            accept_next();
+          if (error == net::error::no_descriptors ||
+              error == net::error::no_buffer_space ||
+              error == net::error::no_memory ||
+              error == boost::system::errc::too_many_files_open ||
+              error == boost::system::errc::too_many_files_open_in_system) {
+            std::cerr << "nuvo-gateway: accept resource pressure ("
+                      << error.message() << "), backing off 100ms\n";
+            accept_backoff.expires_after(std::chrono::milliseconds(100));
+            accept_backoff.async_wait([&](const beast::error_code& wait_ec) {
+              if (!wait_ec && !stopping.load() && acceptor.is_open()) {
+                accept_next();
+              }
+            });
             return;
           }
-          throw beast::system_error(error);
+          if (error == boost::system::errc::bad_file_descriptor ||
+              error == boost::system::errc::invalid_argument) {
+            if (!stopping.load()) {
+              std::cerr << "nuvo-gateway: fatal acceptor error: "
+                        << error.message() << '\n';
+            }
+            io.stop();
+            return;
+          }
+          accept_next();
+          return;
         }
         if (active.load() >= options.maximum_sessions) {
           beast::error_code ignored;
@@ -3175,9 +3199,16 @@ int main(int argc, char** argv) {
                         std::ref(active), std::ref(source), std::ref(detect_worker),
                         std::ref(connections), std::ref(admission),
                         std::ref(idle_http)).detach();
+          } catch (const std::exception& thread_error) {
+            --active;
+            beast::error_code ignored;
+            socket.close(ignored);
+            std::cerr << "nuvo-gateway: session thread spawn failed: "
+                      << thread_error.what() << '\n';
           } catch (...) {
             --active;
-            throw;
+            beast::error_code ignored;
+            socket.close(ignored);
           }
         }
         accept_next();

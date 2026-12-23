@@ -39,8 +39,8 @@ constexpr std::array<std::byte, 4> kEncodedWaitMagic{
     std::byte{'N'}, std::byte{'V'}, std::byte{'Y'}, std::byte{'2'}};
 constexpr std::array<std::byte, 4> kInvalidatedMagic{
     std::byte{'N'}, std::byte{'V'}, std::byte{'I'}, std::byte{'2'}};
-constexpr std::size_t kCacheMaximumBytes = 64U * 1024U * 1024U;
-constexpr std::size_t kCacheMaximumEntries = 4U;
+constexpr std::size_t kCacheMaximumBytes = 24U * 1024U * 1024U;
+constexpr std::size_t kCacheMaximumEntries = 2U;
 
 [[nodiscard]] LocalFrameCursor cursor(const FrameSetStorage& frame) {
   return {frame.metadata.frame.run_uuid, frame.metadata.frame.capture_epoch,
@@ -304,12 +304,32 @@ void LocalFrameServer::serve(SeqpacketConnection connection) {
   });
   bool persistent{};
   while (true) {
+  bool idle_persistent = false;
   {
     std::lock_guard lock(mutex_);
     if (stopping_) return;
+    if (persistent) {
+      const auto& client = clients_.at(client_id);
+      idle_persistent =
+          (client.products == 0U && client.preview_cadence_hz <= 0.0);
+    }
   }
-  const auto request = connection.receive_packet(48U, 0U,
-      persistent ? std::chrono::seconds(10) : std::chrono::milliseconds(250));
+  ReceivedPacket request;
+  try {
+    request = connection.receive_packet(
+        48U, 0U,
+        idle_persistent
+            ? std::chrono::seconds(5)
+            : (persistent ? std::chrono::seconds(10)
+                          : std::chrono::milliseconds(250)));
+  } catch (const std::runtime_error& error) {
+    if (idle_persistent &&
+        std::string_view(error.what()).find("timed out") !=
+            std::string_view::npos) {
+      continue;
+    }
+    throw;
+  }
   if (request.payload.size() == 20U &&
       std::equal(kSubscribeMagic.begin(), kSubscribeMagic.end(), request.payload.begin())) {
     const auto products = get_u32(request.payload.data() + 4U);

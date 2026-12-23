@@ -182,9 +182,9 @@ const update=value=>fs.writeFileSync(local(manifest.control_file),JSON.stringify
     await page.locator('#algorithmReset').click();
     if(!(await page.locator('[data-group="matcher-compute"]').evaluate(d=>d.open)))await page.locator('[data-group="matcher-compute"] > summary').click();
     await page.locator('#blockSize').fill('6');
-    await page.locator('#sgbmMode').selectOption('standard');
+    await page.locator('#sgbmMode').selectOption('hh');
     await page.locator('#algorithmType').selectOption('census_sgm');
-    assert.equal(await page.inputValue('#sgbmMode'),'3way','census_sgm coerces standard path mode to 3way');
+    assert.equal(await page.inputValue('#sgbmMode'),'3way','census_sgm coerces non-3way path mode to 3way');
     assert.equal(await page.isDisabled('#blockSize'),true,'census_sgm disables dormant blockSize control');
     assert.notEqual(await page.inputValue('#blockSize'),'6','census_sgm restores invalid hidden blockSize to valid baseline');
     await page.locator('#algorithmReset').click();

@@ -503,12 +503,18 @@
       else if(field.step&&field.step!=='any'&&Math.abs((value-Number(field.min||0))/Number(field.step)-Math.round((value-Number(field.min||0))/Number(field.step)))>1e-6)errors.set(id,'Use a valid step for '+field.key.replaceAll('_',' ')+'.');
     }
     if(kind==='algorithm'){
+      const matchingW=Number.isSafeInteger(limits.matchingWidth)&&limits.matchingWidth>0?limits.matchingWidth:Number.isSafeInteger(limits.width)&&limits.width>0?limits.width:728;
+      const matchingH=Number.isSafeInteger(limits.matchingHeight)&&limits.matchingHeight>0?limits.matchingHeight:Number.isSafeInteger(limits.height)&&limits.height>0?limits.height:544;
+      const effectiveBlock=config.algorithm==='census_sgm'?9:config.block_size;
       if(config.min_disparity>=config.max_disparity||config.max_disparity>config.min_disparity+config.search_range)errors.set('maxDisparity','Maximum must lie inside the search range.');
-      if(config.min_disparity+config.search_range>=728)errors.set('searchRange','Search interval leaves no non-border image region.');
-      else if(config.algorithm==='census_sgm'&&config.min_disparity+config.search_range>720)errors.set('searchRange','CS-Census SGM 9 × 7 window requires minimum disparity plus search range at most 720 px.');
-      if(config.algorithm==='census_sgm'&&!['3way','hh'].includes(config.sgbm_mode))errors.set('sgbmMode','CS-Census SGM supports 3-way or HH 8-direction paths.');
-      if(config.algorithm==='sgbm'&&config.sgbm_mode==='hh'&&728*544*config.search_range>40000000)errors.set('searchRange','OpenCV SGBM HH mode requires search range at most 96 px on the Pi 5 memory budget.');
-      if(config.algorithm==='census_sgm'&&config.sgbm_mode==='hh'&&728*544*config.search_range>64000000)errors.set('searchRange','CS-Census SGM HH mode requires search range at most 160 px on the Pi 5 memory budget.');
+      if(config.min_disparity+config.search_range>=matchingW)errors.set('searchRange','Search interval leaves no non-border image region.');
+      else if(effectiveBlock>matchingH||config.min_disparity+config.search_range>matchingW-effectiveBlock+1){
+        errors.set('searchRange',config.algorithm==='census_sgm'
+          ?`CS-Census SGM 9 × 7 window requires minimum disparity plus search range at most ${matchingW-8} px.`
+          :`Block size ${effectiveBlock} px requires minimum disparity plus search range at most ${matchingW-effectiveBlock+1} px.`);
+      }
+      if(config.algorithm==='census_sgm'&&config.sgbm_mode!=='3way')errors.set('sgbmMode','CS-Census SGM supports 3-way L2-resident paths only.');
+      if(config.algorithm==='sgbm'&&config.sgbm_mode==='hh'&&matchingW*matchingH*config.search_range>40000000)errors.set('searchRange','OpenCV SGBM HH mode exceeds the 40M-hypothesis Pi 5 memory budget.');
     }
     if(kind==='encoding'){
       if(config.mode!=='raw'&&config.codec==='h264'&&config.keyframe_interval!==1)errors.set('streamKeyframes','Live H.264 pictures require an independent keyframe every frame.');

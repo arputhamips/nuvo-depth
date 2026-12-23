@@ -17,7 +17,9 @@ class RecordingWriter:
     def __init__(self, path: str | Path):
         self._compressed = str(path).endswith(".gz")
         self._file: BinaryIO = (
-            gzip.open(path, "xb") if self._compressed else open(path, "xb")
+            gzip.open(path, "xb", compresslevel=1)
+            if self._compressed
+            else open(path, "xb")
         )
         self._file.write(MAGIC)
 

@@ -107,15 +107,29 @@ def fsync_directory(path: Path) -> None:
     finally: os.close(descriptor)
 
 
+def _inherit_shared_group(temporary: Path, destination: Path) -> None:
+    if os.name != "posix" or os.geteuid() != 0:
+        return
+    existing = destination.stat() if destination.exists() else None
+    target_gid = (
+        existing.st_gid
+        if existing is not None and existing.st_gid != 0
+        else destination.parent.stat().st_gid
+    )
+    if target_gid > 0:
+        os.chown(temporary, -1, target_gid)
+
+
 def atomic_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary = Path(name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            # The daemon and validation worker share read access through nuvo-video.
-            # mkstemp defaults to 0600; keep existing permissions or create 0640.
+            # The daemon, control CLI, and validation worker share read access
+            # through their directory group (nuvo-video or nuvo-control).
             os.chmod(temporary, path.stat().st_mode & 0o777 if path.exists() else 0o640)
+            _inherit_shared_group(temporary, path)
             json.dump(value, output, sort_keys=True, separators=(",", ":"))
             output.write("\n"); output.flush(); os.fsync(output.fileno())
         os.replace(temporary, path); fsync_directory(path.parent)
@@ -124,11 +138,13 @@ def atomic_json(path: Path, value: object) -> None:
 
 
 def atomic_bytes(path: Path, value: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary = Path(name)
     try:
         with os.fdopen(descriptor, "wb") as output:
             os.chmod(temporary, 0o640)
+            _inherit_shared_group(temporary, path)
             output.write(value); output.flush(); os.fsync(output.fileno())
         os.replace(temporary, path); fsync_directory(path.parent)
     finally:
@@ -391,6 +407,7 @@ class CalibrationStore:
         bundle_id = manifest["bundle_id"]
         destination = self.calibrations / namespace / bundle_id
         active = self.calibrations / namespace / "active"
+        ensure_shared_dir(self.root, mode=0o750, group="nuvo-video", owner=-1)
         with exclusive_lock(self.root / ".calibration.lock", timeout=lock_timeout):
             if self._recover_pending(restart) and restart is not None:
                 raise RuntimeError("interrupted calibration transaction restored; retry the requested change")
@@ -407,7 +424,7 @@ class CalibrationStore:
                 if verify_existing(bundle_id):
                     return bundle_id
             ensure_shared_dir(self.root, mode=0o750, group="nuvo-video", owner=-1)
-            ensure_shared_dir(self.transactions, stop_at=self.transactions, mode=0o750, group="nuvo-control", owner=0)
+            ensure_shared_dir(self.transactions, stop_at=self.transactions, mode=0o2750, group="nuvo-control", owner=0)
             transaction = {
                 "schema_version": 1, "operation": "calibration_activate",
                 "namespace": namespace, "bundle_id": bundle_id,
@@ -451,12 +468,14 @@ class CalibrationStore:
                  lock_timeout: float | None = None) -> str | None:
         if namespace not in {"user", "factory"}:
             raise ValueError("calibration namespace must be user or factory")
+        ensure_shared_dir(self.root, mode=0o750, group="nuvo-video", owner=-1)
         with exclusive_lock(self.root / ".calibration.lock", timeout=lock_timeout):
             if self._recover_pending(restart) and restart is not None:
                 raise RuntimeError("interrupted calibration transaction restored; retry the requested change")
             if (restart is not None and namespace == "user" and
                     (self.calibrations / "factory" / "active" / "manifest.json").is_file()):
                 raise ValueError("factory calibration has runtime precedence; user rollback would not load")
+            ensure_shared_dir(self.transactions, stop_at=self.transactions, mode=0o2750, group="nuvo-control", owner=0)
             active = self.calibrations / namespace / "active"
             current = os.readlink(active) if active.is_symlink() else None
             journals = sorted(self.transactions.glob("calibration-*.json"), reverse=True)

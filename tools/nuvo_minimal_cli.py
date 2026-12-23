@@ -69,10 +69,7 @@ def configure(root: Path, input_fn=input) -> dict:
             try: current[section][key] = json.loads(answer)
             except json.JSONDecodeError: current[section][key] = answer
     if current['stereo'].get('algorithm') == 'census_sgm':
-        if current['stereo'].get('sgbm_mode') == 'standard':
-            current['stereo']['sgbm_mode'] = '3way'
-        elif current['stereo'].get('sgbm_mode') == 'hh4':
-            current['stereo']['sgbm_mode'] = 'hh'
+        current['stereo']['sgbm_mode'] = '3way'
     admin.validate_stereo(current['stereo'])
     admin.validate_exposure(current['exposure'])
     with admin.configuration_lock(root):

@@ -162,7 +162,7 @@ def main():
                     try:c.sendmsg([b'NVR2'+bytes(4)+struct.pack('>Q',len(wire))+bytes.fromhex('2'*32)+struct.pack('>QQ',1,seq)],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
                     finally:os.close(ro)
                 s2=c.recv(48);assert s2[:4]==b'NVS2' and struct.unpack('>I',s2[4:8])[0]==1 and struct.unpack('>I',s2[8:12])[0]==5000;c.send(b'NVA2')
-                w2=c.recv(48);assert w2[:4]==b'NVW2' and struct.unpack('>I',w2[4:8])[0]==1 and w2[16:48]==bytes(32)
+                w2=c.recv(48);assert w2[:4]==b'NVW2' and struct.unpack('>I',w2[4:8])[0]==1 and w2[16:48]==bytes.fromhex('2'*32)+struct.pack('>QQ',1,1)
                 img_j={'schema_version':1,'capture_epoch':1,'capture_sequence':2,'configuration_epoch':1,'capture_time_ns':1200000000,'capture_clock':'boottime','device_uuid':'1'*32,'run_uuid':'2'*32,'calibration_sha256':'3'*64,'calibration_authority':1,'selected_products':1,'available_products':1,'products':[{'kind':'left_rectified','format':'gray8','width':2,'height':1,'offset':0,'length':2}]}
                 wire2=encode(img_j,b'\x07\x08',2)
                 fd=os.memfd_create('f2',os.MFD_ALLOW_SEALING);os.write(fd,wire2)

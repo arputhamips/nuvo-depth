@@ -659,11 +659,16 @@ function updateActiveStereoLabel(){
 function restoreDormantStereoInput(id,fallback){
   const input=$(id);if(!input)return;
   const wasDisabled=input.disabled;input.disabled=false;
-  const isValid=input.validity.valid;
+  let isValid=input.validity.valid;
+  if(!isValid){
+    const baseline=formControllers.get('algorithmForm')?.baseline.get(id);
+    if(baseline!==undefined){
+      input.value=baseline;
+      isValid=input.validity.valid;
+    }
+    if(!isValid)input.value=String(fallback);
+  }
   input.disabled=wasDisabled;
-  if(isValid)return;
-  const baseline=formControllers.get('algorithmForm')?.baseline.get(id);
-  input.value=baseline!==undefined?baseline:String(fallback);
 }
 function updateAlgorithmFields(){
   const algo=$('algorithmType').value,bm=algo==='bm',census=algo==='census_sgm';
@@ -683,12 +688,9 @@ function updateAlgorithmFields(){
   const modeSelect=$('sgbmMode');
   if(modeSelect){
     for(const opt of modeSelect.options){
-      if(opt.value==='standard'||opt.value==='hh4'){opt.hidden=census;opt.disabled=census;}
+      if(opt.value!=='3way'){opt.hidden=census;opt.disabled=census;}
     }
-    if(census){
-      if(modeSelect.value==='standard')modeSelect.value='3way';
-      else if(modeSelect.value==='hh4')modeSelect.value='hh';
-    }
+    if(census&&modeSelect.value!=='3way')modeSelect.value='3way';
   }
   document.querySelectorAll('.sgbm-only').forEach(label=>{
     label.classList.toggle('inactive',bm);
@@ -2034,13 +2036,18 @@ function validateSettings(c){
   const number=id=>Number($(id).value),issue=(id,text)=>errors.set(id,text);
   if(c.form.id==='algorithmForm'){
     const algo=$('algorithmType').value,mode=$('sgbmMode').value,minD=number('minDisparity'),range=number('searchRange'),maxD=number('maxDisparity');
+    const matchingW=lastHealth?.depth_width||lastHealth?.image_width||728,matchingH=lastHealth?.depth_height||lastHealth?.image_height||544;
+    const effectiveBlock=algo==='census_sgm'?9:number('blockSize');
     if(minD>=maxD)issue('maxDisparity','Maximum must be greater than minimum disparity.');
     else if(maxD>minD+range)issue('maxDisparity','Maximum must lie inside the search range.');
-    if(minD+range>=728)issue('searchRange','Search interval leaves no non-border image region.');
-    else if(algo==='census_sgm'&&minD+range>720)issue('searchRange','CS-Census SGM 9 × 7 window requires minimum disparity plus search range at most 720 px.');
-    if(algo==='census_sgm'&&!['3way','hh'].includes(mode))issue('sgbmMode','CS-Census SGM supports 3-way or HH 8-direction paths.');
-    if(algo==='sgbm'&&mode==='hh'&&728*544*range>40000000)issue('searchRange','OpenCV SGBM HH mode requires search range at most 96 px on the Pi 5 memory budget.');
-    if(algo==='census_sgm'&&mode==='hh'&&728*544*range>64000000)issue('searchRange','CS-Census SGM HH mode requires search range at most 160 px on the Pi 5 memory budget.');
+    if(minD+range>=matchingW)issue('searchRange','Search interval leaves no non-border image region.');
+    else if(effectiveBlock>matchingH||minD+range>matchingW-effectiveBlock+1){
+      issue('searchRange',algo==='census_sgm'
+        ?`CS-Census SGM 9 × 7 window requires minimum disparity plus search range at most ${matchingW-8} px.`
+        :`Block size ${effectiveBlock} px requires minimum disparity plus search range at most ${matchingW-effectiveBlock+1} px.`);
+    }
+    if(algo==='census_sgm'&&mode!=='3way')issue('sgbmMode','CS-Census SGM supports 3-way L2-resident paths only.');
+    if(algo==='sgbm'&&mode==='hh'&&matchingW*matchingH*range>40000000)issue('searchRange','OpenCV SGBM HH mode exceeds the 40M-hypothesis Pi 5 memory budget.');
   }else if(c.form.id==='exposureForm'){
     if(number('autoMinMedian')>number('autoTargetMedian')||number('autoTargetMedian')>number('autoMaxMedian'))issue('autoTargetMedian','Target median must be inside the Auto deadband.');
     if(number('autoMinExposure')>number('autoMaxExposure'))issue('autoMaxExposure','Maximum must be at least the minimum exposure.');

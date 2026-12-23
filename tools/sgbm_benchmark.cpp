@@ -189,7 +189,7 @@ void save_outputs(const std::filesystem::path& directory, const cv::Mat& left,
   cv::Mat disparity_mat(left.rows, left.cols, CV_32FC1,
                         const_cast<float*>(disparity.data()));
   cv::Mat valid = disparity_mat == disparity_mat;
-  valid &= disparity_mat > 0.0F;
+  valid &= disparity_mat >= 0.0F;
   cv::Mat normalized = cv::Mat::zeros(disparity_mat.size(), CV_8UC1);
   disparity_mat.convertTo(normalized, CV_8U,
                           255.0 / static_cast<double>(full_disparity_limit));
@@ -385,8 +385,8 @@ int main(int argc, char** argv) {
               << "  \"census_p1\": " << config.census_p1 << ",\n"
               << "  \"census_p2\": " << config.census_p2 << ",\n"
               << "  \"input_encoding\": \"" << (options.gray8 ? "gray8" : "bgr8") << "\",\n"
-              << "  \"api\": \"legacy_full_image_compatibility\",\n"
-              << "  \"disparity_derivation\": \"invalid_aware_bilinear_compatibility\",\n"
+              << "  \"api\": \"process_native\",\n"
+              << "  \"disparity_derivation\": \"native_matcher_grid\",\n"
               << "  \"input_width\": " << left.cols << ",\n"
               << "  \"input_height\": " << left.rows << ",\n"
               << "  \"working_width\": " << config.working_width << ",\n"

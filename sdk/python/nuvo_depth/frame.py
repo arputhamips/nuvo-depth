@@ -171,6 +171,9 @@ def decode_frame(wire_bytes: bytes) -> FrameSet:
                     (name == "selected_products" and value != mask) or
                     (name == "available_products" and mask & ~value)):
                 raise ValueError("Nuvo frame product mask disagrees with its descriptors")
+    if ("stereo_configuration_error" in metadata and
+            not isinstance(metadata["stereo_configuration_error"], str)):
+        raise ValueError("Nuvo stereo_configuration_error must be text")
     return FrameSet(
         stream_sequence=sequence,
         capture_epoch=int(metadata["capture_epoch"]),

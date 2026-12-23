@@ -379,7 +379,23 @@ STEREO_FIELDS={"schema_version","algorithm","sgbm_mode","min_disparity","search_
                "pre_filter_cap","bm_pre_filter_size","bm_texture_threshold",
                "specular_threshold","median_filter_size","opencv_threads"}
 
-def validate_stereo(value: dict) -> dict:
+def _live_matching_dimensions(root: Path) -> tuple[int, int]:
+    status_path = root / "run/nuvo-depth/status.json"
+    try:
+        if status_path.is_file() and status_path.stat().st_size <= 65536:
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            w = status.get("depth_width") or status.get("image_width")
+            h = status.get("depth_height") or status.get("image_height")
+            if type(w) is int and type(h) is int and 1 <= w <= 8192 and 1 <= h <= 8192:
+                return w, h
+    except (OSError, ValueError):
+        pass
+    return 728, 544
+
+
+def validate_stereo(
+    value: dict, *, matching_width: int = 728, matching_height: int = 544
+) -> dict:
     if not isinstance(value,dict) or set(value)!=STEREO_FIELDS:
         raise ValueError("stereo configuration fields are incomplete or unknown")
     if type(value["schema_version"]) is not int or value["schema_version"]!=1:
@@ -388,24 +404,28 @@ def validate_stereo(value: dict) -> dict:
         raise ValueError("algorithm must be sgbm, bm, or census_sgm")
     if value["sgbm_mode"] not in {"3way","standard","hh4","hh"}:
         raise ValueError("sgbm_mode must be 3way, standard, hh4, or hh")
-    if value["algorithm"] == "census_sgm" and value["sgbm_mode"] not in {"3way","hh"}:
-        raise ValueError("census_sgm requires sgbm_mode 3way or hh")
+    if value["algorithm"] == "census_sgm" and value["sgbm_mode"] != "3way":
+        raise ValueError("census_sgm requires sgbm_mode 3way")
     for name in STEREO_FIELDS-{"schema_version","algorithm","sgbm_mode"}:
         if type(value[name]) is not int: raise ValueError(f"{name} must be an integer")
     def bounded(name: str, minimum: int, maximum: int) -> None:
         if not minimum<=value[name]<=maximum: raise ValueError(f"{name} must be in {minimum}..{maximum}")
-    bounded("min_disparity",0,512)
+    bounded("min_disparity",0,min(512, max(0, matching_width - 1)))
     bounded("search_range",16,512)
     if value["search_range"]%16: raise ValueError("search_range must be a multiple of 16")
-    if value["min_disparity"]+value["search_range"]>=728:
-        raise ValueError("search interval leaves no image region")
-    if value["algorithm"] == "census_sgm" and value["min_disparity"] + value["search_range"] > 720:
-        raise ValueError("census_sgm search interval leaves no valid 9x7 matcher ROI")
-    bounded("max_disparity",1,727)
-    if not value["min_disparity"]<value["max_disparity"]<=value["min_disparity"]+value["search_range"]:
-        raise ValueError("max_disparity must lie inside the search range")
     bounded("block_size",5,31)
     if value["block_size"]%2==0: raise ValueError("block_size must be odd")
+    effective_block = 9 if value["algorithm"] == "census_sgm" else value["block_size"]
+    if value["min_disparity"] + value["search_range"] >= matching_width:
+        raise ValueError("search interval leaves no image region")
+    if (effective_block > matching_height or
+            value["min_disparity"] + value["search_range"] > matching_width - effective_block + 1):
+        if value["algorithm"] == "census_sgm":
+            raise ValueError("census_sgm search interval leaves no valid 9x7 matcher ROI")
+        raise ValueError("search interval and block_size leave no valid matcher ROI")
+    bounded("max_disparity",1,max(1, matching_width - 1))
+    if not value["min_disparity"]<value["max_disparity"]<=value["min_disparity"]+value["search_range"]:
+        raise ValueError("max_disparity must lie inside the search range")
     bounded("uniqueness_ratio",0,100)
     bounded("speckle_window_size",0,10000)
     bounded("speckle_range",0,256)
@@ -419,16 +439,14 @@ def validate_stereo(value: dict) -> dict:
         raise ValueError("median_filter_size must be 0, 3, or 5")
     bounded("opencv_threads",1,4)
     if value["algorithm"] == "sgbm" and value["sgbm_mode"] == "hh":
-        if 728 * 544 * value["search_range"] > 40_000_000:
+        if matching_width * matching_height * value["search_range"] > 40_000_000:
             raise ValueError("sgbm hh mode requires a smaller search_range on the Pi 5 memory budget")
-    if value["algorithm"] == "census_sgm" and value["sgbm_mode"] == "hh":
-        if 728 * 544 * value["search_range"] > 64_000_000:
-            raise ValueError("census_sgm hh mode requires search_range <= 160 on the Pi 5 memory budget")
     return value
 
 
 def set_stereo(root: Path, value: dict, expected_revision: str | None = None) -> dict:
-    validated=validate_stereo(value)
+    mw, mh = _live_matching_dimensions(root)
+    validated=validate_stereo(value, matching_width=mw, matching_height=mh)
     return write_configuration(root,"stereo.json",validated,expected_revision)
 
 EXPOSURE_FIELDS={"schema_version","mode","manual_exposure_us",

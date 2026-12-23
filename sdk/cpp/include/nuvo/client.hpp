@@ -46,10 +46,9 @@ struct DisparityConstraints {
   double quantization_px{};
   ValidRoi valid_roi;
 };
-enum class ValidationMode : std::uint8_t {
-  kFullUntrusted = 0,
-  kTrustedProducer = 1,
-};
+namespace detail {
+struct LocalTransportAccess;
+}  // namespace detail
 struct CalibrationOverride;
 struct Frame {
   Identity identity;
@@ -74,14 +73,14 @@ struct Frame {
  private:
   bool measurements_verified_{false};
   friend Frame decode_frame(std::span<const std::byte>,
-                            std::shared_ptr<const void>, ValidationMode);
+                            std::shared_ptr<const void>);
   friend void apply_calibration_override(Frame&, const CalibrationOverride&);
+  friend struct detail::LocalTransportAccess;
 };
 // Without an owner, freeze a caller buffer once. With an immutable owner (e.g.
 // sealed memfd), retain it and decode product views without copying pixels.
-[[nodiscard]] Frame decode_frame(
-    std::span<const std::byte> bytes, std::shared_ptr<const void> owner = {},
-    ValidationMode mode = ValidationMode::kFullUntrusted);
+[[nodiscard]] Frame decode_frame(std::span<const std::byte> bytes,
+                                 std::shared_ptr<const void> owner = {});
 [[nodiscard]] float float32_le(const std::byte* data) noexcept;
 struct CalibrationOverride {
   std::string sha256;

@@ -307,9 +307,16 @@ float float32_le(const std::byte* data) noexcept {
     return std::bit_cast<float>(value);
   }
 }
-Frame decode_frame(std::span<const std::byte> bytes,
-                   std::shared_ptr<const void> owner,
-                   const ValidationMode mode) {
+namespace detail {
+struct LocalTransportAccess {
+  static Frame decode_sealed(std::span<const std::byte> bytes,
+                             std::shared_ptr<const void> owner);
+};
+}  // namespace detail
+namespace {
+Frame decode_frame_internal(std::span<const std::byte> bytes,
+                            std::shared_ptr<const void> owner,
+                            const bool verify_samples) {
   using namespace depthd::wire;
   require(bytes.size() >= kHeaderBytes && bytes.size() <= maximum_wire_bytes,
           "frame size outside bounds");
@@ -499,9 +506,21 @@ Frame decode_frame(std::span<const std::byte> bytes,
     result.disparity_constraints = constraints;
   }
   validate_measurement_headers(result);
-  if (mode == ValidationMode::kFullUntrusted) {
+  if (verify_samples) {
     validate_measurement_samples(result);
   }
+  return result;
+}
+}  // namespace
+Frame decode_frame(std::span<const std::byte> bytes,
+                   std::shared_ptr<const void> owner) {
+  auto result = decode_frame_internal(bytes, std::move(owner), true);
+  result.measurements_verified_ = true;
+  return result;
+}
+Frame detail::LocalTransportAccess::decode_sealed(
+    std::span<const std::byte> bytes, std::shared_ptr<const void> owner) {
+  auto result = decode_frame_internal(bytes, std::move(owner), false);
   result.measurements_verified_ = true;
   return result;
 }

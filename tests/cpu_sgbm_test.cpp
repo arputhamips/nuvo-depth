@@ -692,11 +692,13 @@ int main() {
     const ParityCase cases[] = {
         {0, 16, "3way", 0, 1, 0, 1},
         {0, 32, "3way", 1, 2, 0, 1},
-        {0, 32, "hh", 2, 2, 7, 0},
+        {0, 32, "3way", 2, 2, 3, 0},
+        {0, 32, "3way", 1, 3, 7, 1},
+        {0, 32, "3way", 1, 2, 100, 1},
         {8, 32, "3way", 1, 2, 5, 1},
-        {8, 32, "hh", 0, 1, 0, -1},
+        {8, 32, "3way", 0, 1, 0, -1},
         {-16, 32, "3way", 1, 2, 0, 1},
-        {-16, 32, "hh", 1, 2, 5, 1},
+        {-16, 32, "3way", 1, 2, 5, 1},
     };
     for (const auto& tc : cases) {
       depthd::CpuSgbmConfig ccfg{};
@@ -731,13 +733,13 @@ int main() {
     }
 
     // Accuracy, backend identity, metadata_only parity, and immutability on 728x544.
-    for (const char* mode : {"3way", "hh"}) {
+    for (const int uniq : {0, 3}) {
       auto cfull = full;
       cfull.control_file.clear();
       cfull.algorithm = depthd::CpuSgbmConfig::Algorithm::kCensusSgm;
-      cfull.sgbm_mode = mode;
+      cfull.sgbm_mode = "3way";
       cfull.opencv_threads = 2;
-      cfull.uniqueness_ratio = 0;
+      cfull.uniqueness_ratio = uniq;
       auto c_backend = depthd::make_cpu_sgbm_native_backend(cfull);
       auto c_meta_only = depthd::make_cpu_sgbm_metadata_backend(cfull);
       if (c_backend->name() != "census_sgm_cpu" ||
@@ -780,25 +782,39 @@ int main() {
       }
     }
 
-    // Bounds & hot-reload transitions: sgbm -> census_sgm (3way -> hh) -> sgbm.
+    // Bounds & hot-reload transitions: sgbm -> census_sgm (3way) -> sgbm.
     {
-      auto bad_mode = full;
-      bad_mode.control_file.clear();
-      bad_mode.algorithm = depthd::CpuSgbmConfig::Algorithm::kCensusSgm;
-      bad_mode.sgbm_mode = "standard";
-      bool rejected = false;
-      try { (void)depthd::make_cpu_sgbm_metadata_backend(bad_mode); }
-      catch (const std::invalid_argument&) { rejected = true; }
-      if (!rejected) return 47;
+      for (const char* bad : {"standard", "hh4", "hh"}) {
+        auto bad_mode = full;
+        bad_mode.control_file.clear();
+        bad_mode.algorithm = depthd::CpuSgbmConfig::Algorithm::kCensusSgm;
+        bad_mode.sgbm_mode = bad;
+        bool rejected = false;
+        try { (void)depthd::make_cpu_sgbm_metadata_backend(bad_mode); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        if (!rejected) return 47;
+      }
 
-      auto bad_vol = full;
-      bad_vol.control_file.clear();
-      bad_vol.algorithm = depthd::CpuSgbmConfig::Algorithm::kCensusSgm;
-      bad_vol.sgbm_mode = "hh";
-      bad_vol.working_disparities = 176;
-      bad_vol.accepted_max_disparity_px = 176.0F;
+      auto bad_p2 = full;
+      bad_p2.control_file.clear();
+      bad_p2.algorithm = depthd::CpuSgbmConfig::Algorithm::kCensusSgm;
+      bad_p2.sgbm_mode = "3way";
+      bad_p2.census_p2 = 200;
+      bool rejected = false;
+      try { (void)depthd::make_cpu_sgbm_metadata_backend(bad_p2); }
+      catch (const std::invalid_argument&) { rejected = true; }
+      if (!rejected) return 48;
+
+      auto bad_sgbm_roi = full;
+      bad_sgbm_roi.control_file.clear();
+      bad_sgbm_roi.algorithm = depthd::CpuSgbmConfig::Algorithm::kSgbm;
+      bad_sgbm_roi.block_size = 31;
+      bad_sgbm_roi.working_min_disparity = 200;
+      bad_sgbm_roi.working_disparities = 512;
+      bad_sgbm_roi.accepted_min_disparity_px = 200.0F;
+      bad_sgbm_roi.accepted_max_disparity_px = 712.0F;
       rejected = false;
-      try { (void)depthd::make_cpu_sgbm_metadata_backend(bad_vol); }
+      try { (void)depthd::make_cpu_sgbm_metadata_backend(bad_sgbm_roi); }
       catch (const std::invalid_argument&) { rejected = true; }
       if (!rejected) return 48;
 

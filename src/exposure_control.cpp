@@ -628,7 +628,9 @@ std::optional<Command> Controller::observe(const ImageView& left,
                                                    : "applied_metadata_unavailable";
     stats_.last_reason = stats_.state;
     reset_confirmation();
-    filtered_log_median_.reset();
+    if (!stats_.applied_controls_available) {
+      filtered_log_median_.reset();
+    }
     update_state_stats();
     return std::nullopt;
   }
@@ -729,7 +731,9 @@ std::optional<Command> Controller::observe(const ImageView& left,
   command_ = updated;
   active_ramp_direction_ = direction;
   reset_confirmation();
-  filtered_log_median_.reset();
+  if (filtered_log_median_) {
+    *filtered_log_median_ += std::log(updated_value / current_value);
+  }
   stats_.applied_controls_match = false;
   ++stats_.updates;
   settle_frames_remaining_ = configuration_.auto_settle_frames_after_update;

@@ -293,7 +293,7 @@ struct SourcePlane {
         throw std::invalid_argument(
             "selected color source is unavailable for this frame");
       }
-      result.pixel_format = AV_PIX_FMT_YUVJ420P;
+      result.pixel_format = AV_PIX_FMT_YUV420P;
       result.data[0] = color.data();
       result.data[1] = color.data() + pixels;
       result.data[2] = color.data() + pixels + pixels / 4U;
@@ -553,29 +553,62 @@ class FfmpegFrameEncoder final : public FrameEncoder {
                                av_error(writable));
     }
     if (direct_planar_yuv_copy_) {
-      const auto copy_plane = [](const std::uint8_t* src, const int src_stride,
-                                 std::uint8_t* dst, const int dst_stride,
-                                 const std::uint32_t row_bytes,
-                                 const std::uint32_t rows) {
-        if (src_stride == static_cast<int>(row_bytes) &&
-            dst_stride == static_cast<int>(row_bytes)) {
-          std::memcpy(dst, src, static_cast<std::size_t>(row_bytes) * rows);
-          return;
-        }
-        for (std::uint32_t row = 0U; row < rows; ++row) {
-          std::memcpy(dst + static_cast<std::size_t>(row) *
-                                static_cast<std::size_t>(dst_stride),
-                      src + static_cast<std::size_t>(row) *
-                                static_cast<std::size_t>(src_stride),
-                      row_bytes);
-        }
-      };
-      copy_plane(input.data[0], input.linesize[0], output_->data[0],
-                 output_->linesize[0], width_, height_);
-      copy_plane(input.data[1], input.linesize[1], output_->data[1],
-                 output_->linesize[1], width_ / 2U, height_ / 2U);
-      copy_plane(input.data[2], input.linesize[2], output_->data[2],
-                 output_->linesize[2], width_ / 2U, height_ / 2U);
+      if (config_.codec == Codec::kH264) {
+        // Direct full-range sYCC -> MPEG video-range [16..235 / 16..240] copy
+        // without sws_scale overhead: Y_mpeg = 16 + ((220*Y + 128) >> 8),
+        // C_mpeg = 16 + ((225*C) >> 8).
+        const auto convert_range = [](const std::uint8_t* src,
+                                      const int src_stride, std::uint8_t* dst,
+                                      const int dst_stride,
+                                      const std::uint32_t row_bytes,
+                                      const std::uint32_t rows,
+                                      const unsigned scale,
+                                      const unsigned bias) {
+          for (std::uint32_t row = 0U; row < rows; ++row) {
+            const auto* const srow =
+                src + static_cast<std::size_t>(row) *
+                          static_cast<std::size_t>(src_stride);
+            auto* const drow =
+                dst + static_cast<std::size_t>(row) *
+                          static_cast<std::size_t>(dst_stride);
+            for (std::uint32_t x = 0U; x < row_bytes; ++x) {
+              drow[x] = static_cast<std::uint8_t>(
+                  16U + ((static_cast<unsigned>(srow[x]) * scale + bias) >> 8U));
+            }
+          }
+        };
+        convert_range(input.data[0], input.linesize[0], output_->data[0],
+                      output_->linesize[0], width_, height_, 220U, 128U);
+        convert_range(input.data[1], input.linesize[1], output_->data[1],
+                      output_->linesize[1], width_ / 2U, height_ / 2U, 225U, 0U);
+        convert_range(input.data[2], input.linesize[2], output_->data[2],
+                      output_->linesize[2], width_ / 2U, height_ / 2U, 225U, 0U);
+      } else {
+        const auto copy_plane = [](const std::uint8_t* src,
+                                   const int src_stride, std::uint8_t* dst,
+                                   const int dst_stride,
+                                   const std::uint32_t row_bytes,
+                                   const std::uint32_t rows) {
+          if (src_stride == static_cast<int>(row_bytes) &&
+              dst_stride == static_cast<int>(row_bytes)) {
+            std::memcpy(dst, src, static_cast<std::size_t>(row_bytes) * rows);
+            return;
+          }
+          for (std::uint32_t row = 0U; row < rows; ++row) {
+            std::memcpy(dst + static_cast<std::size_t>(row) *
+                                  static_cast<std::size_t>(dst_stride),
+                        src + static_cast<std::size_t>(row) *
+                                  static_cast<std::size_t>(src_stride),
+                        row_bytes);
+          }
+        };
+        copy_plane(input.data[0], input.linesize[0], output_->data[0],
+                   output_->linesize[0], width_, height_);
+        copy_plane(input.data[1], input.linesize[1], output_->data[1],
+                   output_->linesize[1], width_ / 2U, height_ / 2U);
+        copy_plane(input.data[2], input.linesize[2], output_->data[2],
+                   output_->linesize[2], width_ / 2U, height_ / 2U);
+      }
     } else {
       const auto scaled = sws_scale(scaler_.get(), input.data.data(),
                                     input.linesize.data(), 0,
@@ -712,16 +745,21 @@ class FfmpegFrameEncoder final : public FrameEncoder {
                                av_error(allocated));
     }
     const bool direct_copy =
-        config_.codec == Codec::kJpeg && input_width == width &&
-        input_height == height &&
+        input_width == width && input_height == height &&
         (input_pixel_format == AV_PIX_FMT_YUV420P ||
          input_pixel_format == AV_PIX_FMT_YUVJ420P);
     std::unique_ptr<SwsContext, SwsDeleter> scaler;
     if (!direct_copy) {
+      const AVPixelFormat sws_src_fmt =
+          input_pixel_format == AV_PIX_FMT_YUVJ420P ? AV_PIX_FMT_YUV420P
+                                                    : input_pixel_format;
+      const AVPixelFormat sws_dst_fmt =
+          context->pix_fmt == AV_PIX_FMT_YUVJ420P ? AV_PIX_FMT_YUV420P
+                                                  : context->pix_fmt;
       scaler.reset(sws_getContext(
           static_cast<int>(input_width), static_cast<int>(input_height),
-          input_pixel_format, static_cast<int>(width), static_cast<int>(height),
-          context->pix_fmt, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr));
+          sws_src_fmt, static_cast<int>(width), static_cast<int>(height),
+          sws_dst_fmt, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr));
       if (!scaler) {
         throw std::runtime_error("FFmpeg scaler creation failed");
       }

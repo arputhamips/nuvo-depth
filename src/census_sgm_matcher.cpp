@@ -34,8 +34,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
+
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
 #include <arm_neon.h>
@@ -52,7 +57,20 @@ namespace {
 
 constexpr int kCensusRx = 4;
 constexpr int kCensusRy = 3;
+constexpr int kSgmWarmupRows = 24;
 constexpr std::uint8_t kInvalidMatchCost = 64U;
+
+int available_affinity_threads() noexcept {
+#if defined(__linux__)
+  cpu_set_t mask;
+  CPU_ZERO(&mask);
+  if (::sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+    const int count = CPU_COUNT(&mask);
+    if (count > 0) return count;
+  }
+#endif
+  return 64;
+}
 
 struct OffsetPair {
   std::int8_t dx{};
@@ -403,14 +421,50 @@ inline void sgm_step_pixel(const std::uint8_t* mc, const std::uint8_t* lp,
                         static_cast<int>(p2));
 }
 
-void wta_subpixel_lr_row(const std::uint16_t* row_s, const int width,
+void accumulate_3way_pixel(const std::uint8_t* lr, const std::uint8_t* rl,
+                           const std::uint8_t* tb, const std::size_t num_disp,
+                           const bool use_neon,
+                           std::uint16_t* dst_s) noexcept {
+#if DEPTHD_HAS_AARCH64_NEON
+  if (use_neon) {
+    for (std::size_t i = 0U; i < num_disp; i += 16U) {
+      const uint8x16_t a0 = vld1q_u8(lr + i);
+      const uint8x16_t a1 = vld1q_u8(rl + i);
+      const uint8x16_t a2 = vld1q_u8(tb + i);
+      vst1q_u16(dst_s + i, vaddw_u8(vaddl_u8(vget_low_u8(a0), vget_low_u8(a1)),
+                                    vget_low_u8(a2)));
+      vst1q_u16(dst_s + i + 8U,
+                vaddw_u8(vaddl_u8(vget_high_u8(a0), vget_high_u8(a1)),
+                         vget_high_u8(a2)));
+    }
+    return;
+  }
+#endif
+  (void)use_neon;
+  for (std::size_t i = 0U; i < num_disp; ++i) {
+    dst_s[i] = static_cast<std::uint16_t>(
+        static_cast<unsigned>(lr[i]) + static_cast<unsigned>(rl[i]) +
+        static_cast<unsigned>(tb[i]));
+  }
+}
+
+// Fused backward R->L SGM step + 3-way cost accumulation + NEON WTA +
+// two-level NEON uniqueness check + parabolic subpixel + L-R consistency check.
+// Eliminates the 91 KiB row_rl and 182 KiB row_s buffers per stripe so each
+// core's entire hot working set (~273 KiB) remains inside private 512 KiB L2.
+void fused_rl_wta_lr_row(const std::uint8_t* row_mc, const std::uint8_t* row_lr,
+                         const std::uint8_t* cur_tb, const int width,
                          const int d_min, const int num_disp,
+                         const std::uint8_t p1, const std::uint8_t p2,
                          const int uniqueness_ratio,
                          const int disparity_12_max_diff,
                          const std::int16_t invalid_sentinel,
-                         const bool use_neon, std::uint16_t* disp2cost,
+                         const bool use_neon, std::uint8_t* rl_next,
+                         std::uint8_t* rl_curr, std::uint16_t* pixel_s,
+                         std::uint16_t* chunk_mins, std::uint16_t* disp2cost,
                          std::int16_t* disp2buf,
-                         std::int16_t* raw_row) noexcept {
+                         std::int16_t* out_row) noexcept {
+  const auto d_sz = static_cast<std::size_t>(num_disp);
   std::fill_n(disp2cost, static_cast<std::size_t>(width),
               static_cast<std::uint16_t>(0xFFFFU));
   std::fill_n(disp2buf, static_cast<std::size_t>(width),
@@ -421,18 +475,31 @@ void wta_subpixel_lr_row(const std::uint16_t* row_s, const int width,
   const int16x8_t v_rev_offset = {7, 6, 5, 4, 3, 2, 1, 0};
   const uint16x8_t v_step8 = vdupq_n_u16(8U);
   const uint32x4_t v_invalid32 = vdupq_n_u32(0xFFFFFFFFU);
+  const uint16x8_t v_ffff = vdupq_n_u16(0xFFFFU);
 #endif
 
-  for (int x = 0; x < width; ++x) {
+  // Backward x = width - 1 .. 0 scan: uses `<=` on disp2cost so equal-cost
+  // right-pixel collisions resolve to the smallest left x (smallest disparity),
+  // bit-exact with a forward x = 0 .. width - 1 scan using strict `<`.
+  for (int x = width - 1; x >= 0; --x) {
+    const auto off = static_cast<std::size_t>(x) * d_sz;
+    if (x == width - 1) {
+      std::memcpy(rl_curr, row_mc + off, d_sz);
+    } else {
+      sgm_step_pixel(row_mc + off, rl_next, rl_curr, num_disp, p1, p2, use_neon);
+    }
+    accumulate_3way_pixel(row_lr + off, rl_curr, cur_tb + off, d_sz, use_neon,
+                          pixel_s);
+    std::swap(rl_next, rl_curr);
+
     const int min_valid_k = std::max(0, x - d_min - (width - 1));
     const int max_valid_k = std::min(num_disp - 1, x - d_min);
     if (min_valid_k > max_valid_k) {
-      raw_row[x] = invalid_sentinel;
+      out_row[x] = invalid_sentinel;
       continue;
     }
 
-    const auto* const s =
-        row_s + static_cast<std::size_t>(x) * static_cast<std::size_t>(num_disp);
+    const auto* const s = pixel_s;
     std::uint16_t min_s = 0xFFFFU;
     int best_k = min_valid_k;
 
@@ -448,6 +515,9 @@ void wta_subpixel_lr_row(const std::uint16_t* row_s, const int width,
         const int16x8_t v_step8_s16 = vdupq_n_s16(8);
         for (int k = 0; k < num_disp; k += 8) {
           const uint16x8_t v_s = vld1q_u16(s + k);
+          if (uniqueness_ratio > 0) {
+            chunk_mins[static_cast<std::size_t>(k >> 3)] = vminvq_u16(v_s);
+          }
           const uint32x4_t p_lo =
               vorrq_u32(vshll_n_u16(vget_low_u16(v_s), 16),
                         vmovl_u16(vget_low_u16(v_k)));
@@ -461,10 +531,10 @@ void wta_subpixel_lr_row(const std::uint16_t* row_s, const int width,
           const uint16x8_t s_rev =
               vcombine_u16(vget_high_u16(r4), vget_low_u16(r4));
           const uint16x8_t cur_cost = vld1q_u16(disp2cost + xr_base);
-          const uint16x8_t lt = vcltq_u16(s_rev, cur_cost);
+          const uint16x8_t le = vcleq_u16(s_rev, cur_cost);
           vst1q_u16(disp2cost + xr_base, vminq_u16(s_rev, cur_cost));
           vst1q_s16(disp2buf + xr_base,
-                    vbslq_s16(lt, v_cand_base, vld1q_s16(disp2buf + xr_base)));
+                    vbslq_s16(le, v_cand_base, vld1q_s16(disp2buf + xr_base)));
 
           v_k = vaddq_u16(v_k, v_step8);
           v_cand_base = vaddq_s16(v_cand_base, v_step8_s16);
@@ -480,6 +550,10 @@ void wta_subpixel_lr_row(const std::uint16_t* row_s, const int width,
             const uint16x8_t v_s = vld1q_u16(s + k);
             const uint16x8_t valid16 =
                 vandq_u16(vcgeq_u16(v_k, v_min_k), vcleq_u16(v_k, v_max_k));
+            if (uniqueness_ratio > 0) {
+              chunk_mins[static_cast<std::size_t>(k >> 3)] =
+                  vminvq_u16(vbslq_u16(valid16, v_s, v_ffff));
+            }
 
             const uint32x4_t p_lo =
                 vorrq_u32(vshll_n_u16(vget_low_u16(v_s), 16),
@@ -500,25 +574,27 @@ void wta_subpixel_lr_row(const std::uint16_t* row_s, const int width,
               const uint16x8_t s_rev =
                   vcombine_u16(vget_high_u16(r4), vget_low_u16(r4));
               const uint16x8_t cur_cost = vld1q_u16(disp2cost + xr_base);
-              const uint16x8_t lt = vcltq_u16(s_rev, cur_cost);
+              const uint16x8_t le = vcleq_u16(s_rev, cur_cost);
               vst1q_u16(disp2cost + xr_base, vminq_u16(s_rev, cur_cost));
               const int16x8_t cand_disp = vaddq_s16(
                   vdupq_n_s16(static_cast<std::int16_t>(d_min + k)),
                   v_rev_offset);
               const int16x8_t cur_disp = vld1q_s16(disp2buf + xr_base);
-              vst1q_s16(disp2buf + xr_base, vbslq_s16(lt, cand_disp, cur_disp));
+              vst1q_s16(disp2buf + xr_base, vbslq_s16(le, cand_disp, cur_disp));
             } else {
               const int k_start = std::max(k, min_valid_k);
               const int k_end = std::min(k + 7, max_valid_k);
               for (int kk = k_start; kk <= k_end; ++kk) {
                 const std::uint16_t c = s[kk];
                 const int xr = x - (d_min + kk);
-                if (c < disp2cost[xr]) {
+                if (c <= disp2cost[xr]) {
                   disp2cost[xr] = c;
                   disp2buf[xr] = static_cast<std::int16_t>(d_min + kk);
                 }
               }
             }
+          } else if (uniqueness_ratio > 0) {
+            chunk_mins[static_cast<std::size_t>(k >> 3)] = 0xFFFFU;
           }
           v_k = vaddq_u16(v_k, v_step8);
         }
@@ -531,6 +607,7 @@ void wta_subpixel_lr_row(const std::uint16_t* row_s, const int width,
 #endif
     {
       (void)use_neon;
+      (void)chunk_mins;
       for (int k = min_valid_k; k <= max_valid_k; ++k) {
         const std::uint16_t c = s[k];
         if (c < min_s) {
@@ -538,7 +615,7 @@ void wta_subpixel_lr_row(const std::uint16_t* row_s, const int width,
           best_k = k;
         }
         const int xr = x - (d_min + k);
-        if (c < disp2cost[xr]) {
+        if (c <= disp2cost[xr]) {
           disp2cost[xr] = c;
           disp2buf[xr] = static_cast<std::int16_t>(d_min + k);
         }
@@ -546,18 +623,83 @@ void wta_subpixel_lr_row(const std::uint16_t* row_s, const int width,
     }
 
     if (uniqueness_ratio > 0) {
+      // Exact integer threshold matching OpenCV StereoSGBM margin semantics:
+      // rejects iff any |k - best_k| > 1 satisfies s[k] * 100 <= min_s * (100 + u),
+      // properly rejecting exact 0 == 0 blank-wall ties and scaling cleanly at u=100.
+      const auto max_reject_cost = static_cast<std::uint16_t>(
+          (static_cast<std::uint32_t>(min_s) *
+           static_cast<std::uint32_t>(100 + uniqueness_ratio)) /
+          100U);
       bool rejected = false;
-      const int rhs = static_cast<int>(min_s) * 100;
-      const int factor = 100 - uniqueness_ratio;
-      for (int k = min_valid_k; k <= max_valid_k; ++k) {
-        if (std::abs(k - best_k) > 1 &&
-            static_cast<int>(s[k]) * factor < rhs) {
+#if DEPTHD_HAS_AARCH64_NEON
+      if (use_neon) {
+        const int num_chunks = num_disp >> 3;
+        const int c_lo = std::max(0, (best_k - 1) >> 3);
+        const int c_hi = std::min(num_chunks - 1, (best_k + 1) >> 3);
+        const std::uint16_t saved_lo =
+            chunk_mins[static_cast<std::size_t>(c_lo)];
+        const std::uint16_t saved_hi =
+            chunk_mins[static_cast<std::size_t>(c_hi)];
+        chunk_mins[static_cast<std::size_t>(c_lo)] = 0xFFFFU;
+        chunk_mins[static_cast<std::size_t>(c_hi)] = 0xFFFFU;
+
+        uint16x8_t v_cmin = v_ffff;
+        int c = 0;
+        for (; c + 8 <= num_chunks; c += 8) {
+          v_cmin = vminq_u16(v_cmin, vld1q_u16(chunk_mins + c));
+        }
+        std::uint16_t min_non_adj = vminvq_u16(v_cmin);
+        for (; c < num_chunks; ++c) {
+          min_non_adj =
+              std::min(min_non_adj, chunk_mins[static_cast<std::size_t>(c)]);
+        }
+        chunk_mins[static_cast<std::size_t>(c_lo)] = saved_lo;
+        chunk_mins[static_cast<std::size_t>(c_hi)] = saved_hi;
+
+        if (min_non_adj <= max_reject_cost) {
           rejected = true;
-          break;
+        } else {
+          const uint16x8_t v_min_k =
+              vdupq_n_u16(static_cast<std::uint16_t>(min_valid_k));
+          const uint16x8_t v_max_k =
+              vdupq_n_u16(static_cast<std::uint16_t>(max_valid_k));
+          const uint16x8_t v_excl_lo =
+              vdupq_n_u16(static_cast<std::uint16_t>(std::max(0, best_k - 1)));
+          const uint16x8_t v_excl_hi =
+              vdupq_n_u16(static_cast<std::uint16_t>(best_k + 1));
+          for (int cc = c_lo; cc <= c_hi; ++cc) {
+            if (chunk_mins[static_cast<std::size_t>(cc)] > max_reject_cost) {
+              continue;
+            }
+            const int base_k = cc << 3;
+            const uint16x8_t vk = vaddq_u16(
+                v_idx_base,
+                vdupq_n_u16(static_cast<std::uint16_t>(base_k)));
+            const uint16x8_t in_valid =
+                vandq_u16(vcgeq_u16(vk, v_min_k), vcleq_u16(vk, v_max_k));
+            const uint16x8_t non_adj =
+                vorrq_u16(vcltq_u16(vk, v_excl_lo), vcgtq_u16(vk, v_excl_hi));
+            const uint16x8_t keep = vandq_u16(in_valid, non_adj);
+            const uint16x8_t vs =
+                vbslq_u16(keep, vld1q_u16(s + base_k), v_ffff);
+            if (vminvq_u16(vs) <= max_reject_cost) {
+              rejected = true;
+              break;
+            }
+          }
+        }
+      } else
+#endif
+      {
+        for (int k = min_valid_k; k <= max_valid_k; ++k) {
+          if (std::abs(k - best_k) > 1 && s[k] <= max_reject_cost) {
+            rejected = true;
+            break;
+          }
         }
       }
       if (rejected) {
-        raw_row[x] = invalid_sentinel;
+        out_row[x] = invalid_sentinel;
         continue;
       }
     }
@@ -570,12 +712,12 @@ void wta_subpixel_lr_row(const std::uint16_t* row_s, const int width,
       const int denom = std::max(1, c0 + c2 - 2 * c1);
       sub += ((c0 - c2) * 16 + (c0 >= c2 ? denom : -denom)) / (2 * denom);
     }
-    raw_row[x] = static_cast<std::int16_t>(sub);
+    out_row[x] = static_cast<std::int16_t>(sub);
   }
 
   if (disparity_12_max_diff >= 0) {
     for (int x = 0; x < width; ++x) {
-      const int d_fixed = static_cast<int>(raw_row[x]);
+      const int d_fixed = static_cast<int>(out_row[x]);
       if (d_fixed == static_cast<int>(invalid_sentinel)) {
         continue;
       }
@@ -592,107 +734,32 @@ void wta_subpixel_lr_row(const std::uint16_t* row_s, const int width,
         ok = true;
       }
       if (!ok) {
-        raw_row[x] = invalid_sentinel;
+        out_row[x] = invalid_sentinel;
       }
     }
-  }
-}
-
-void accumulate_3way_row(const std::uint8_t* row_lr, const std::uint8_t* row_rl,
-                         const std::uint8_t* cur_tb, const std::size_t count,
-                         const bool use_neon, std::uint16_t* row_s) noexcept {
-#if DEPTHD_HAS_AARCH64_NEON
-  if (use_neon) {
-    for (std::size_t i = 0U; i < count; i += 16U) {
-      const uint8x16_t a0 = vld1q_u8(row_lr + i);
-      const uint8x16_t a1 = vld1q_u8(row_rl + i);
-      const uint8x16_t a2 = vld1q_u8(cur_tb + i);
-      vst1q_u16(row_s + i, vaddw_u8(vaddl_u8(vget_low_u8(a0), vget_low_u8(a1)),
-                                    vget_low_u8(a2)));
-      vst1q_u16(row_s + i + 8U,
-                vaddw_u8(vaddl_u8(vget_high_u8(a0), vget_high_u8(a1)),
-                         vget_high_u8(a2)));
-    }
-    return;
-  }
-#endif
-  (void)use_neon;
-  for (std::size_t i = 0U; i < count; ++i) {
-    row_s[i] = static_cast<std::uint16_t>(
-        static_cast<unsigned>(row_lr[i]) + static_cast<unsigned>(row_rl[i]) +
-        static_cast<unsigned>(cur_tb[i]));
-  }
-}
-
-void accumulate_8way_pass1_row(
-    const std::uint8_t* l0, const std::uint8_t* l1, const std::uint8_t* l2,
-    const std::uint8_t* l3, const std::uint8_t* l4, const std::size_t count,
-    const bool use_neon, std::uint16_t* dst_s) noexcept {
-#if DEPTHD_HAS_AARCH64_NEON
-  if (use_neon) {
-    for (std::size_t i = 0U; i < count; i += 16U) {
-      const uint8x16_t a0 = vld1q_u8(l0 + i);
-      const uint8x16_t a1 = vld1q_u8(l1 + i);
-      const uint8x16_t a2 = vld1q_u8(l2 + i);
-      const uint8x16_t a3 = vld1q_u8(l3 + i);
-      const uint8x16_t a4 = vld1q_u8(l4 + i);
-      const uint16x8_t s_lo =
-          vaddq_u16(vaddl_u8(vget_low_u8(a0), vget_low_u8(a1)),
-                    vaddl_u8(vget_low_u8(a2), vget_low_u8(a3)));
-      const uint16x8_t s_hi =
-          vaddq_u16(vaddl_u8(vget_high_u8(a0), vget_high_u8(a1)),
-                    vaddl_u8(vget_high_u8(a2), vget_high_u8(a3)));
-      vst1q_u16(dst_s + i, vaddw_u8(s_lo, vget_low_u8(a4)));
-      vst1q_u16(dst_s + i + 8U, vaddw_u8(s_hi, vget_high_u8(a4)));
-    }
-    return;
-  }
-#endif
-  (void)use_neon;
-  for (std::size_t i = 0U; i < count; ++i) {
-    dst_s[i] = static_cast<std::uint16_t>(
-        static_cast<unsigned>(l0[i]) + static_cast<unsigned>(l1[i]) +
-        static_cast<unsigned>(l2[i]) + static_cast<unsigned>(l3[i]) +
-        static_cast<unsigned>(l4[i]));
-  }
-}
-
-void accumulate_8way_pass2_row(const std::uint8_t* l5, const std::uint8_t* l6,
-                               const std::uint8_t* l7, const std::size_t count,
-                               const bool use_neon,
-                               std::uint16_t* dst_s) noexcept {
-#if DEPTHD_HAS_AARCH64_NEON
-  if (use_neon) {
-    for (std::size_t i = 0U; i < count; i += 16U) {
-      const uint8x16_t a5 = vld1q_u8(l5 + i);
-      const uint8x16_t a6 = vld1q_u8(l6 + i);
-      const uint8x16_t a7 = vld1q_u8(l7 + i);
-      vst1q_u16(dst_s + i,
-                vaddq_u16(vld1q_u16(dst_s + i),
-                          vaddw_u8(vaddl_u8(vget_low_u8(a5), vget_low_u8(a6)),
-                                   vget_low_u8(a7))));
-      vst1q_u16(dst_s + i + 8U,
-                vaddq_u16(vld1q_u16(dst_s + i + 8U),
-                          vaddw_u8(vaddl_u8(vget_high_u8(a5), vget_high_u8(a6)),
-                                   vget_high_u8(a7))));
-    }
-    return;
-  }
-#endif
-  (void)use_neon;
-  for (std::size_t i = 0U; i < count; ++i) {
-    dst_s[i] = static_cast<std::uint16_t>(
-        static_cast<unsigned>(dst_s[i]) + static_cast<unsigned>(l5[i]) +
-        static_cast<unsigned>(l6[i]) + static_cast<unsigned>(l7[i]));
   }
 }
 
 }  // namespace
 
 void CensusSgmMatcher::configure(const CensusSgmParameters& params) {
+  const auto search_end =
+      static_cast<std::int64_t>(params.min_disparity) + params.num_disparities;
+  const auto invalid_sentinel_fixed =
+      (static_cast<std::int64_t>(params.min_disparity) - 1) * 16;
+  const auto search_end_fixed = search_end * 16;
   if (params.width == 0U || params.height == 0U || params.num_disparities <= 0 ||
-      params.num_disparities % 16 != 0) {
+      params.num_disparities % 16 != 0 || search_end <= 0 ||
+      search_end >= static_cast<std::int64_t>(params.width) ||
+      invalid_sentinel_fixed < std::numeric_limits<std::int16_t>::min() ||
+      search_end_fixed > std::numeric_limits<std::int16_t>::max()) {
     throw std::invalid_argument("invalid CensusSgmMatcher geometry");
+  }
+  if (params.census_epsilon < 0 || params.census_epsilon > 15 ||
+      params.p1 < 1U || params.p1 > 191U || params.p2 < params.p1 ||
+      params.p2 > 191U || params.uniqueness_ratio < 0 ||
+      params.uniqueness_ratio > 100) {
+    throw std::invalid_argument("invalid CensusSgmMatcher hyperparameters");
   }
   if (configured_ && params == params_) {
     return;
@@ -703,46 +770,17 @@ void CensusSgmMatcher::configure(const CensusSgmParameters& params) {
   const auto d = static_cast<std::size_t>(params.num_disparities);
   const auto pixels = w * h;
   const auto row_hyps = w * d;
-  const auto volume_hyps = pixels * d;
-  const std::int32_t stripes = std::clamp(
-      params.num_threads, 1, static_cast<std::int32_t>(params.height));
+  const std::int32_t max_stripes = std::max(
+      1, std::min(static_cast<std::int32_t>(params.height),
+                  available_affinity_threads()));
+  const std::int32_t stripes = std::clamp(params.num_threads, 1, max_stripes);
   const auto pad_front = static_cast<std::size_t>(
       (std::max(0, -params.min_disparity) + 15) & ~15);
-
-  // Release 8-way volume first if switching down to 3-way or changing size so
-  // peak heap never double-allocates two 96-122 MiB volumes.
-  if (!params.eight_way) {
-    s_volume_.clear();
-    s_volume_.shrink_to_fit();
-    hh_prev_v_.clear();
-    hh_prev_v_.shrink_to_fit();
-    hh_cur_v_.clear();
-    hh_cur_v_.shrink_to_fit();
-    hh_prev_dl_.clear();
-    hh_prev_dl_.shrink_to_fit();
-    hh_cur_dl_.clear();
-    hh_cur_dl_.shrink_to_fit();
-    hh_prev_dr_.clear();
-    hh_prev_dr_.shrink_to_fit();
-    hh_cur_dr_.clear();
-    hh_cur_dr_.shrink_to_fit();
-  } else if (s_volume_.size() != volume_hyps) {
-    s_volume_.clear();
-    s_volume_.shrink_to_fit();
-    s_volume_.resize(volume_hyps);
-    hh_prev_v_.resize(row_hyps);
-    hh_cur_v_.resize(row_hyps);
-    hh_prev_dl_.resize(row_hyps);
-    hh_cur_dl_.resize(row_hyps);
-    hh_prev_dr_.resize(row_hyps);
-    hh_cur_dr_.resize(row_hyps);
-  }
 
   const cv::Size mat_size(static_cast<int>(params.width),
                           static_cast<int>(params.height));
   left_smoothed_.create(mat_size, CV_8UC1);
   right_smoothed_.create(mat_size, CV_8UC1);
-  raw_disparity_fixed_.create(mat_size, CV_16SC1);
 
   census_left_.resize(pixels);
   census_right_.resize(pixels);
@@ -755,19 +793,12 @@ void CensusSgmMatcher::configure(const CensusSgmParameters& params) {
     scratch.r_rev.assign(pad_front + w + d, 0U);
     scratch.row_mc.resize(row_hyps);
     scratch.row_lr.resize(row_hyps);
-    scratch.row_rl.resize(row_hyps);
-    if (!params.eight_way) {
-      scratch.prev_tb.resize(row_hyps);
-      scratch.cur_tb.resize(row_hyps);
-      scratch.row_s.resize(row_hyps);
-    } else {
-      scratch.prev_tb.clear();
-      scratch.prev_tb.shrink_to_fit();
-      scratch.cur_tb.clear();
-      scratch.cur_tb.shrink_to_fit();
-      scratch.row_s.clear();
-      scratch.row_s.shrink_to_fit();
-    }
+    scratch.prev_tb.resize(row_hyps);
+    scratch.cur_tb.resize(row_hyps);
+    scratch.rl_next.resize(d);
+    scratch.rl_curr.resize(d);
+    scratch.pixel_s.resize(d);
+    scratch.chunk_mins.resize(d / 8U);
     scratch.disp2cost.resize(w);
     scratch.disp2buf.resize(w);
   }
@@ -859,200 +890,85 @@ void CensusSgmMatcher::compute(const cv::Mat& left_gray,
   const auto d_sz = static_cast<std::size_t>(num_disp);
   const auto row_hyps = w_sz * d_sz;
 
-  // Stages 3-5: SGM Path Cost Aggregation + WTA + Subpixel + L-R Check.
-  if (!params_.eight_way) {
-    cv::parallel_for_(
-        cv::Range(0, num_stripes_), [&](const cv::Range& stripe_range) {
-          for (int s = stripe_range.start; s < stripe_range.end; ++s) {
-            auto& sc = stripes_[static_cast<std::size_t>(s)];
-            const int y0 = (height * s) / num_stripes_;
-            const int y1 = (height * (s + 1)) / num_stripes_;
-            for (int y = y0; y < y1; ++y) {
-              const auto* const lrow =
-                  census_left_.data() + static_cast<std::size_t>(y) * w_sz;
-              const auto* const rrow =
-                  census_right_.data() + static_cast<std::size_t>(y) * w_sz;
-              compute_row_matching_cost(lrow, rrow, sc.r_rev.data(),
-                                        r_rev_pad_front_, width, d_min,
-                                        num_disp, use_neon, sc.row_mc.data());
+  // Stages 3-5: L2-resident 3-way SGM Path Aggregation (with overlapped T->B
+  // stripe warm-up to eliminate horizontal seams) + fused R->L/WTA/Subpixel/LR.
+  cv::parallel_for_(
+      cv::Range(0, num_stripes_),
+      [&](const cv::Range& stripe_range) {
+        for (int s = stripe_range.start; s < stripe_range.end; ++s) {
+          auto& sc = stripes_[static_cast<std::size_t>(s)];
+          const int y0 = (height * s) / num_stripes_;
+          const int y1 = (height * (s + 1)) / num_stripes_;
+          if (y0 >= y1) continue;
+          const int y_warm = std::max(0, y0 - kSgmWarmupRows);
 
+          // Overlapped T->B warm-up rows (skips L->R, R->L, and WTA).
+          for (int y = y_warm; y < y0; ++y) {
+            const auto* const lrow =
+                census_left_.data() + static_cast<std::size_t>(y) * w_sz;
+            const auto* const rrow =
+                census_right_.data() + static_cast<std::size_t>(y) * w_sz;
+            compute_row_matching_cost(lrow, rrow, sc.r_rev.data(),
+                                      r_rev_pad_front_, width, d_min, num_disp,
+                                      use_neon, sc.row_mc.data());
+            if (y == y_warm) {
+              std::memcpy(sc.prev_tb.data(), sc.row_mc.data(), row_hyps);
+            } else {
               for (int x = 0; x < width; ++x) {
                 const auto off = static_cast<std::size_t>(x) * d_sz;
-                const auto* const mc = sc.row_mc.data() + off;
-                if (x == 0) {
-                  std::memcpy(sc.row_lr.data(), mc, d_sz);
-                } else {
-                  sgm_step_pixel(mc, sc.row_lr.data() + off - d_sz,
-                                 sc.row_lr.data() + off, num_disp, params_.p1,
-                                 params_.p2, use_neon);
-                }
-                if (y == y0) {
-                  std::memcpy(sc.cur_tb.data() + off, mc, d_sz);
-                } else {
-                  sgm_step_pixel(mc, sc.prev_tb.data() + off,
-                                 sc.cur_tb.data() + off, num_disp, params_.p1,
-                                 params_.p2, use_neon);
-                }
-              }
-
-              std::memcpy(sc.row_rl.data() + (w_sz - 1U) * d_sz,
-                          sc.row_mc.data() + (w_sz - 1U) * d_sz, d_sz);
-              for (int x = width - 2; x >= 0; --x) {
-                const auto off = static_cast<std::size_t>(x) * d_sz;
-                sgm_step_pixel(sc.row_mc.data() + off,
-                               sc.row_rl.data() + off + d_sz,
-                               sc.row_rl.data() + off, num_disp, params_.p1,
+                sgm_step_pixel(sc.row_mc.data() + off, sc.prev_tb.data() + off,
+                               sc.cur_tb.data() + off, num_disp, params_.p1,
                                params_.p2, use_neon);
               }
-
-              accumulate_3way_row(sc.row_lr.data(), sc.row_rl.data(),
-                                  sc.cur_tb.data(), row_hyps, use_neon,
-                                  sc.row_s.data());
-              wta_subpixel_lr_row(
-                  sc.row_s.data(), width, d_min, num_disp,
-                  params_.uniqueness_ratio, params_.disparity_12_max_diff,
-                  invalid_sentinel, use_neon, sc.disp2cost.data(),
-                  sc.disp2buf.data(), raw_disparity_fixed_.ptr<std::int16_t>(y));
               std::swap(sc.prev_tb, sc.cur_tb);
             }
           }
-        },
-        static_cast<double>(num_stripes_));
-  } else {
-    auto& sc0 = stripes_[0];
-    // Pass 1 (Top -> Bottom): L->R, R->L, T->B, TL->BR, TR->BL (5 paths fused).
-    for (int y = 0; y < height; ++y) {
-      const auto* const lrow =
-          census_left_.data() + static_cast<std::size_t>(y) * w_sz;
-      const auto* const rrow =
-          census_right_.data() + static_cast<std::size_t>(y) * w_sz;
-      compute_row_matching_cost(lrow, rrow, sc0.r_rev.data(), r_rev_pad_front_,
-                                width, d_min, num_disp, use_neon,
-                                sc0.row_mc.data());
 
-      std::memcpy(sc0.row_lr.data(), sc0.row_mc.data(), d_sz);
-      for (int x = 1; x < width; ++x) {
-        const auto off = static_cast<std::size_t>(x) * d_sz;
-        sgm_step_pixel(sc0.row_mc.data() + off, sc0.row_lr.data() + off - d_sz,
-                       sc0.row_lr.data() + off, num_disp, params_.p1,
-                       params_.p2, use_neon);
-      }
+          for (int y = y0; y < y1; ++y) {
+            const auto* const lrow =
+                census_left_.data() + static_cast<std::size_t>(y) * w_sz;
+            const auto* const rrow =
+                census_right_.data() + static_cast<std::size_t>(y) * w_sz;
+            compute_row_matching_cost(lrow, rrow, sc.r_rev.data(),
+                                      r_rev_pad_front_, width, d_min, num_disp,
+                                      use_neon, sc.row_mc.data());
 
-      std::memcpy(sc0.row_rl.data() + (w_sz - 1U) * d_sz,
-                  sc0.row_mc.data() + (w_sz - 1U) * d_sz, d_sz);
-      for (int x = width - 2; x >= 0; --x) {
-        const auto off = static_cast<std::size_t>(x) * d_sz;
-        sgm_step_pixel(sc0.row_mc.data() + off, sc0.row_rl.data() + off + d_sz,
-                       sc0.row_rl.data() + off, num_disp, params_.p1,
-                       params_.p2, use_neon);
-      }
-
-      if (y == 0) {
-        std::memcpy(hh_cur_v_.data(), sc0.row_mc.data(), row_hyps);
-        std::memcpy(hh_cur_dl_.data(), sc0.row_mc.data(), row_hyps);
-        std::memcpy(hh_cur_dr_.data(), sc0.row_mc.data(), row_hyps);
-      } else {
-        for (int x = 0; x < width; ++x) {
-          const auto off = static_cast<std::size_t>(x) * d_sz;
-          const auto* const mc = sc0.row_mc.data() + off;
-          sgm_step_pixel(mc, hh_prev_v_.data() + off, hh_cur_v_.data() + off,
-                         num_disp, params_.p1, params_.p2, use_neon);
-          if (x > 0) {
-            sgm_step_pixel(mc, hh_prev_dl_.data() + off - d_sz,
-                           hh_cur_dl_.data() + off, num_disp, params_.p1,
-                           params_.p2, use_neon);
-          } else {
-            std::memcpy(hh_cur_dl_.data(), mc, d_sz);
-          }
-          if (x + 1 < width) {
-            sgm_step_pixel(mc, hh_prev_dr_.data() + off + d_sz,
-                           hh_cur_dr_.data() + off, num_disp, params_.p1,
-                           params_.p2, use_neon);
-          } else {
-            std::memcpy(hh_cur_dr_.data() + off, mc, d_sz);
-          }
-        }
-      }
-
-      auto* const dst_s =
-          s_volume_.data() + static_cast<std::size_t>(y) * row_hyps;
-      accumulate_8way_pass1_row(sc0.row_lr.data(), sc0.row_rl.data(),
-                                hh_cur_v_.data(), hh_cur_dl_.data(),
-                                hh_cur_dr_.data(), row_hyps, use_neon, dst_s);
-      std::swap(hh_prev_v_, hh_cur_v_);
-      std::swap(hh_prev_dl_, hh_cur_dl_);
-      std::swap(hh_prev_dr_, hh_cur_dr_);
-    }
-
-    // Pass 2 (Bottom -> Top): B->T, BR->TL, BL->TR (remaining 3 paths).
-    for (int y = height - 1; y >= 0; --y) {
-      const auto* const lrow =
-          census_left_.data() + static_cast<std::size_t>(y) * w_sz;
-      const auto* const rrow =
-          census_right_.data() + static_cast<std::size_t>(y) * w_sz;
-      compute_row_matching_cost(lrow, rrow, sc0.r_rev.data(), r_rev_pad_front_,
-                                width, d_min, num_disp, use_neon,
-                                sc0.row_mc.data());
-
-      if (y == height - 1) {
-        std::memcpy(hh_cur_v_.data(), sc0.row_mc.data(), row_hyps);
-        std::memcpy(hh_cur_dl_.data(), sc0.row_mc.data(), row_hyps);
-        std::memcpy(hh_cur_dr_.data(), sc0.row_mc.data(), row_hyps);
-      } else {
-        for (int x = 0; x < width; ++x) {
-          const auto off = static_cast<std::size_t>(x) * d_sz;
-          const auto* const mc = sc0.row_mc.data() + off;
-          sgm_step_pixel(mc, hh_prev_v_.data() + off, hh_cur_v_.data() + off,
-                         num_disp, params_.p1, params_.p2, use_neon);
-          if (x > 0) {
-            sgm_step_pixel(mc, hh_prev_dl_.data() + off - d_sz,
-                           hh_cur_dl_.data() + off, num_disp, params_.p1,
-                           params_.p2, use_neon);
-          } else {
-            std::memcpy(hh_cur_dl_.data(), mc, d_sz);
-          }
-          if (x + 1 < width) {
-            sgm_step_pixel(mc, hh_prev_dr_.data() + off + d_sz,
-                           hh_cur_dr_.data() + off, num_disp, params_.p1,
-                           params_.p2, use_neon);
-          } else {
-            std::memcpy(hh_cur_dr_.data() + off, mc, d_sz);
-          }
-        }
-      }
-
-      auto* const dst_s =
-          s_volume_.data() + static_cast<std::size_t>(y) * row_hyps;
-      accumulate_8way_pass2_row(hh_cur_v_.data(), hh_cur_dl_.data(),
-                                hh_cur_dr_.data(), row_hyps, use_neon, dst_s);
-      std::swap(hh_prev_v_, hh_cur_v_);
-      std::swap(hh_prev_dl_, hh_cur_dl_);
-      std::swap(hh_prev_dr_, hh_cur_dr_);
-    }
-
-    // Parallel WTA + Subpixel + L-R Check across all stripes.
-    cv::parallel_for_(
-        cv::Range(0, num_stripes_), [&](const cv::Range& stripe_range) {
-          for (int s = stripe_range.start; s < stripe_range.end; ++s) {
-            auto& sc = stripes_[static_cast<std::size_t>(s)];
-            const int y0 = (height * s) / num_stripes_;
-            const int y1 = (height * (s + 1)) / num_stripes_;
-            for (int y = y0; y < y1; ++y) {
-              const auto* const row_s =
-                  s_volume_.data() + static_cast<std::size_t>(y) * row_hyps;
-              wta_subpixel_lr_row(
-                  row_s, width, d_min, num_disp, params_.uniqueness_ratio,
-                  params_.disparity_12_max_diff, invalid_sentinel, use_neon,
-                  sc.disp2cost.data(), sc.disp2buf.data(),
-                  raw_disparity_fixed_.ptr<std::int16_t>(y));
+            for (int x = 0; x < width; ++x) {
+              const auto off = static_cast<std::size_t>(x) * d_sz;
+              const auto* const mc = sc.row_mc.data() + off;
+              if (x == 0) {
+                std::memcpy(sc.row_lr.data(), mc, d_sz);
+              } else {
+                sgm_step_pixel(mc, sc.row_lr.data() + off - d_sz,
+                               sc.row_lr.data() + off, num_disp, params_.p1,
+                               params_.p2, use_neon);
+              }
+              if (y == y_warm) {
+                std::memcpy(sc.cur_tb.data() + off, mc, d_sz);
+              } else {
+                sgm_step_pixel(mc, sc.prev_tb.data() + off,
+                               sc.cur_tb.data() + off, num_disp, params_.p1,
+                               params_.p2, use_neon);
+              }
             }
-          }
-        },
-        static_cast<double>(num_stripes_));
-  }
 
-  // Stage 6: Out-of-place 3x3 median filter (zero per-frame clone) + speckles.
-  cv::medianBlur(raw_disparity_fixed_, disparity_fixed, 3);
+            fused_rl_wta_lr_row(
+                sc.row_mc.data(), sc.row_lr.data(), sc.cur_tb.data(), width,
+                d_min, num_disp, params_.p1, params_.p2,
+                params_.uniqueness_ratio, params_.disparity_12_max_diff,
+                invalid_sentinel, use_neon, sc.rl_next.data(),
+                sc.rl_curr.data(), sc.pixel_s.data(), sc.chunk_mins.data(),
+                sc.disp2cost.data(), sc.disp2buf.data(),
+                disparity_fixed.ptr<std::int16_t>(y));
+            std::swap(sc.prev_tb, sc.cur_tb);
+          }
+        }
+      },
+      static_cast<double>(num_stripes_));
+
+  // Stage 6: Connected-component speckle filtering directly on fixed disparity.
+  // Optional invalid-ignoring median filtering (0, 3, or 5) runs post-specular
+  // inside CpuSgbmBackend so invalid sentinels (-16) never pull foreground edges.
   if (params_.speckle_window_size > 0 && params_.speckle_range >= 0) {
     cv::filterSpeckles(disparity_fixed, static_cast<double>(invalid_sentinel),
                        params_.speckle_window_size,

@@ -354,16 +354,15 @@ module.atomic_write(Path({str(path)!r}),"interrupted replacement",0o644)
 
         census_3way = dict(base, algorithm="census_sgm", sgbm_mode="3way", search_range=128, max_disparity=128)
         self.assertEqual(module.validate_stereo(census_3way), census_3way)
-        census_hh_128 = dict(base, algorithm="census_sgm", sgbm_mode="hh", search_range=128, max_disparity=128)
-        self.assertEqual(module.validate_stereo(census_hh_128), census_hh_128)
-        census_hh_160 = dict(base, algorithm="census_sgm", sgbm_mode="hh", search_range=160, max_disparity=160)
-        self.assertEqual(module.validate_stereo(census_hh_160), census_hh_160)
-        for bad_mode in ("standard", "hh4"):
-            with self.assertRaisesRegex(ValueError, "3way or hh"):
+        for bad_mode in ("standard", "hh4", "hh"):
+            with self.assertRaisesRegex(ValueError, "sgbm_mode 3way"):
                 module.validate_stereo(dict(census_3way, sgbm_mode=bad_mode))
-        with self.assertRaisesRegex(ValueError, "memory budget"):
-            module.validate_stereo(dict(census_3way, sgbm_mode="hh", search_range=176, max_disparity=176))
         with self.assertRaisesRegex(ValueError, "9x7 matcher ROI"):
             module.validate_stereo(dict(census_3way, min_disparity=500, search_range=224, max_disparity=724))
+        with self.assertRaisesRegex(ValueError, "valid matcher ROI"):
+            module.validate_stereo(dict(base, algorithm="sgbm", block_size=31, min_disparity=200, search_range=512, max_disparity=712))
+        with self.assertRaisesRegex(ValueError, "valid matcher ROI"):
+            module.validate_stereo(dict(base, algorithm="sgbm", block_size=9, min_disparity=8, search_range=352, max_disparity=360),
+                                   matching_width=364, matching_height=272)
 
 if __name__=="__main__": unittest.main()

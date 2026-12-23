@@ -14,7 +14,7 @@ import urllib.request
 
 STAGE_A_EPSILONS = (0, 1, 2)
 STAGE_A_PENALTIES = ((8, 80), (10, 96), (10, 120), (14, 140))
-STAGE_A_MODES = ("3way", "hh")
+STAGE_A_MODES = ("3way",)
 
 
 def run_stage_a(benchmark_bin: Path, pairs_dir: Path, output_json: Path,

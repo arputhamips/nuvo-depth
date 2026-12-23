@@ -41,11 +41,10 @@ struct CensusSgmParameters {
   std::uint32_t height{544U};
   std::int32_t min_disparity{0};
   std::int32_t num_disparities{128};
-  bool eight_way{false};
   std::int32_t census_epsilon{1};
   std::uint8_t p1{14U};
   std::uint8_t p2{140U};
-  std::int32_t uniqueness_ratio{0};
+  std::int32_t uniqueness_ratio{3};
   std::int32_t disparity_12_max_diff{1};
   std::int32_t speckle_window_size{30};
   std::int32_t speckle_range{2};
@@ -61,15 +60,20 @@ class CensusSgmMatcher {
                cv::Mat& disparity_fixed);
 
  private:
+  // L2-resident per-stripe working set (~273-379 KiB at 728x544, D=128):
+  // R->L backward aggregation and 3-way summation are fused per pixel so
+  // neither a 91 KiB row_rl buffer nor a 182 KiB row_s buffer is needed.
   struct StripeScratch {
     std::array<std::vector<std::uint8_t>, 7> padded_rows{};
     std::vector<std::uint64_t> r_rev{};
     std::vector<std::uint8_t> row_mc{};
     std::vector<std::uint8_t> row_lr{};
-    std::vector<std::uint8_t> row_rl{};
     std::vector<std::uint8_t> prev_tb{};
     std::vector<std::uint8_t> cur_tb{};
-    std::vector<std::uint16_t> row_s{};
+    std::vector<std::uint8_t> rl_next{};
+    std::vector<std::uint8_t> rl_curr{};
+    std::vector<std::uint16_t> pixel_s{};
+    std::vector<std::uint16_t> chunk_mins{};
     std::vector<std::uint16_t> disp2cost{};
     std::vector<std::int16_t> disp2buf{};
   };
@@ -81,21 +85,11 @@ class CensusSgmMatcher {
 
   cv::Mat left_smoothed_{};
   cv::Mat right_smoothed_{};
-  cv::Mat raw_disparity_fixed_{};
   cv::Mat speckle_buffer_{};
 
   std::vector<std::uint64_t> census_left_{};
   std::vector<std::uint64_t> census_right_{};
   std::vector<StripeScratch> stripes_{};
-
-  // Used only in 8-way ("hh") 2-pass streaming mode; cleared & shrunk in 3-way.
-  std::vector<std::uint16_t> s_volume_{};
-  std::vector<std::uint8_t> hh_prev_v_{};
-  std::vector<std::uint8_t> hh_cur_v_{};
-  std::vector<std::uint8_t> hh_prev_dl_{};
-  std::vector<std::uint8_t> hh_cur_dl_{};
-  std::vector<std::uint8_t> hh_prev_dr_{};
-  std::vector<std::uint8_t> hh_cur_dr_{};
 };
 
 }  // namespace depthd
