@@ -180,6 +180,7 @@ const update=value=>fs.writeFileSync(local(manifest.control_file),JSON.stringify
     await page.waitForFunction(()=>document.querySelector('#algorithmError').textContent.length>0);
     assert.equal(await page.inputValue('#blockSize'),'7');
     await page.locator('#algorithmReset').click();
+    if(!(await page.locator('[data-group="matcher-compute"]').evaluate(d=>d.open)))await page.locator('[data-group="matcher-compute"] > summary').click();
     await page.locator('#blockSize').fill('6');
     await page.locator('#sgbmMode').selectOption('standard');
     await page.locator('#algorithmType').selectOption('census_sgm');

@@ -657,7 +657,11 @@ function updateActiveStereoLabel(){
   $('algorithmActive').textContent=`${state} · configured ${detail}`;
 }
 function restoreDormantStereoInput(id,fallback){
-  const input=$(id);if(!input||input.validity.valid)return;
+  const input=$(id);if(!input)return;
+  const wasDisabled=input.disabled;input.disabled=false;
+  const isValid=input.validity.valid;
+  input.disabled=wasDisabled;
+  if(isValid)return;
   const baseline=formControllers.get('algorithmForm')?.baseline.get(id);
   input.value=baseline!==undefined?baseline:String(fallback);
 }
