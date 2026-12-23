@@ -62,6 +62,8 @@ sudo bash ./install-nuvo-depth-minimal.sh --bundle ./extracted-minimal-bundle
 
 ```bash
 sudo nuvoctl configure
+sudo nuvoctl profile list
+sudo nuvoctl profile set optimized_10hz
 sudo nuvoctl config show
 sudo nuvoctl config set exposure.manual_exposure_us 6000
 sudo nuvoctl config set stereo.uniqueness_ratio 5
@@ -72,6 +74,11 @@ sudo nuvoctl restart
 sudo nuvoctl depth capture --output depth.f32
 sudo nuvoctl depth stream --frames 30 --hz 5 --output depth.nuv
 ```
+
+`balanced` remains the default matcher profile when installing without
+`--depth-profile`. Co-hosted robotics deployments can select the L2-resident
+CS-Census SGM candidate at install time (`--depth-profile optimized_10hz`) or
+afterward (`sudo nuvoctl profile set optimized_10hz`).
 
 Configuration changes to exposure/stereo controls reload while capture runs.
 Status reports the requested/applied revisions and any daemon rejection.

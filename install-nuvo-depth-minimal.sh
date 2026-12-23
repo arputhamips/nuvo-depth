@@ -24,7 +24,7 @@ main() {
   arguments=("$@")
   while (($#)); do
     case "$1" in
-      --repository|--release|--public-key|--bundle|--package|--platform)
+      --repository|--release|--public-key|--bundle|--package|--platform|--depth-profile)
         (($# >= 2)) || { echo "Missing value for $1" >&2; exit 2; }
         case "$1" in
           --repository) repository="$2" ;;
@@ -33,6 +33,7 @@ main() {
           --bundle) bundle="$2" ;;
           --package) package="$2" ;;
           --platform) platform_path="$2" ;;
+          --depth-profile) ;;
         esac
         shift 2 ;;
       --factory) factory=true; shift ;;
@@ -49,6 +50,7 @@ Nuvo Depth minimal raw-depth installer
   --calibration-bundle PATH Import an existing compatible per-unit calibration
   --allow-provisional-preview Explicitly enable preview (distance accuracy unverified)
   --defer-capture        Leave capture disabled instead of fresh minimal preview
+  --depth-profile NAME   Optional matcher profile (for example optimized_10hz)
   --allow-untested-platform Allow untested OS codename or kernel
   --reboot              Permit a required camera-overlay reboot
 Run over existing SSH; internet access must already be configured.

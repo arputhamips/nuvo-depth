@@ -73,6 +73,7 @@ def build(source, packages, output, repository, tag, version, platform, private_
         archive.writestr("__main__.py", entry)
         for name in ("LICENSE", "NOTICE"):
             archive.write(source / name, name)
+        archive.write(source / "web/depth-profiles.json", "depth-profiles.json")
     shell = (source / installer_name).read_text(encoding="utf-8")
     shell = re.sub(r'^DEFAULT_REPOSITORY="[^"]*"$', lambda _: f'DEFAULT_REPOSITORY="{repository}"', shell, count=1, flags=re.M)
     shell = re.sub(r'^DEFAULT_RELEASE="[^"]*"$', lambda _: f'DEFAULT_RELEASE="{tag}"', shell, count=1, flags=re.M)

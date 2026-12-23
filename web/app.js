@@ -795,6 +795,7 @@ $('depthProfileChoice').addEventListener('change',()=>{
   if(!depthProfiles)return;
   const profile=depthProfiles.profiles[name],config={...depthProfiles.base_controls,...profile.controls};
   for(const [id,value] of Object.entries(window.NuvoDeviceSettings.values('algorithm',config)))$(id).value=value;
+  updateAlgorithmFields();
   $('algorithmForm').dispatchEvent(new Event('input',{bubbles:true}));updateDepthProfileLabel();
 });
 

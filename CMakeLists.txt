@@ -476,7 +476,7 @@ install(FILES tools/nuvo_calibration_store.py tools/nuvo_calibration_control.py 
   DESTINATION "lib/nuvo-depth")
 install(FILES deployment/systemd/nuvo-depth-calibration-control.socket deployment/systemd/nuvo-depth-calibration-control.service
   DESTINATION "lib/systemd/system")
-install(FILES deployment/public-release.json deployment/release-platform.json deployment/ros-local.json
+install(FILES deployment/public-release.json deployment/release-platform.json deployment/ros-local.json web/depth-profiles.json
   DESTINATION "${CMAKE_INSTALL_DATADIR}/nuvo-depth/installation")
 install(FILES config/calibration/nuvo_depth_100mm/profile.json
   DESTINATION "${CMAKE_INSTALL_DATADIR}/nuvo-depth/calibration")

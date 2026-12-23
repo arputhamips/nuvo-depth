@@ -42,6 +42,28 @@ class MinimalCliTest(unittest.TestCase):
             with self.assertRaises(ValueError): cli.set_value(self.root, key, value)
         self.assertEqual((self.root/'etc/nuvo-depth/stereo.json').read_bytes(), before)
 
+    def test_profile_list_show_and_set_keeps_balanced_default_and_applies_optimized_10hz(self):
+        listing = cli.admin.list_depth_profiles(self.root)
+        self.assertEqual(listing['default_profile'], 'balanced')
+        self.assertEqual(listing['active_profile'], 'balanced')
+        self.assertIn('optimized_10hz', {p['name'] for p in listing['profiles']})
+        applied = cli.set_profile(self.root, 'optimized-10hz')
+        self.assertEqual(applied['profile'], 'optimized_10hz')
+        self.assertEqual(cli.admin.active_depth_profile(self.root), 'optimized_10hz')
+        stereo = cli.configuration(self.root)['stereo']
+        self.assertEqual((stereo['algorithm'], stereo['sgbm_mode'], stereo['search_range'],
+                          stereo['uniqueness_ratio'], stereo['disparity_12_max_diff'],
+                          stereo['median_filter_size'], stereo['opencv_threads']),
+                         ('census_sgm', '3way', 128, 3, 2, 3, 2))
+        shown = cli.admin.show_depth_profile(self.root)
+        self.assertEqual(shown['active_profile'], 'optimized_10hz')
+        before = (self.root/'etc/nuvo-depth/stereo.json').read_bytes()
+        with self.assertRaisesRegex(ValueError, 'unknown depth profile'):
+            cli.set_profile(self.root, 'nonexistent_profile')
+        self.assertEqual((self.root/'etc/nuvo-depth/stereo.json').read_bytes(), before)
+        cli.set_value(self.root, 'stereo.uniqueness_ratio', '7')
+        self.assertEqual(cli.admin.active_depth_profile(self.root), 'custom')
+
     def test_wizard_validates_all_controls_before_writing(self):
         before = cli.configuration(self.root)
         answers = iter(['auto', '', '', '', '17', '', '', ''])

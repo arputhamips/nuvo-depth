@@ -52,6 +52,13 @@ def set_value(root: Path, key: str, text: str) -> dict:
     return setter(root, current, revision)
 
 
+def set_profile(root: Path, name: str) -> dict:
+    path = root / 'etc/nuvo-depth/stereo.json'
+    revision = ('"' + hashlib.sha256(path.read_bytes()).hexdigest() + '"'
+                if path.is_file() else None)
+    return admin.apply_depth_profile(root, name, revision)
+
+
 def configure(root: Path, input_fn=input) -> dict:
     original = {name: (root/'etc/nuvo-depth'/f'{name}.json').read_bytes() for name in ('stereo', 'exposure')}
     current = {name: json.loads(data) for name, data in original.items()}
@@ -408,6 +415,12 @@ def cli_parser():
     rb.add_argument('--json', action='store_true')
     rb.add_argument('--calibration-binary', help=argparse.SUPPRESS)
     commands.add_parser('configure', help='Guided exposure and stereo configuration')
+    profile = commands.add_parser('profile', help='Inspect or apply named matcher profiles').add_subparsers(dest='operation', required=True)
+    profile.add_parser('list')
+    profile_show = profile.add_parser('show')
+    profile_show.add_argument('name', nargs='?')
+    profile_set = profile.add_parser('set')
+    profile_set.add_argument('name')
     config = commands.add_parser('config').add_subparsers(dest='operation', required=True)
     config.add_parser('show')
     config.add_parser('validate')
@@ -453,6 +466,10 @@ def main(argv=None):
         subprocess.run(['systemctl', args.command, SERVICE], check=True)
         return
     if args.command == 'configure': result = configure(root)
+    elif args.command == 'profile':
+        if args.operation == 'list': result = admin.list_depth_profiles(root)
+        elif args.operation == 'show': result = admin.show_depth_profile(root, args.name)
+        else: result = set_profile(root, args.name)
     elif args.command in ('status', 'calibration'):
         import nuvo_calibration_control as calibration_control
         result = calibration_control.status(root) if args.command == 'status' else calibration_control.dispatch(args,root)
@@ -500,12 +517,18 @@ def install_main(argv=None):
     parser.add_argument('--allow-provisional-preview', action='store_true', help='Explicitly enable preview with unverified distance accuracy')
     parser.add_argument('--calibration-bundle', type=Path, help='Import an existing compatible per-unit calibration')
     parser.add_argument('--defer-capture', action='store_true', help='Leave capture disabled; overrides the fresh minimal preview default')
+    parser.add_argument('--depth-profile', help='Optional matcher profile to apply (for example optimized_10hz; default balanced)')
     parser.add_argument('--allow-untested-platform', action='store_true', help='Allow installation on an untested OS codename or kernel')
     parser.add_argument('--reboot', action='store_true')
     args = parser.parse_args(argv)
     if sum(bool(value) for value in (args.allow_provisional_preview, args.calibration_bundle, args.defer_capture)) > 1:
         parser.error('choose one of --calibration-bundle, --allow-provisional-preview or --defer-capture')
     if args.package and (args.bundle or not args.platform): parser.error('--package requires --platform and cannot be combined with --bundle')
+    selected_depth_profile = None
+    if args.depth_profile:
+        selected_depth_profile, _ = admin.depth_profile_controls(
+            admin.load_depth_profiles(Path('/')), args.depth_profile
+        )
     if not args.dry_run and os.geteuid() != 0: parser.error('run installation with sudo')
     with tempfile.TemporaryDirectory(prefix='nuvo-minimal-') as temporary:
         directory = Path(temporary)
@@ -537,7 +560,9 @@ def install_main(argv=None):
         if args.existing_installation and subprocess.run(['dpkg', '--compare-versions', old.stdout.strip(), 'gt', version]).returncode == 0:
             raise ValueError('refusing an implicit package downgrade')
         command = ['apt-get', '--no-install-recommends', '--no-remove', '--reinstall', 'install', *map(str, packages)]
-        print(json.dumps({'profile': 'minimal', 'platform': state, 'packages': list(map(str, packages)), 'boot': preparation}, indent=2), flush=True)
+        summary = {'profile': 'minimal', 'platform': state, 'packages': list(map(str, packages)), 'boot': preparation}
+        if selected_depth_profile: summary['depth_profile'] = selected_depth_profile
+        print(json.dumps(summary, indent=2), flush=True)
         if not args.dry_run: subprocess.run(['apt-get', 'update'], check=True)
         subprocess.run(['apt-get', '--simulate', *command[1:]], check=True)
         if args.dry_run: return
@@ -553,6 +578,9 @@ def apply_install(command, preparation, args):
     install_preflight(Path('/'), allow_untested_platform=getattr(args, 'allow_untested_platform', False))
     environment = dict(os.environ, DEBIAN_FRONTEND='noninteractive')
     subprocess.run([*command[:1], '--yes', '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', *command[1:]], env=environment, check=True)
+    if getattr(args, 'depth_profile', None):
+        applied = set_profile(Path('/'), args.depth_profile)
+        print(f"Applied depth profile: {applied['profile']} ({applied['label']})")
     preparation = admin.platform_prepare(Path('/'), True)
     subprocess.run(['depthd', '--check-config', '/etc/nuvo-depth/daemon.yaml'], check=True)
     subprocess.run(['systemctl', 'daemon-reload'], check=True)

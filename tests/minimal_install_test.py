@@ -58,7 +58,8 @@ class PreflightTest(unittest.TestCase):
         script = (ROOT / 'install-nuvo-depth-minimal.sh').read_text(encoding='utf-8')
         if shutil.which('bash'):
             subprocess.run(['bash', '-n', str(ROOT / 'install-nuvo-depth-minimal.sh')], check=True)
-        self.assertIn('--package|--platform)', script)
+        self.assertIn('--package|--platform|--depth-profile)', script)
+        self.assertIn('--depth-profile NAME', script)
         self.assertIn('--allow-untested-platform', script)
 
     def test_existing_disabled_capture_gets_control_socket_without_policy_change(self):
@@ -78,6 +79,25 @@ class PreflightTest(unittest.TestCase):
         self.assertFalse(any(call.args[0][:2] in (['systemctl', 'restart'], ['systemctl', 'start'])
                              for call in run.call_args_list))
 
+    def test_optional_depth_profile_is_applied_only_when_requested(self):
+        import nuvo_calibration_control as calibration
+        import nuvo_ros_environment as ros
+        args_default = SimpleNamespace(existing_installation=True, calibration_bundle=None, defer_capture=False,
+                                       allow_provisional_preview=False, reboot=False, depth_profile=None)
+        args_robot = SimpleNamespace(existing_installation=True, calibration_bundle=None, defer_capture=False,
+                                     allow_provisional_preview=False, reboot=False, depth_profile='optimized_10hz')
+        with mock.patch.object(cli, 'install_preflight'), \
+             mock.patch.object(cli.admin, 'platform_prepare', return_value={'reboot_required': True}), \
+             mock.patch.object(cli.subprocess, 'run'), \
+             mock.patch.object(calibration, 'preview'), \
+             mock.patch.object(calibration, 'import_bundle'), \
+             mock.patch.object(ros, 'print_install_hint'), \
+             mock.patch.object(cli, 'set_profile', return_value={'profile': 'optimized_10hz', 'label': 'Optimized 10 Hz'}) as set_prof:
+            cli.apply_install(['apt-get', 'install', 'fixture.deb'], {}, args_default)
+            set_prof.assert_not_called()
+            cli.apply_install(['apt-get', 'install', 'fixture.deb'], {}, args_robot)
+            set_prof.assert_called_once_with(Path('/'), 'optimized_10hz')
+
 
 @unittest.skipUnless(shutil.which('dpkg-deb') and shutil.which('openssl'), 'Debian fixture tools required')
 class SignedMinimalTest(unittest.TestCase):
@@ -96,8 +116,9 @@ class SignedMinimalTest(unittest.TestCase):
             with zipfile.ZipFile(assets/'nuvo-install.pyz') as archive:
                 self.assertNotIn('nuvo_setup.py', archive.namelist())
                 self.assertIn('nuvo_minimal_cli.py', archive.namelist())
+                self.assertIn('depth-profiles.json', archive.namelist())
             help_text = subprocess.check_output([sys.executable, str(assets/'nuvo-install.pyz'), '--help'], text=True)
-            self.assertIn('--package', help_text); self.assertNotIn('--factory', help_text)
+            self.assertIn('--package', help_text); self.assertIn('--depth-profile', help_text); self.assertNotIn('--factory', help_text)
             _, files = release.acquire_release(base, assets/'release.pub', bundle=assets, profile='minimal')
             self.assertEqual(len(files), 1)
             with self.assertRaisesRegex(ValueError, 'profile'):

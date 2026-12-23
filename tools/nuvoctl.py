@@ -451,6 +451,141 @@ def set_stereo(root: Path, value: dict, expected_revision: str | None = None) ->
     validated=validate_stereo(value, matching_width=mw, matching_height=mh)
     return write_configuration(root,"stereo.json",validated,expected_revision)
 
+
+def normalize_depth_profile_name(name: str) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("choose a named depth profile")
+    return re.sub(r"[\s\-]+", "_", name.strip().lower())
+
+
+def load_depth_profiles(root: Path = Path("/")) -> dict:
+    candidates = [
+        root / "usr/share/nuvo-depth/installation/depth-profiles.json",
+        root / "usr/share/nuvo-depth/web/depth-profiles.json",
+    ]
+    here = Path(__file__).resolve()
+    candidates.extend([
+        here.parent.parent / "depth-profiles.json",
+        here.parent.parent / "web/depth-profiles.json",
+    ])
+    raw = None
+    for candidate in candidates:
+        if candidate.is_file() and candidate.stat().st_size <= 65536:
+            raw = candidate.read_bytes()
+            break
+    if raw is None:
+        loader = globals().get("__loader__")
+        archive_path = getattr(loader, "archive", None)
+        if archive_path:
+            import zipfile
+            with zipfile.ZipFile(archive_path) as archive:
+                if "depth-profiles.json" in archive.namelist():
+                    raw = archive.read("depth-profiles.json")
+    if raw is None:
+        raise ValueError("depth profile catalog is unavailable")
+    catalog = json.loads(raw.decode("utf-8"))
+    if (not isinstance(catalog, dict) or catalog.get("schema_version") != 1
+            or not isinstance(catalog.get("base_controls"), dict)
+            or not isinstance(catalog.get("profiles"), dict)
+            or catalog.get("default_profile") not in catalog["profiles"]):
+        raise ValueError("unsupported depth profile catalog")
+    return catalog
+
+
+def depth_profile_controls(catalog: dict, name: str) -> tuple[str, dict]:
+    canonical = normalize_depth_profile_name(name)
+    profiles = catalog.get("profiles", {})
+    if canonical not in profiles:
+        available = ", ".join(profiles.keys())
+        raise ValueError(f"unknown depth profile {name!r}; choose one of: {available}")
+    profile = profiles[canonical]
+    if not isinstance(profile, dict) or not isinstance(profile.get("controls"), dict):
+        raise ValueError(f"invalid depth profile entry: {canonical}")
+    controls = dict(catalog["base_controls"]) | dict(profile["controls"])
+    validate_stereo(controls)
+    return canonical, controls
+
+
+def active_depth_profile(root: Path, catalog: dict | None = None) -> str | None:
+    stereo_path = root / "etc/nuvo-depth/stereo.json"
+    if not stereo_path.is_file():
+        return None
+    current = json.loads(stereo_path.read_text(encoding="utf-8"))
+    catalog = catalog or load_depth_profiles(root)
+    for key in catalog["profiles"]:
+        _, controls = depth_profile_controls(catalog, key)
+        if all(current.get(field) == value for field, value in controls.items()):
+            return key
+    return "custom"
+
+
+def list_depth_profiles(root: Path) -> dict:
+    catalog = load_depth_profiles(root)
+    entries = []
+    for key, profile in catalog["profiles"].items():
+        _, controls = depth_profile_controls(catalog, key)
+        entries.append({
+            "name": key,
+            "label": profile.get("label", key),
+            "description": profile.get("description", ""),
+            "qualification": profile.get("qualification"),
+            "is_default": key == catalog["default_profile"],
+            "controls": controls,
+        })
+    return {
+        "default_profile": catalog["default_profile"],
+        "active_profile": active_depth_profile(root, catalog),
+        "profiles": entries,
+    }
+
+
+def show_depth_profile(root: Path, name: str | None = None) -> dict:
+    catalog = load_depth_profiles(root)
+    if name is None:
+        active = active_depth_profile(root, catalog)
+        stereo_path = root / "etc/nuvo-depth/stereo.json"
+        current = json.loads(stereo_path.read_text(encoding="utf-8")) if stereo_path.is_file() else None
+        if active and active in catalog["profiles"]:
+            profile = catalog["profiles"][active]
+            return {
+                "active_profile": active,
+                "default_profile": catalog["default_profile"],
+                "label": profile.get("label", active),
+                "description": profile.get("description", ""),
+                "controls": current,
+            }
+        return {
+            "active_profile": active,
+            "default_profile": catalog["default_profile"],
+            "controls": current,
+        }
+    canonical, controls = depth_profile_controls(catalog, name)
+    profile = catalog["profiles"][canonical]
+    return {
+        "profile": canonical,
+        "default_profile": catalog["default_profile"],
+        "is_default": canonical == catalog["default_profile"],
+        "label": profile.get("label", canonical),
+        "description": profile.get("description", ""),
+        "qualification": profile.get("qualification"),
+        "controls": controls,
+    }
+
+
+def apply_depth_profile(
+    root: Path, name: str, expected_revision: str | None = None
+) -> dict:
+    catalog = load_depth_profiles(root)
+    canonical, controls = depth_profile_controls(catalog, name)
+    profile = catalog["profiles"][canonical]
+    saved = set_stereo(root, controls, expected_revision)
+    return {
+        "profile": canonical,
+        "label": profile.get("label", canonical),
+        "default_profile": catalog["default_profile"],
+        "stereo": saved,
+    }
+
 EXPOSURE_FIELDS={"schema_version","mode","manual_exposure_us",
                  "manual_analogue_gain","red_gain","blue_gain",
                  "auto_target_median","auto_min_median","auto_max_median",
@@ -695,6 +830,13 @@ def parse() -> argparse.Namespace:
     configure_stereo=stereo.add_parser("set")
     configure_stereo.add_argument("--if-match")
     configure_stereo.add_argument("--json",required=True)
+    profile=commands.add_parser("profile").add_subparsers(dest="operation",required=True)
+    profile.add_parser("list")
+    show_profile=profile.add_parser("show")
+    show_profile.add_argument("name",nargs="?")
+    set_profile_cmd=profile.add_parser("set")
+    set_profile_cmd.add_argument("name")
+    set_profile_cmd.add_argument("--if-match")
     exposure=commands.add_parser("exposure").add_subparsers(dest="operation",required=True)
     configure_exposure=exposure.add_parser("set")
     configure_exposure.add_argument("--if-match")
@@ -728,6 +870,9 @@ def main() -> None:
     elif args.command=="identity": result=provision_identity(root,args.hostname)
     elif args.command=="encoding": result=set_encoding(root,{"schema_version":1,"mode":args.mode,"codec":args.codec,"source":args.source,"width":args.width,"height":args.height,"cadence_hz":args.cadence_hz,"bitrate_bps":args.bitrate_bps,"jpeg_quality":args.jpeg_quality,"keyframe_interval":args.keyframe_interval,"threads":args.threads,"low_latency":args.low_latency=="true","preset":args.preset},args.if_match)
     elif args.command=="stereo": result=set_stereo(root,json.loads(args.json),args.if_match)
+    elif args.command=="profile" and args.operation=="list": result=list_depth_profiles(root)
+    elif args.command=="profile" and args.operation=="show": result=show_depth_profile(root,args.name)
+    elif args.command=="profile": result=apply_depth_profile(root,args.name,args.if_match)
     elif args.command=="exposure": result=set_exposure(root,json.loads(args.json),args.if_match)
     elif args.command=="usb" and args.operation=="plan": result=usb_plan(root)
     elif args.command=="usb" and args.operation=="status": result=usb_status(root)

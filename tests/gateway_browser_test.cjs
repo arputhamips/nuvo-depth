@@ -159,7 +159,13 @@ const update=value=>fs.writeFileSync(local(manifest.control_file),JSON.stringify
     }
     await open('monitor');
     await page.waitForFunction(()=>!document.querySelector('#depthProfileChoice').disabled);
+    await page.selectOption('#depthProfileChoice','optimized_10hz');
+    assert.match(await page.textContent('#depthProfileState'),/Pending.*Optimized 10 Hz/);
+    assert.equal(await page.inputValue('#algorithmType'),'census_sgm','selecting optimized_10hz must select census_sgm');
+    assert.equal(await page.isDisabled('#blockSize'),true,'selecting optimized_10hz must disable dormant blockSize');
     await page.selectOption('#depthProfileChoice','fast');
+    assert.equal(await page.inputValue('#algorithmType'),'sgbm','selecting fast must restore sgbm');
+    assert.equal(await page.isDisabled('#blockSize'),false,'selecting fast must re-enable blockSize');
     assert.match(await page.textContent('#depthProfileState'),/Pending/);
     assert.match(await page.textContent('#applyPending'),/Matcher/);
     await open('algorithm');

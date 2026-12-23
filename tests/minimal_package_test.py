@@ -16,6 +16,7 @@ with tempfile.TemporaryDirectory() as directory:
                 'usr/lib/systemd/system/nuvo-depth-calibration-control.socket',
                 'usr/lib/systemd/system/nuvo-depth-calibration-control.service',
                 'usr/share/nuvo-depth/installation/ros-local.json',
+                'usr/share/nuvo-depth/installation/depth-profiles.json',
                 'usr/share/nuvo-depth/calibration/front_left.yaml',
                 'usr/share/nuvo-depth/calibration/front_right.yaml',
                 'usr/share/nuvo-depth/calibration/profile.json',

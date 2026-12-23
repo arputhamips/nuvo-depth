@@ -30,6 +30,7 @@ implementation, left-right difference values at or below zero become 1;
 |---|---|---|---|---|---|
 | Quality | HH, eight paths | 96 / [0, 96) px | 5 | 0 | 0.459 m |
 | Balanced, default | 3-way | 128 / [0, 128) px | Off | 0 | 0.344 m |
+| Optimized 10 Hz (`census_sgm`, `lr=2`) | 3-way CS-Census SGM | 128 / [0, 128) px | 3 | 3 | 0.344 m |
 | Fast | 3-way | 64 / [0, 64) px | Off | 1 | 0.688 m |
 | Wide | Standard, five paths | 128 / [0, 128) px | 3 | 1 | 0.344 m |
 
